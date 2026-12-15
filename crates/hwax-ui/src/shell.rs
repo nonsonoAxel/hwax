@@ -1,8 +1,10 @@
 //! Minimal winit + egui-winit + softbuffer host (replaces eframe to avoid loading a GPU driver).
 use crate::raster::Raster;
+use crate::tray::Tray;
 use egui::ViewportId;
 use std::num::NonZeroU32;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Instant;
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
@@ -14,15 +16,23 @@ pub trait App {
     /// Runs before every frame and also while minimized (no UI pass then).
     fn logic(&mut self, ctx: &egui::Context, minimized: bool);
     fn ui(&mut self, ui: &mut egui::Ui);
+    fn close_to_tray(&self) -> bool;
 }
 
 pub struct Options {
     pub title: &'static str,
     pub size: [f64; 2],
     pub min_size: [f64; 2],
+    /// Start hidden in the tray (ignored when the tray icon is unavailable).
+    pub start_hidden: bool,
 }
 
-struct Repaint(Instant);
+/// Wake-ups for the event loop; `Show`/`Quit` come from the tray.
+pub enum Ev {
+    Repaint(Instant),
+    Show,
+    Quit,
+}
 
 struct Gfx {
     window: Rc<Window>,
@@ -39,34 +49,47 @@ struct Shell<A> {
     gfx: Option<Gfx>,
     raster: Raster,
     next: Option<Instant>,
+    tray: Option<Tray>,
+    hidden: bool,
 }
 
-pub type Waker = Box<dyn Fn() + Send>;
+pub type Waker = Arc<dyn Fn() + Send + Sync>;
 
 pub fn run<A: App>(opts: Options, make: impl FnOnce(&egui::Context, Waker) -> A) -> Result<(), winit::error::EventLoopError> {
-    let event_loop = EventLoop::<Repaint>::with_user_event().build()?;
+    let event_loop = EventLoop::<Ev>::with_user_event().build()?;
     let proxy = event_loop.create_proxy();
     let ctx = egui::Context::default();
     ctx.set_request_repaint_callback(move |info| {
         if let Some(at) = Instant::now().checked_add(info.delay) {
-            let _ = proxy.send_event(Repaint(at));
+            let _ = proxy.send_event(Ev::Repaint(at));
         }
     });
     let wake_proxy = event_loop.create_proxy();
-    let waker: Waker = Box::new(move || {
-        let _ = wake_proxy.send_event(Repaint(Instant::now()));
+    let waker: Waker = Arc::new(move || {
+        let _ = wake_proxy.send_event(Ev::Repaint(Instant::now()));
     });
+    let tray = Tray::new(event_loop.create_proxy());
+    let hidden = opts.start_hidden && tray.is_some();
     let app = make(&ctx, waker);
-    let mut shell = Shell { opts, ctx, app, gfx: None, raster: Raster::default(), next: Some(Instant::now()) };
+    let mut shell = Shell { opts, ctx, app, gfx: None, raster: Raster::default(), next: Some(Instant::now()), tray, hidden };
     event_loop.run_app(&mut shell)
 }
 
 impl<A: App> Shell<A> {
     fn minimized(&self) -> bool {
-        self.gfx.as_ref().is_none_or(|g| {
+        self.hidden || self.gfx.as_ref().is_none_or(|g| {
             let s = g.window.inner_size();
             g.window.is_minimized().unwrap_or(false) || s.width == 0 || s.height == 0
         })
+    }
+
+    fn show(&mut self) {
+        let Some(g) = &self.gfx else { return };
+        self.hidden = false;
+        g.window.set_visible(true);
+        g.window.set_minimized(false);
+        g.window.focus_window();
+        self.next = Some(Instant::now());
     }
 
     fn frame(&mut self) {
@@ -104,13 +127,14 @@ impl<A: App> Shell<A> {
     }
 }
 
-impl<A: App> ApplicationHandler<Repaint> for Shell<A> {
+impl<A: App> ApplicationHandler<Ev> for Shell<A> {
     fn resumed(&mut self, el: &ActiveEventLoop) {
         if self.gfx.is_some() {
             return;
         }
         let attrs = Window::default_attributes()
             .with_title(self.opts.title)
+            .with_visible(!self.hidden)
             .with_window_icon(winit::platform::windows::IconExtWindows::from_resource(1, None).ok())
             .with_inner_size(LogicalSize::new(self.opts.size[0], self.opts.size[1]))
             .with_min_inner_size(LogicalSize::new(self.opts.min_size[0], self.opts.min_size[1]));
@@ -135,6 +159,12 @@ impl<A: App> ApplicationHandler<Repaint> for Shell<A> {
     fn window_event(&mut self, el: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
         let Some(g) = self.gfx.as_mut() else { return };
         match event {
+            WindowEvent::CloseRequested if self.tray.is_some() && self.app.close_to_tray() => {
+                g.window.set_visible(false);
+                self.hidden = true;
+                self.next = Some(Instant::now());
+                return;
+            }
             WindowEvent::CloseRequested => return el.exit(),
             WindowEvent::RedrawRequested => {
                 self.next = None;
@@ -148,8 +178,12 @@ impl<A: App> ApplicationHandler<Repaint> for Shell<A> {
         }
     }
 
-    fn user_event(&mut self, _el: &ActiveEventLoop, Repaint(at): Repaint) {
-        self.next = Some(self.next.map_or(at, |n| n.min(at)));
+    fn user_event(&mut self, el: &ActiveEventLoop, ev: Ev) {
+        match ev {
+            Ev::Repaint(at) => self.next = Some(self.next.map_or(at, |n| n.min(at))),
+            Ev::Show => self.show(),
+            Ev::Quit => el.exit(),
+        }
     }
 
     fn about_to_wait(&mut self, el: &ActiveEventLoop) {

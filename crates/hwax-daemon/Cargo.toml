@@ -8,7 +8,7 @@ license.workspace = true
 anyhow = "1.0.105"
 clap = { version = "4.6.10", features = ["derive"] }
 futures-util = { version = "0.3.34", default-features = false, features = ["sink", "std"] }
-hwax-protocol = { version = "0.1.0", path = "../hwax-protocol" }
+hwax-protocol = { version = "0.2.0", path = "../hwax-protocol" }
 nvml-wrapper = { version = "0.13.0", optional = true }
 serde_json = "1.0.157"
 tokio = { version = "1.54.2", features = ["rt", "net", "macros", "time", "sync", "signal"] }
@@ -16,7 +16,7 @@ tokio-tungstenite = { version = "0.30.0", default-features = false, features = [
 tracing = "0.1.45"
 tracing-subscriber = { version = "0.3.24", default-features = false, features = ["fmt", "ansi", "std"] }
 windows-service = "0.8.1"
-windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_System_Performance", "Win32_System_SystemInformation", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Ioctl", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_System_Registry", "Win32_Networking_WinSock", "Win32_Security", "Wdk_Graphics_Direct3D", "Win32_System_LibraryLoader"] }
+windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_System_Performance", "Win32_System_SystemInformation", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Ioctl", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_System_Registry", "Win32_Networking_WinSock", "Win32_Security", "Wdk_Graphics_Direct3D", "Win32_System_LibraryLoader", "Win32_System_Threading", "Win32_Security_Authorization"] }
 
 [features]
 # NVML gives GPU power in watts and per-fan data, but costs ~21 MB private memory (never released).

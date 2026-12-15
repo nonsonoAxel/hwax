@@ -1,6 +1,6 @@
 {
 	"Name": "HWAX",
-	"Version": "0.1.1.0",
+	"Version": "0.2.0.0",
 	"Author": "HWAX",
 	"Actions": [
 		{
@@ -10,8 +10,18 @@
 			"Tooltip": "Mostra un sensore hardware dal daemon HWAX.",
 			"PropertyInspectorPath": "ui/sensor.html",
 			"Controllers": [
-				"Keypad"
+				"Keypad",
+				"Encoder"
 			],
+			"Encoder": {
+				"layout": "layouts/sensor.json",
+				"Icon": "imgs/actions/sensor/icon",
+				"TriggerDescription": {
+					"Rotate": "Sensore precedente / successivo",
+					"Push": "Cambia modalità (testo, barra, grafico)",
+					"Touch": "Cambia modalità (testo, barra, grafico)"
+				}
+			},
 			"States": [
 				{
 					"Image": "imgs/actions/sensor/key",

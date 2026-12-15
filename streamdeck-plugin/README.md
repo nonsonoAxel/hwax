@@ -19,3 +19,9 @@ Plugin Stream Deck (SDK v3, Node 24) che mostra i sensori del daemon HWAX (`ws:/
 
 Le etichette personalizzate sono lette (sola lettura) da `%APPDATA%\HWAX\labels.json`.
 `scripts/gen-icon.ts` rigenera le icone PNG del marketplace.
+
+## Stream Deck+ e soglie
+
+La stessa azione "Sensor Display" funziona anche su manopola/touch strip (Stream Deck+): la rotazione passa al sensore precedente/successivo (stesso ordine del menu del Property Inspector, i sensori sono salvati nelle impostazioni), pressione della manopola o tocco sulla strip cambiano modalità (testo → barra → grafico). Etichetta, soglie e colore restano invariati ruotando.
+
+Soglie opzionali "Avviso sopra" / "Critico sopra" (vuoto = spento), nell'unità grezza del sensore (%, °C, MHz, MB…, non quella formattata): valore ≥ avviso → ambra `#FFB020`, ≥ critico → rosso `#FF4D4F` (colore di testo/barra/grafico).

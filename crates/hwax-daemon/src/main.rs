@@ -34,10 +34,16 @@ struct Args {
     /// Stop and remove the Windows Service (administrator)
     #[arg(long, conflicts_with = "console")]
     uninstall_service: bool,
+    /// Print every sensor with its current value and exit (run as administrator for PawnIO sensors)
+    #[arg(long, conflicts_with_all = ["console", "install_service", "uninstall_service"])]
+    dump: bool,
 }
 
 fn main() -> ExitCode {
     let args = Args::parse();
+    if args.dump {
+        return dump();
+    }
     if args.install_service || args.uninstall_service {
         let r = if args.install_service { service::install(args.port) } else { service::uninstall() };
         return r.map_or_else(|e| { eprintln!("{e:#}"); ExitCode::FAILURE }, |()| ExitCode::SUCCESS);
@@ -67,6 +73,20 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+fn dump() -> ExitCode {
+    let mut reg = Registry::probe_all(providers::all(settings::load().pawnio_enabled));
+    let ids = reg.descriptors().iter().map(|d| d.id.clone()).collect();
+    reg.poll(&ids);
+    std::thread::sleep(std::time::Duration::from_secs(1));
+    let v = reg.poll(&ids);
+    println!("{:?}", providers::kernel_status());
+    for d in reg.descriptors() {
+        let val = v.get(&d.id).map_or_else(|| "-".into(), |x| format!("{x:.3} {:?}", d.unit));
+        println!("{:<26} {:<34} {:<30} {val}", d.id, d.device, d.name);
+    }
+    ExitCode::SUCCESS
 }
 
 fn run(args: &Args, shutdown: impl Future<Output = ()>) -> anyhow::Result<()> {

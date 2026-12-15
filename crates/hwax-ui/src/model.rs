@@ -13,10 +13,11 @@ pub enum Pill {
     Ram,
     Storage,
     Net,
+    Mb,
 }
 
 impl Pill {
-    pub const ALL: [Pill; 6] = [Pill::All, Pill::Cpu, Pill::Gpu, Pill::Ram, Pill::Storage, Pill::Net];
+    pub const ALL: [Pill; 7] = [Pill::All, Pill::Cpu, Pill::Gpu, Pill::Ram, Pill::Storage, Pill::Net, Pill::Mb];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -26,6 +27,7 @@ impl Pill {
             Pill::Ram => "RAM",
             Pill::Storage => "Storage",
             Pill::Net => "Rete",
+            Pill::Mb => "Scheda madre",
         }
     }
 
@@ -37,6 +39,7 @@ impl Pill {
             Pill::Ram => Some(SensorCategory::Memory),
             Pill::Storage => Some(SensorCategory::Storage),
             Pill::Net => Some(SensorCategory::Network),
+            Pill::Mb => Some(SensorCategory::Motherboard),
         }
     }
 
@@ -48,6 +51,7 @@ impl Pill {
             Pill::Ram => c == SensorCategory::Memory,
             Pill::Storage => c == SensorCategory::Storage,
             Pill::Net => c == SensorCategory::Network,
+            Pill::Mb => c == SensorCategory::Motherboard,
         }
     }
 }
@@ -122,26 +126,41 @@ impl Labels {
     }
 }
 
-/// UI preferences in `%APPDATA%\HWAX\ui.json` (`{"theme":"dark"|"light"|"system"}`); missing/invalid → defaults.
-#[derive(Default)]
+/// UI preferences in `%APPDATA%\HWAX\ui.json` (`{"theme":"dark"|"light"|"system","close_to_tray":bool,"check_updates":bool}`);
+/// missing/invalid keys → defaults (theme dark, both flags on).
 pub struct Prefs {
     pub theme: ThemeChoice,
+    pub close_to_tray: bool,
+    pub check_updates: bool,
     path: Option<PathBuf>,
+}
+
+impl Default for Prefs {
+    fn default() -> Self {
+        Prefs { theme: ThemeChoice::default(), close_to_tray: true, check_updates: true, path: None }
+    }
 }
 
 impl Prefs {
     pub fn load() -> Self {
         let path = std::env::var_os("APPDATA").map(|d| PathBuf::from(d).join("HWAX").join("ui.json"));
-        let theme = path.as_ref().and_then(|p| std::fs::read(p).ok()).map(|b| parse_theme(&b)).unwrap_or_default();
-        Prefs { theme, path }
+        let prefs = path.as_ref().and_then(|p| std::fs::read(p).ok()).map(|b| parse(&b)).unwrap_or_default();
+        Prefs { path, ..prefs }
     }
 
-    /// Sets and persists atomically (temp file + rename). Returns the save error, if any.
     pub fn set_theme(&mut self, t: ThemeChoice) -> Result<(), String> {
         self.theme = t;
+        self.save()
+    }
+
+    /// Persists atomically (temp file + rename). Returns the save error, if any.
+    pub fn save(&self) -> Result<(), String> {
         let Some(path) = &self.path else { return Ok(()) };
         let tmp = path.with_extension("json.tmp");
-        let json = serde_json::to_vec_pretty(&serde_json::json!({ "theme": t.key() })).map_err(|e| e.to_string())?;
+        let json = serde_json::to_vec_pretty(
+            &serde_json::json!({ "theme": self.theme.key(), "close_to_tray": self.close_to_tray, "check_updates": self.check_updates }),
+        )
+        .map_err(|e| e.to_string())?;
         path.parent()
             .map_or(Ok(()), std::fs::create_dir_all)
             .and_then(|()| std::fs::write(&tmp, json))
@@ -150,11 +169,11 @@ impl Prefs {
     }
 }
 
-fn parse_theme(bytes: &[u8]) -> ThemeChoice {
-    serde_json::from_slice::<serde_json::Value>(bytes)
-        .ok()
-        .and_then(|v| v.get("theme")?.as_str().and_then(ThemeChoice::from_key))
-        .unwrap_or_default()
+fn parse(bytes: &[u8]) -> Prefs {
+    let v = serde_json::from_slice::<serde_json::Value>(bytes).unwrap_or_default();
+    let flag = |k| v.get(k).and_then(serde_json::Value::as_bool).unwrap_or(true);
+    let theme = v.get("theme").and_then(|t| ThemeChoice::from_key(t.as_str()?)).unwrap_or_default();
+    Prefs { theme, close_to_tray: flag("close_to_tray"), check_updates: flag("check_updates"), path: None }
 }
 
 /// Number and unit separately, so the unit can be drawn dimmer.
@@ -261,7 +280,7 @@ mod tests {
         assert!(Pill::Ram.matches(SensorCategory::Memory));
         assert!(Pill::Net.matches(SensorCategory::Network));
         assert!(!Pill::Cpu.matches(SensorCategory::Gpu));
-        assert!(Pill::ALL.iter().filter(|p| p.matches(SensorCategory::Motherboard)).eq([&Pill::All]));
+        assert!(Pill::ALL.iter().filter(|p| p.matches(SensorCategory::Motherboard)).eq([&Pill::All, &Pill::Mb]));
         assert_eq!(format_parts(1.5, SensorUnit::Mbps), ("1.50".into(), "MB/s"));
         assert_eq!(series_template("CPU Thread #12 Load").as_deref(), Some("CPU Thread Load"));
         assert_eq!(series_template("GPU Fan #0").as_deref(), Some("GPU Fan"));
@@ -271,14 +290,16 @@ mod tests {
     #[test]
     fn prefs_roundtrip_and_tolerance() {
         let dir = std::env::temp_dir().join(format!("hwax-prefs-{}", std::process::id()));
-        let mut p = Prefs { theme: ThemeChoice::Dark, path: Some(dir.join("ui.json")) };
+        let mut p = Prefs { path: Some(dir.join("ui.json")), ..Prefs::default() };
         p.set_theme(ThemeChoice::System).unwrap();
-        assert_eq!(parse_theme(&std::fs::read(dir.join("ui.json")).unwrap()), ThemeChoice::System);
+        assert_eq!(parse(&std::fs::read(dir.join("ui.json")).unwrap()).theme, ThemeChoice::System);
         assert!(!dir.join("ui.json.tmp").exists());
         let _ = std::fs::remove_dir_all(&dir);
         for bad in [&b""[..], b"{", b"[]", br#"{"theme":"neon"}"#, br#"{"theme":3}"#] {
-            assert_eq!(parse_theme(bad), ThemeChoice::Dark);
+            let d = parse(bad);
+            assert_eq!((d.theme, d.close_to_tray, d.check_updates), (ThemeChoice::Dark, true, true));
         }
-        assert_eq!(parse_theme(br#"{"theme":"light"}"#), ThemeChoice::Light);
+        let l = parse(br#"{"theme":"light","close_to_tray":false}"#);
+        assert_eq!((l.theme, l.close_to_tray, l.check_updates), (ThemeChoice::Light, false, true));
     }
 }

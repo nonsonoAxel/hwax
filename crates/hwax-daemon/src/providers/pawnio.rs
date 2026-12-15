@@ -1,6 +1,7 @@
 //! Optional kernel-mode CPU sensors through the signed PawnIO driver (https://pawnio.eu).
 //! AMD Zen (family 17h-1Ah): Tctl/Tdie + CCD temperatures (SMN), package power (RAPL energy MSR).
 //! Intel: package temperature (DTS) + package power (RAPL).
+//! Per core (thread pinned to the core): AMD effective clock (APERF) + power; Intel clock (PERF_STATUS) + temperature.
 use super::cpu::cpu_name;
 use super::{desc, reg_sz, wide};
 use crate::provider::{HardwareProvider, Readings};
@@ -12,6 +13,8 @@ use std::time::{Duration, Instant};
 use windows_sys::core::HRESULT;
 use windows_sys::Win32::Foundation::{FreeLibrary, HANDLE, HMODULE};
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryExW, LOAD_WITH_ALTERED_SEARCH_PATH};
+use windows_sys::Win32::System::SystemInformation::{GetLogicalProcessorInformationEx, RelationProcessorCore};
+use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadAffinityMask};
 
 static AMD_MODULE: &[u8] = include_bytes!("../../pawnio/AMDFamily17.bin");
 static INTEL_MODULE: &[u8] = include_bytes!("../../pawnio/IntelMSR.bin");
@@ -29,9 +32,14 @@ const INTEL_TEMP_TARGET: u64 = 0x1A2;
 const INTEL_PKG_THERM: u64 = 0x1B1;
 const INTEL_RAPL_UNIT: u64 = 0x606;
 const INTEL_PKG_ENERGY: u64 = 0x611;
+const AMD_CORE_ENERGY: u64 = 0xC001_029A;
+const AMD_APERF_RO: u64 = 0xC000_00E8;
+const INTEL_PERF_STATUS: u64 = 0x198;
+const INTEL_THERM_STATUS: u64 = 0x19C;
+const CORE_PREFIX: &str = "cpu.0.core";
 
 fn fallback(reason: String) -> KernelStatus {
-    let hidden = ["CPU Temperatures", "CPU Package Power", "CPU Core Clocks (MSR)"];
+    let hidden = ["CPU Temperatures", "CPU Package Power", "CPU Core Clocks & Power", "Motherboard Fans & Voltages"];
     KernelStatus::FallbackUserMode { reason, hidden_sensors: hidden.map(String::from).to_vec() }
 }
 
@@ -92,7 +100,7 @@ type CloseFn = unsafe extern "system" fn(HANDLE) -> HRESULT;
 type VersionFn = unsafe extern "system" fn(*mut u32) -> HRESULT;
 type RawFn = unsafe extern "system" fn() -> isize;
 
-struct Lib {
+pub(super) struct Lib {
     dll: HMODULE,
     open: OpenFn,
     load: LoadFn,
@@ -102,7 +110,7 @@ struct Lib {
 }
 
 impl Lib {
-    fn load() -> Result<Self> {
+    pub(super) fn load() -> Result<Self> {
         let dir = reg_sz(r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\PawnIO", "InstallLocation")
             .or_else(|| std::env::var("ProgramFiles").ok().map(|p| format!(r"{p}\PawnIO")))
             .ok_or_else(|| anyhow!("PawnIO driver not installed"))?;
@@ -136,7 +144,7 @@ impl Lib {
         }
     }
 
-    fn open_module(self, blob: &[u8]) -> Result<Module> {
+    pub(super) fn open_module(self, blob: &[u8]) -> Result<Module> {
         let mut h: HANDLE = std::ptr::null_mut();
         let mut hr = unsafe { (self.open)(&mut h) };
         if hr < 0 && hr != E_ACCESSDENIED && start_driver() {
@@ -182,17 +190,21 @@ fn start_driver() -> bool {
     false
 }
 
-struct Module {
+pub(super) struct Module {
     lib: Lib,
     h: HANDLE,
 }
 
 impl Module {
-    fn exec1(&self, func: &[u8], arg: u64) -> Option<u64> {
-        let mut out = 0u64;
+    /// Number of output cells written.
+    pub(super) fn exec(&self, func: &[u8], input: &[u64], out: &mut [u64]) -> Option<usize> {
         let mut n = 0usize;
-        let hr = unsafe { (self.lib.exec)(self.h, func.as_ptr(), &arg, 1, &mut out, 1, &mut n) };
-        (hr >= 0 && n == 1).then_some(out)
+        let hr = unsafe { (self.lib.exec)(self.h, func.as_ptr(), input.as_ptr(), input.len(), out.as_mut_ptr(), out.len(), &mut n) };
+        (hr >= 0).then_some(n)
+    }
+    fn exec1(&self, func: &[u8], arg: u64) -> Option<u64> {
+        let mut o = [0u64];
+        (self.exec(func, &[arg], &mut o)? == 1).then_some(o[0])
     }
     fn msr(&self, msr: u64) -> Option<u64> {
         self.exec1(b"ioctl_read_msr\0", msr)
@@ -276,6 +288,69 @@ impl Energy {
     }
 }
 
+/// Logical processors (group 0) of each physical core, in OS order.
+fn core_topology() -> Vec<Vec<u32>> {
+    let mut len = 0u32;
+    unsafe { GetLogicalProcessorInformationEx(RelationProcessorCore, std::ptr::null_mut(), &mut len) };
+    let mut buf = vec![0u8; len as usize];
+    if len == 0 || unsafe { GetLogicalProcessorInformationEx(RelationProcessorCore, buf.as_mut_ptr().cast(), &mut len) } == 0 {
+        return Vec::new();
+    }
+    let mut cores = Vec::new();
+    let mut off = 0usize;
+    // SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX: Size @4, GroupCount @30, GroupMask[0] { Mask @32, Group @40 }.
+    while off + 42 <= buf.len() {
+        let rd = |o: usize, n: usize| buf[off + o..off + o + n].iter().rev().fold(0u64, |a, &b| a << 8 | u64::from(b));
+        let size = rd(4, 4) as usize;
+        if size == 0 {
+            break;
+        }
+        if rd(30, 2) >= 1 && rd(40, 2) == 0 {
+            let mask = rd(32, 8);
+            cores.push((0..64).filter(|b| mask >> b & 1 == 1).collect());
+        }
+        off += size;
+    }
+    cores
+}
+
+/// Runs `f` on logical processor `cpu` (the poller thread is pinned for the call).
+fn on_cpu<T>(cpu: u32, f: impl FnOnce() -> T) -> T {
+    let prev = unsafe { SetThreadAffinityMask(GetCurrentThread(), 1usize << cpu) };
+    let r = f();
+    if prev != 0 {
+        unsafe { SetThreadAffinityMask(GetCurrentThread(), prev) };
+    }
+    r
+}
+
+struct Core {
+    cpus: Vec<u32>,
+    aperf: Vec<Option<(u64, Instant)>>,
+    energy: Option<Energy>,
+}
+
+impl Core {
+    /// AMD: mean effective clock (MHz) of the core's threads since the last sample.
+    fn effective_mhz(&mut self, m: &Module) -> Option<f64> {
+        let mut sum = 0.0;
+        let mut n = 0;
+        for (i, &cpu) in self.cpus.iter().enumerate() {
+            let Some(a) = on_cpu(cpu, || m.msr(AMD_APERF_RO)) else { continue };
+            let now = Instant::now();
+            if let Some((pa, pt)) = self.aperf[i] {
+                let dt = now.duration_since(pt).as_secs_f64();
+                if dt > 0.05 && dt < 5.0 {
+                    sum += a.wrapping_sub(pa) as f64 / dt / 1e6;
+                    n += 1;
+                }
+            }
+            self.aperf[i] = Some((a, now));
+        }
+        (n > 0).then(|| sum / f64::from(n))
+    }
+}
+
 #[derive(Default)]
 pub struct PawnCpu {
     m: Option<Module>,
@@ -284,6 +359,7 @@ pub struct PawnCpu {
     ccd: Vec<(SensorId, u64)>,
     tj_max: f64,
     power: Option<Energy>,
+    cores: Vec<Core>,
 }
 
 impl PawnCpu {
@@ -297,6 +373,62 @@ impl PawnCpu {
             Vendor::Amd { .. } => self.ccd.iter().find(|(c, _)| c == id).and_then(|&(_, a)| amd_ccd(m.smn(a)?)),
             Vendor::Intel if id == PKG_TEMP_ID => m.msr(INTEL_PKG_THERM).map(|r| self.tj_max - ((r >> 16) & 0x7F) as f64),
             Vendor::Intel => None,
+        }
+    }
+
+    fn probe_cores(&mut self, m: &Module, vendor: Vendor, device: &str, out: &mut Vec<SensorDescriptor>) {
+        let amd = matches!(vendor, Vendor::Amd { .. });
+        for (n, cpus) in core_topology().into_iter().enumerate() {
+            let first = cpus[0];
+            let id = |s: &str| format!("{CORE_PREFIX}{n}.{s}");
+            let mut core = Core { aperf: vec![None; cpus.len()], cpus, energy: None };
+            if amd {
+                if on_cpu(first, || m.msr(AMD_APERF_RO)).is_none() {
+                    return;
+                }
+                out.push(desc(id("clock"), device, format!("Core #{n} Effective Clock"), Cat, SensorUnit::Mhz, 0.0, 6000.0));
+                core.energy = on_cpu(first, || Energy::new(m, AMD_PWR_UNIT, AMD_CORE_ENERGY));
+                if core.energy.is_some() {
+                    out.push(desc(id("power"), device, format!("Core #{n} Power"), Cat, SensorUnit::Watt, 0.0, 30.0));
+                }
+            } else {
+                if on_cpu(first, || m.msr(INTEL_PERF_STATUS)).is_none() {
+                    return;
+                }
+                out.push(desc(id("clock"), device, format!("Core #{n} Clock"), Cat, SensorUnit::Mhz, 0.0, 6000.0));
+                if self.tj_max > 0.0 && on_cpu(first, || m.msr(INTEL_THERM_STATUS)).is_some_and(|r| r >> 31 == 1) {
+                    out.push(desc(id("temp"), device, format!("Core #{n} Temperature"), Cat, SensorUnit::Celsius, 20.0, self.tj_max));
+                }
+            }
+            self.cores.push(core);
+        }
+    }
+
+    fn poll_cores(&mut self, requested: &[SensorId], out: &mut Readings) {
+        let (Some(m), Some(vendor), tj) = (self.m.as_ref(), self.vendor, self.tj_max) else { return };
+        for (n, c) in self.cores.iter_mut().enumerate() {
+            let want = |s: &str| {
+                let id = format!("{CORE_PREFIX}{n}.{s}");
+                requested.contains(&id).then_some(id)
+            };
+            let first = c.cpus[0];
+            if let Some(id) = want("clock") {
+                let v = match vendor {
+                    Vendor::Amd { .. } => c.effective_mhz(m),
+                    Vendor::Intel => on_cpu(first, || m.msr(INTEL_PERF_STATUS)).map(|r| ((r >> 8) & 0xFF) as f64 * 100.0),
+                };
+                v.map(|v| out.insert(id, v));
+            }
+            if let Some(id) = want("power") {
+                if let Some(w) = c.energy.as_mut().and_then(|e| on_cpu(first, || e.watts(m))) {
+                    out.insert(id, w);
+                }
+            }
+            if let Some(id) = want("temp") {
+                if let Some(r) = on_cpu(first, || m.msr(INTEL_THERM_STATUS)).filter(|r| r >> 31 == 1) {
+                    out.insert(id, tj - ((r >> 16) & 0x7F) as f64);
+                }
+            }
         }
     }
 
@@ -337,6 +469,7 @@ impl PawnCpu {
         if self.power.is_some() {
             out.push(desc(PKG_POWER_ID.into(), &device, "CPU Package Power", Cat, SensorUnit::Watt, 0.0, 250.0));
         }
+        self.probe_cores(&m, vendor, &device, &mut out);
         if out.is_empty() {
             bail!("PawnIO loaded but no CPU sensor responded");
         }
@@ -359,7 +492,11 @@ impl HardwareProvider for PawnCpu {
     }
 
     fn poll(&mut self, requested: &[SensorId]) -> Readings {
-        requested.iter().filter_map(|id| Some((id.clone(), self.read(id)?))).collect()
+        let mut out: Readings = requested.iter().filter(|id| !id.starts_with(CORE_PREFIX)).filter_map(|id| Some((id.clone(), self.read(id)?))).collect();
+        if requested.iter().any(|id| id.starts_with(CORE_PREFIX)) {
+            self.poll_cores(requested, &mut out);
+        }
+        out
     }
 }
 

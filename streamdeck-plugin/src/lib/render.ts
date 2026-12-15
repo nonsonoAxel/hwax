@@ -12,6 +12,9 @@ export type RenderInput = {
   mode?: Mode;
   accent?: string;
   state?: State;
+  warn?: number;
+  crit?: number;
+  strip?: boolean;
 };
 
 const FONT = "Segoe UI, Arial, sans-serif";
@@ -68,12 +71,17 @@ const f1 = (n: number): string => n.toFixed(1);
 const txt = (x: number, y: number, size: number, fill: string, body: string, weight = 400): string =>
   `<text x="${x}" y="${y}" font-family="${FONT}" font-size="${f1(size)}" font-weight="${weight}" fill="${fill}" text-anchor="middle">${body}</text>`;
 
-const value = (v: number | undefined, unit: Unit | undefined, y: number, base: number, accent: string): string => {
+const value = (v: number | undefined, unit: Unit | undefined, y: number, base: number, accent: string, cx: number, vw: number): string => {
   const [n, u] = formatParts(v, unit);
-  const fs = Math.min(base, 132 / ((n.length + u.length * 0.5) * CW));
+  const fs = Math.min(base, vw / ((n.length + u.length * 0.5) * CW));
   const tail = u ? `<tspan font-size="${f1(fs * 0.55)}" fill="${DIM}">${escapeXml(u)}</tspan>` : "";
-  return txt(72, y, fs, accent, escapeXml(n) + tail, 700);
+  return txt(cx, y, fs, accent, escapeXml(n) + tail, 700);
 };
+
+export const WARN_COLOR = "#FFB020";
+export const CRIT_COLOR = "#FF4D4F";
+export const alertColor = (v: number | undefined, warn?: number, crit?: number): string | undefined =>
+  v === undefined || !Number.isFinite(v) ? undefined : crit !== undefined && v >= crit ? CRIT_COLOR : warn !== undefined && v >= warn ? WARN_COLOR : undefined;
 
 export const sparkline = (history: number[], min: number, max: number, x0: number, y0: number, w: number, h: number, auto = false): { line: string; area: string } | null => {
   const pts = history.filter(Number.isFinite);
@@ -88,38 +96,52 @@ export const sparkline = (history: number[], min: number, max: number, x0: numbe
 
 export const renderSvg = (i: RenderInput): string => {
   const state = i.state ?? "ok";
-  const accent = safeAccent(i.accent);
-  const ls = labelSize(i.label ?? "");
-  const label = escapeXml(truncate(i.label ?? "", 128, ls));
+  const st = !!i.strip;
+  const k = <T>(key: T, strip: T): T => (st ? strip : key);
+  const w = k(W, 200);
+  const h = k(W, 100);
+  const cx = w / 2;
+  const vw = w - 12;
+  const accent = (state === "ok" && alertColor(i.value, i.warn, i.crit)) || safeAccent(i.accent);
+  const [lmax, lmin] = k([20, 14], [16, 12]);
+  const ls = labelSize(i.label ?? "", w - 16, lmax, lmin);
+  const label = escapeXml(truncate(i.label ?? "", w - 16, ls));
+  const ly = k(28, 20);
   let body = "";
   if (state === "no-sensor") {
-    body = txt(72, 66, 17, DIM, "Seleziona") + txt(72, 90, 17, DIM, "un sensore");
+    body = txt(cx, k(66, 46), 17, DIM, "Seleziona") + txt(cx, k(90, 70), 17, DIM, "un sensore");
   } else if (state === "offline") {
-    body = (label ? txt(72, 28, ls, DIM, label) : "") + `<g opacity="0.5">${txt(72, 84, 20, "#fff", "HWAX offline")}</g>`;
+    body = (label ? txt(cx, ly, ls, DIM, label) : "") + `<g opacity="0.5">${txt(cx, k(84, 64), 20, "#fff", "HWAX offline")}</g>`;
   } else if (state === "disabled") {
-    body = (label ? txt(72, 28, ls, DIM, label) : "") + `<g opacity="0.6">${txt(72, 78, 17, "#fff", "Accesso")}${txt(72, 100, 17, "#fff", "disattivato")}</g>`;
+    body = (label ? txt(cx, ly, ls, DIM, label) : "") + `<g opacity="0.6">${txt(cx, k(78, 54), 17, "#fff", "Accesso")}${txt(cx, k(100, 76), 17, "#fff", "disattivato")}</g>`;
   } else if (state === "waiting") {
-    body = txt(72, 28, ls, DIM, label) + txt(72, 94, 48, DIM, "—", 700);
+    body = txt(cx, ly, ls, DIM, label) + txt(cx, k(94, 78), k(48, 40), DIM, "—", 700);
   } else {
     const mode = i.mode ?? "text";
     const v = i.value;
     const min = i.min ?? 0;
     const max = i.max ?? 100;
-    body = txt(72, 28, ls, DIM, label);
+    body = txt(cx, ly, ls, DIM, label);
     if (mode === "bar") {
-      body += value(v, i.unit, 82, 40, accent);
-      const fw = Math.round(fraction(v ?? NaN, min, max) * 120);
-      body += `<rect x="12" y="104" width="120" height="14" rx="3" fill="#2A2A2E"/>` + (fw > 0 ? `<rect x="12" y="104" width="${fw}" height="14" rx="3" fill="${accent}"/>` : "");
+      body += value(v, i.unit, k(82, 60), k(40, 32), accent, cx, vw);
+      const bw = w - 24;
+      const by = k(104, 76);
+      const fw = Math.round(fraction(v ?? NaN, min, max) * bw);
+      body += `<rect x="12" y="${by}" width="${bw}" height="14" rx="3" fill="#2A2A2E"/>` + (fw > 0 ? `<rect x="12" y="${by}" width="${fw}" height="14" rx="3" fill="${accent}"/>` : "");
     } else if (mode === "graph") {
-      body += value(v, i.unit, 66, 34, accent);
-      body += `<line x1="8" y1="134" x2="136" y2="134" stroke="#2A2A2E" stroke-width="1"/>`;
-      const s = sparkline(i.history ?? [], min, max, 8, 80, 128, 54, i.unit === "Kbps" || i.unit === "Mbps");
+      body += value(v, i.unit, k(66, 48), k(34, 26), accent, cx, vw);
+      const sy = k(80, 56);
+      const sh = k(54, 40);
+      body += `<line x1="8" y1="${sy + sh}" x2="${w - 8}" y2="${sy + sh}" stroke="#2A2A2E" stroke-width="1"/>`;
+      const s = sparkline(i.history ?? [], min, max, 8, sy, w - 16, sh, i.unit === "Kbps" || i.unit === "Mbps");
       if (s) body += `<polygon points="${s.area}" fill="${accent}" fill-opacity="0.2"/><polyline points="${s.line}" fill="none" stroke="${accent}" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round"/>`;
     } else {
-      body += value(v, i.unit, 92, 52, accent);
+      body += value(v, i.unit, k(92, 78), k(52, 48), accent, cx, vw);
     }
   }
-  return `<svg xmlns="http://www.w3.org/2000/svg" width="${W}" height="${W}" viewBox="0 0 ${W} ${W}"><rect width="${W}" height="${W}" fill="${BG}"/>${body}</svg>`;
+  return `<svg xmlns="http://www.w3.org/2000/svg" width="${w}" height="${h}" viewBox="0 0 ${w} ${h}"><rect width="${w}" height="${h}" fill="${BG}"/>${body}</svg>`;
 };
 
 export const renderKey = (i: RenderInput): string => "data:image/svg+xml;charset=utf8," + encodeURIComponent(renderSvg(i));
+
+export const renderStrip = (i: RenderInput): string => "data:image/svg+xml;base64," + Buffer.from(renderSvg({ ...i, strip: true })).toString("base64");

@@ -8,16 +8,24 @@ mod nvidia;
 mod pawnio;
 mod pdh;
 mod storage;
+mod superio;
 
 use crate::provider::HardwareProvider;
-pub use pawnio::{kernel_status, set_disabled as pawnio_disabled, NAME as PAWNIO};
+pub use pawnio::{kernel_status, set_disabled as pawnio_disabled};
+
+/// Providers that need the PawnIO driver (removed together when the user disables it).
+pub const PAWNIO_PROVIDERS: [&str; 2] = [pawnio::NAME, superio::NAME];
 use hwax_protocol::{SensorCategory, SensorDescriptor, SensorUnit};
 
 pub const MIB: f64 = 1024.0 * 1024.0;
 pub const GIB: f64 = MIB * 1024.0;
 
-pub fn pawnio() -> Box<dyn HardwareProvider> {
-    Box::<pawnio::PawnCpu>::default()
+pub fn pawnio(name: &str) -> Option<Box<dyn HardwareProvider>> {
+    match name {
+        pawnio::NAME => Some(Box::<pawnio::PawnCpu>::default()),
+        superio::NAME => Some(Box::<superio::SuperIo>::default()),
+        _ => None,
+    }
 }
 
 pub fn all(pawnio_enabled: bool) -> Vec<Box<dyn HardwareProvider>> {
@@ -32,7 +40,7 @@ pub fn all(pawnio_enabled: bool) -> Vec<Box<dyn HardwareProvider>> {
         Box::<network::Network>::default(),
     ];
     if pawnio_enabled {
-        v.insert(1, pawnio());
+        v.splice(1..1, PAWNIO_PROVIDERS.iter().filter_map(|n| pawnio(n)));
     }
     v
 }

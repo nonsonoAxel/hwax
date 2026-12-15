@@ -4,6 +4,7 @@ const send = (o) => ws && ws.readyState === 1 && ws.send(JSON.stringify(o));
 const ask = () => send({ event: "sendToPlugin", context: uuid, payload: { event: "getSensors" } });
 const save = () => send({ event: "setSettings", context: uuid, payload: st });
 const cur = () => sensors.find((s) => s.id === st.sensorId);
+const UNITS = { Celsius: "°C", Percent: "%", Mhz: "MHz", Watt: "W", Volt: "V", Rpm: "RPM", Megabyte: "MB", Gigabyte: "GB", Kbps: "KB/s", Mbps: "MB/s" };
 
 function fill() {
   const sel = $("sensor");
@@ -21,6 +22,8 @@ function fill() {
   $("note").style.display = connected && sensors.length ? "none" : "flex";
   $("note").firstElementChild.textContent = disabled ? "Accesso esterno disattivato nelle impostazioni di HWAX" : "Daemon non raggiungibile";
   $("label").placeholder = cur() ? cur().name : "Nome predefinito del sensore";
+  const u = cur() ? UNITS[cur().unit] : "";
+  for (const k of LIMITS) $(k).placeholder = u ? "in " + u + " (vuoto = spento)" : "vuoto = spento";
   if (!st.accent) $("accent").value = cur() ? cur().color : "#4fa3ff";
 }
 
@@ -28,6 +31,7 @@ function load() {
   $("label").value = st.label || "";
   $("mode").value = st.mode || "text";
   $("interval").value = String(st.intervalMs || 1000);
+  for (const k of LIMITS) $(k).value = st[k] ?? "";
   if (st.accent) $("accent").value = st.accent;
   fill();
 }
@@ -43,6 +47,13 @@ let lt;
 $("label").oninput = (e) => {
   const v = e.target.value.slice(0, 32).trim();
   if (v) st.label = v; else delete st.label;
+  clearTimeout(lt);
+  lt = setTimeout(save, 300);
+};
+const LIMITS = ["warnAbove", "critAbove"];
+for (const k of LIMITS) $(k).oninput = (e) => {
+  const v = e.target.value.trim();
+  if (v !== "" && Number.isFinite(Number(v))) st[k] = Number(v); else delete st[k];
   clearTimeout(lt);
   lt = setTimeout(save, 300);
 };

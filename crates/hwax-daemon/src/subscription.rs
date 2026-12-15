@@ -233,11 +233,15 @@ impl Hub {
 /// Runs on the poller thread.
 fn apply_pawnio(hub: &Hub, registry: &mut Registry, enable: bool) {
     if enable {
-        if !registry.has(providers::PAWNIO) {
-            registry.add(providers::pawnio());
+        for n in providers::PAWNIO_PROVIDERS {
+            if !registry.has(n) {
+                registry.add(providers::pawnio(n).expect("known provider"));
+            }
         }
     } else {
-        registry.remove(providers::PAWNIO);
+        for n in providers::PAWNIO_PROVIDERS {
+            registry.remove(n);
+        }
         providers::pawnio_disabled();
     }
     let kernel = providers::kernel_status();

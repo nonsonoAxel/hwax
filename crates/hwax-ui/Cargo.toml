@@ -13,10 +13,11 @@ egui = { version = "0.38.0", default-features = false, features = ["default_font
 egui-winit = { version = "0.38.0", default-features = false, features = ["clipboard"] }
 egui_extras = { version = "0.38.0", default-features = false }
 egui_plot = "0.39.0"
-hwax-protocol = { version = "0.1.0", path = "../hwax-protocol" }
+hwax-protocol = { version = "0.2.0", path = "../hwax-protocol" }
 serde_json = "1.0.157"
 softbuffer = { version = "0.4.8", default-features = false }
 tungstenite = { version = "0.30.0", default-features = false, features = ["handshake"] }
+windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_System_LibraryLoader", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_Networking_WinHttp"] }
 winit = { version = "0.30.13", default-features = false, features = ["rwh_06"] }
 
 [build-dependencies]

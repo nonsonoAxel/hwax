@@ -1,20 +1,36 @@
 import streamDeck, {
   action,
   SingletonAction,
+  type DialAction,
+  type DialDownEvent,
+  type DialRotateEvent,
   type DidReceiveSettingsEvent,
   type KeyAction,
   type SendToPluginEvent,
+  type TouchTapEvent,
   type WillAppearEvent,
   type WillDisappearEvent,
 } from "@elgato/streamdeck";
 import { HwaxClient } from "../lib/client.ts";
 import { deviceLabel, LabelStore, sensorLabel } from "../lib/labels.ts";
-import { CATEGORY_COLOR, CATEGORY_ORDER, clampInterval, DEFAULT_ACCENT, type Sensor } from "../lib/protocol.ts";
-import { renderKey, type Mode, type State } from "../lib/render.ts";
+import { CATEGORY_COLOR, clampInterval, compareSensors, DEFAULT_ACCENT, stepId, type Sensor } from "../lib/protocol.ts";
+import { renderKey, renderStrip, type Mode, type State } from "../lib/render.ts";
 import { Subscriptions } from "../lib/subscription.ts";
 
-type Settings = { sensorId?: string; label?: string; mode?: Mode; accent?: string; intervalMs?: number };
-type Entry = { action: KeyAction<Settings>; sensorId?: string; label: string; mode: Mode; accent?: string; intervalMs: number; last: number; img: string };
+type Settings = { sensorId?: string; label?: string; mode?: Mode; accent?: string; intervalMs?: number; warnAbove?: number; critAbove?: number };
+type Entry = {
+  action: KeyAction<Settings> | DialAction<Settings>;
+  settings: Settings;
+  sensorId?: string;
+  label: string;
+  mode: Mode;
+  accent?: string;
+  intervalMs: number;
+  warnAbove?: number;
+  critAbove?: number;
+  last: number;
+  img: string;
+};
 
 const HISTORY = 20;
 const MODES = ["text", "bar", "graph"];
@@ -34,19 +50,36 @@ const subs = new Subscriptions(
   },
 );
 
-const normalize = (s: Settings): Pick<Entry, "sensorId" | "label" | "mode" | "accent" | "intervalMs"> => ({
+const num = (v: unknown): number | undefined => (typeof v === "number" && Number.isFinite(v) ? v : undefined);
+
+const normalize = (s: Settings): Pick<Entry, "sensorId" | "label" | "mode" | "accent" | "intervalMs" | "warnAbove" | "critAbove"> => ({
   sensorId: typeof s.sensorId === "string" && s.sensorId ? s.sensorId : undefined,
   label: typeof s.label === "string" ? s.label.slice(0, 32) : "",
   mode: MODES.includes(s.mode as string) ? (s.mode as Mode) : "text",
   accent: typeof s.accent === "string" && /^#[0-9a-fA-F]{6}$/.test(s.accent) ? s.accent : undefined,
   intervalMs: clampInterval(s.intervalMs ?? 1000),
+  warnAbove: num(s.warnAbove),
+  critAbove: num(s.critAbove),
 });
+
+const apply = (e: Entry, s: Settings): void => {
+  e.settings = s;
+  Object.assign(e, normalize(s));
+  subs.set(e.action.id, e);
+  draw(e, true);
+};
+
+const patch = (e: Entry, p: Settings): void => {
+  const s = { ...e.settings, ...p };
+  void e.action.setSettings(s);
+  apply(e, s);
+};
 
 const draw = (e: Entry, force = false): void => {
   const sensor = e.sensorId ? byId.get(e.sensorId) : undefined;
   const v = e.sensorId ? values.get(e.sensorId) : undefined;
   const state: State = !e.sensorId ? "no-sensor" : !client.connected ? (client.disabled ? "disabled" : "offline") : v === undefined ? "waiting" : "ok";
-  const img = renderKey({
+  const input = {
     label: e.label || (sensor ? sensorLabel(labels.labels, sensor) : (e.sensorId ?? "")),
     value: v,
     unit: sensor?.unit,
@@ -56,33 +89,33 @@ const draw = (e: Entry, force = false): void => {
     mode: e.mode,
     accent: e.accent ?? (sensor ? CATEGORY_COLOR[sensor.category] : DEFAULT_ACCENT),
     state,
-  });
+    warn: e.warnAbove,
+    crit: e.critAbove,
+  };
+  const a = e.action;
+  const img = a.isDial() ? renderStrip(input) : renderKey(input);
   e.last = Date.now();
   if (force || img !== e.img) {
     e.img = img;
-    void e.action.setImage(img);
+    void (a.isDial() ? a.setFeedback({ strip: img }) : a.setImage(img));
   }
 };
 
 const drawAll = (): void => entries.forEach((e) => draw(e, true));
 
-const sensorsPayload = () => ({
-  event: "sensors",
-  connected: client.connected,
-  disabled: client.disabled,
-  sensors: [...(client.sensors ?? [])]
+const sortedSensors = () =>
+  [...(client.sensors ?? [])]
     .map((s) => ({
       id: s.id,
       category: s.category,
+      unit: s.unit,
       color: CATEGORY_COLOR[s.category],
       device: deviceLabel(labels.labels, s.category, s.device),
       name: sensorLabel(labels.labels, s),
     }))
-    .sort(
-      (a, b) =>
-        CATEGORY_ORDER.indexOf(a.category) - CATEGORY_ORDER.indexOf(b.category) || a.device.localeCompare(b.device) || a.name.localeCompare(b.name),
-    ),
-});
+    .sort(compareSensors);
+
+const sensorsPayload = () => ({ event: "sensors", connected: client.connected, disabled: client.disabled, sensors: sortedSensors() });
 
 const pushToPI = (): void => {
   if (streamDeck.ui.action) void streamDeck.ui.sendToPropertyInspector(sensorsPayload());
@@ -119,14 +152,19 @@ client.onTick = (vals) => {
   for (const e of entries.values()) if (now - e.last >= e.intervalMs * 0.9) draw(e);
 };
 
+const cycleMode = (id: string): void => {
+  const e = entries.get(id);
+  if (e) patch(e, { mode: MODES[(MODES.indexOf(e.mode) + 1) % MODES.length] as Mode });
+};
+
 @action({ UUID: "com.hwax.monitor.sensor" })
 export class SensorDisplay extends SingletonAction<Settings> {
   override async onWillAppear(ev: WillAppearEvent<Settings>): Promise<void> {
-    if (!ev.action.isKey()) return;
-    const e: Entry = { action: ev.action, ...normalize(ev.payload.settings), last: 0, img: "" };
+    if (!ev.action.isKey() && !ev.action.isDial()) return;
+    const e: Entry = { action: ev.action, settings: ev.payload.settings, ...normalize(ev.payload.settings), last: 0, img: "" };
     entries.set(ev.action.id, e);
     subs.set(ev.action.id, e);
-    void ev.action.setTitle("");
+    if (ev.action.isKey()) void ev.action.setTitle("");
     draw(e, true);
     const before = labels.labels;
     await labels.refresh();
@@ -140,10 +178,22 @@ export class SensorDisplay extends SingletonAction<Settings> {
 
   override onDidReceiveSettings(ev: DidReceiveSettingsEvent<Settings>): void {
     const e = entries.get(ev.action.id);
-    if (!e) return;
-    Object.assign(e, normalize(ev.payload.settings));
-    subs.set(ev.action.id, e);
-    draw(e, true);
+    if (e) apply(e, ev.payload.settings);
+  }
+
+  override onDialRotate(ev: DialRotateEvent<Settings>): void {
+    const e = entries.get(ev.action.id);
+    const id = e && stepId(sortedSensors().map((s) => s.id), e.sensorId, ev.payload.ticks);
+    // Label and thresholds belong to the previous sensor (other unit): drop them.
+    if (e && id) patch(e, { sensorId: id, label: undefined, warnAbove: undefined, critAbove: undefined });
+  }
+
+  override onDialDown(ev: DialDownEvent<Settings>): void {
+    cycleMode(ev.action.id);
+  }
+
+  override onTouchTap(ev: TouchTapEvent<Settings>): void {
+    cycleMode(ev.action.id);
   }
 
   override async onSendToPlugin(ev: SendToPluginEvent<{ event?: string }, Settings>): Promise<void> {

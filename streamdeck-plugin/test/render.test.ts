@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { escapeXml, formatValue, fraction, renderKey, renderSvg, sparkline, truncate } from "../src/lib/render.ts";
+import { alertColor, escapeXml, formatValue, fraction, renderKey, renderStrip, renderSvg, sparkline, truncate } from "../src/lib/render.ts";
 
 const base = { label: "CPU", value: 42, unit: "Percent" as const, min: 0, max: 100, accent: "#4FA3FF" };
 
@@ -76,4 +76,26 @@ test("disabled state", () => {
   const s = renderSvg({ label: "CPU", state: "disabled" });
   assert.match(s, /Accesso/);
   assert.match(s, /disattivato/);
+});
+
+test("alert thresholds", () => {
+  assert.equal(alertColor(50, 60, 90), undefined);
+  assert.equal(alertColor(60, 60, 90), "#FFB020");
+  assert.equal(alertColor(95, 60, 90), "#FF4D4F");
+  assert.equal(alertColor(95, undefined, 90), "#FF4D4F");
+  assert.equal(alertColor(95), undefined);
+  assert.equal(alertColor(undefined, 0, 0), undefined);
+  assert.ok(renderSvg({ ...base, mode: "bar", warn: 40 }).includes('fill="#FFB020"'));
+  assert.ok(renderSvg({ ...base, crit: 40, warn: 10 }).includes('fill="#FF4D4F"'));
+  assert.ok(!renderSvg({ ...base, warn: 40, state: "waiting" }).includes("#FFB020"));
+});
+
+test("strip is 200x100 and renders every mode", () => {
+  for (const mode of ["text", "bar", "graph"] as const) {
+    const s = renderSvg({ ...base, mode, history: [10, 20, 30], strip: true });
+    assert.ok(s.includes('width="200" height="100"') && s.includes("42"));
+  }
+  const u = renderStrip(base);
+  assert.ok(u.startsWith("data:image/svg+xml;base64,"));
+  assert.ok(Buffer.from(u.slice(26), "base64").toString().includes('viewBox="0 0 200 100"'));
 });

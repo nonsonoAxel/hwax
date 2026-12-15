@@ -71,7 +71,7 @@ Source: "{#Root}\crates\hwax-daemon\pawnio\README.md"; DestDir: "{app}\licenses"
 [Icons]
 Name: "{autoprograms}\HWAX"; Filename: "{app}\hwax.exe"
 Name: "{autodesktop}\HWAX"; Filename: "{app}\hwax.exe"; Tasks: desktopicon
-Name: "{userstartup}\HWAX"; Filename: "{app}\hwax.exe"; Tasks: startup
+Name: "{userstartup}\HWAX"; Filename: "{app}\hwax.exe"; Parameters: "--tray"; Tasks: startup
 
 [Run]
 Filename: "{app}\hwax.exe"; Description: "{cm:RunUi}"; Flags: postinstall nowait skipifsilent runasoriginaluser

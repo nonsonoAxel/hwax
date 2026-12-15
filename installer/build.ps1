@@ -5,6 +5,15 @@ $root = Split-Path $PSScriptRoot -Parent
 $version = (Select-String -Path "$root\Cargo.toml" -Pattern '^version\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
 $iscc = @("$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe", "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe") | Where-Object { Test-Path $_ } | Select-Object -First 1
 if (-not $iscc) { throw 'ISCC.exe not found: winget install JRSoftware.InnoSetup' }
+# Optional code signing: set HWAX_SIGN_THUMBPRINT to the SHA-1 thumbprint of a code-signing certificate in the
+# user certificate store (removes the "Unknown publisher" SmartScreen prompt). Unset = unsigned build.
+function Sign([string[]]$files) {
+    if (-not $env:HWAX_SIGN_THUMBPRINT) { return }
+    $st = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\signtool.exe" -ErrorAction SilentlyContinue | Sort-Object FullName | Select-Object -Last 1
+    if (-not $st) { throw "signtool.exe not found (Windows SDK)" }
+    & $st.FullName sign /sha1 $env:HWAX_SIGN_THUMBPRINT /fd sha256 /tr http://timestamp.digicert.com /td sha256 $files
+    if ($LASTEXITCODE) { throw "signing failed" }
+}
 
 Push-Location $root
 try {
@@ -19,6 +28,7 @@ try {
         if ($LASTEXITCODE) { throw "cargo build $p failed (if the HWAX service runs from target\release, stop it first)" }
     }
 
+    Sign "$root\target\dist\release\hwax-daemon.exe", "$root\target\dist\release\hwax.exe"
     Remove-Item Env:CARGO_ENCODED_RUSTFLAGS, Env:CARGO_TARGET_DIR
     Push-Location streamdeck-plugin
     npm run build
@@ -30,6 +40,7 @@ try {
 
     & $iscc /Qp "/DAppVersion=$version" "$PSScriptRoot\hwax.iss"
     if ($LASTEXITCODE) { throw 'ISCC failed' }
+    Sign "$PSScriptRoot\Output\HWAX-Setup-$version.exe"
     Get-Item "$PSScriptRoot\Output\HWAX-Setup-$version.exe" | Select-Object Name, @{n = 'MB'; e = { [math]::Round($_.Length / 1MB, 2) } }
 }
 finally { Pop-Location }

@@ -26,3 +26,11 @@ export const clampInterval = (n: unknown): number => {
   const v = Number(n);
   return Number.isFinite(v) ? Math.min(MAX_INTERVAL, Math.max(MIN_INTERVAL, Math.round(v))) : DEFAULT_INTERVAL;
 };
+export const compareSensors = (a: { category: Category; device: string; name: string }, b: { category: Category; device: string; name: string }): number =>
+  CATEGORY_ORDER.indexOf(a.category) - CATEGORY_ORDER.indexOf(b.category) || a.device.localeCompare(b.device) || a.name.localeCompare(b.name);
+export const stepId = (ids: string[], cur: string | undefined, delta: number): string | undefined => {
+  const n = ids.length;
+  if (!n) return undefined;
+  const i = cur === undefined ? -1 : ids.indexOf(cur);
+  return i < 0 ? ids[delta > 0 ? 0 : n - 1] : ids[(((i + delta) % n) + n) % n];
+};

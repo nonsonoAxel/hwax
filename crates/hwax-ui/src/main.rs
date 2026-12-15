@@ -5,6 +5,8 @@ mod net;
 mod raster;
 mod shell;
 mod theme;
+mod tray;
+mod update;
 
 use egui::{vec2, Align, Color32, CornerRadius, FontId, Layout, Margin, Rect, RichText, Sense, Ui};
 use egui_extras::{Column, TableBuilder};
@@ -88,6 +90,8 @@ struct App {
     index: HashMap<SensorId, usize>,
     groups: Vec<Group>,
     collapsed: HashSet<String>,
+    /// Width of the right-hand toolbar controls in the previous frame (pills wrap before them).
+    tool_right: f32,
     open_series: HashSet<String>,
     query: String,
     pill: Pill,
@@ -105,6 +109,7 @@ struct App {
     /// Last value confirmed by the daemon; switches never show an optimistic value.
     daemon: Option<DaemonSettings>,
     pending_settings: bool,
+    updater: Option<update::Updater>,
 }
 
 const SYS_THEME_EVERY: Duration = Duration::from_secs(3);
@@ -124,6 +129,7 @@ impl App {
             index: HashMap::new(),
             groups: Vec::new(),
             collapsed: HashSet::new(),
+            tool_right: 340.0,
             open_series: HashSet::new(),
             query: String::new(),
             pill: Pill::All,
@@ -140,6 +146,7 @@ impl App {
             settings_open: false,
             daemon: None,
             pending_settings: false,
+            updater: None,
         }
     }
 
@@ -369,10 +376,23 @@ impl App {
                     theme::warn_icon(ui, pal().warn);
                     ui.label(RichText::new("Modalità User-Mode attiva: PawnIO non rilevato.").font(semibold(13.0)).color(pal().banner_title))
                         .on_hover_text(reason_it(reason));
-                    ui.label(RichText::new(format!("Sensori nascosti: {}.", hidden_sensors.join(", "))).size(13.0).color(pal().banner_text))
+                    ui.label(RichText::new(format!("Sensori nascosti: {}.", hidden_sensors.iter().map(|s| hidden_it(s)).collect::<Vec<_>>().join(", "))).size(13.0).color(pal().banner_text))
                         .on_hover_text(reason_it(reason));
                 });
             });
+    }
+
+    fn update_banner(&self, ui: &mut Ui) {
+        let Some(r) = self.updater.as_ref().and_then(|u| u.latest.as_ref()).filter(|_| self.prefs.check_updates) else { return };
+        egui::Frame::new().fill(pal().banner_bg).inner_margin(Margin::symmetric(14, 7)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(format!("È disponibile HWAX {}", r.version)).size(13.0).color(pal().banner_text));
+                if ui.button("Scarica").clicked() {
+                    update::open(&r.url);
+                }
+            });
+        });
     }
 
     fn toolbar(&mut self, ui: &mut Ui) {
@@ -391,12 +411,16 @@ impl App {
             theme::search_icon(ui, r.rect.left_center() + vec2(14.0, -1.5), if r.has_focus() { pal().text } else { pal().text_faint });
             ui.add_space(6.0);
             ui.spacing_mut().item_spacing.x = 6.0;
-            for (p, n) in Pill::ALL.into_iter().zip(counts) {
-                if theme::pill(ui, p.label(), n, self.pill == p, accent(p.category())).clicked() {
-                    self.pill = p;
+            let w = (ui.available_width() - self.tool_right - 8.0).max(120.0);
+            ui.allocate_ui_with_layout(vec2(w, 0.0), Layout::left_to_right(Align::Center).with_main_wrap(true), |ui| {
+                ui.spacing_mut().item_spacing.y = 6.0;
+                for (p, n) in Pill::ALL.into_iter().zip(counts) {
+                    if theme::pill(ui, p.label(), n, self.pill == p, accent(p.category())).clicked() {
+                        self.pill = p;
+                    }
                 }
-            }
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            });
+            self.tool_right = ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if theme::gear_button(ui, self.settings_open).on_hover_text("Impostazioni").clicked() {
                     self.settings_open = !self.settings_open;
                 }
@@ -407,7 +431,8 @@ impl App {
                 if theme::switch(ui, &mut self.sparkline, "Sparkline").changed() && !self.sparkline {
                     self.history = HashMap::new();
                 }
-            });
+                ui.min_rect().width()
+            }).inner;
         });
     }
 
@@ -442,6 +467,28 @@ impl App {
                 }
             });
             ui.separator();
+            let mut flip = (false, false);
+            ui.horizontal(|ui| {
+                flip.0 = theme::toggle(ui, self.prefs.close_to_tray, "", true).clicked();
+                ui.label(RichText::new("Chiudi nell'area di notifica").font(semibold(13.5)).color(p.text));
+            });
+            ui.label(sub("Il pulsante di chiusura nasconde HWAX vicino all'orologio invece di uscire. Per uscire usa il menu dell'icona."));
+            ui.horizontal(|ui| {
+                flip.1 = theme::toggle(ui, self.prefs.check_updates, "", true).clicked();
+                ui.label(RichText::new("Controlla aggiornamenti").font(semibold(13.5)).color(p.text));
+            });
+            ui.label(sub("Cerca nuove versioni su GitHub all'avvio e ogni 24 ore. Non scarica né installa nulla da solo."));
+            if flip != (false, false) {
+                self.prefs.close_to_tray ^= flip.0;
+                self.prefs.check_updates ^= flip.1;
+                if flip.1 {
+                    self.updater.iter().for_each(|u| u.enable(self.prefs.check_updates));
+                }
+                if let Err(e) = self.prefs.save() {
+                    self.last_error = Some(e);
+                }
+            }
+            ui.separator();
             let live = matches!(self.conn, Conn::Connected);
             let note = if !live { Some("Daemon non connesso") } else if self.daemon.is_none() { Some("Caricamento…") } else { None };
             let can = note.is_none() && !self.pending_settings;
@@ -462,7 +509,7 @@ impl App {
                 if theme::toggle(ui, cur.pawnio_enabled, "", can).clicked() {
                     set.1 = Some(!cur.pawnio_enabled);
                 }
-                ui.label(RichText::new("Driver PawnIO (temperatura e potenza CPU)").font(semibold(13.5)).color(p.text));
+                ui.label(RichText::new("Driver PawnIO (sensori CPU e scheda madre)").font(semibold(13.5)).color(p.text));
             });
             match &self.kernel {
                 Some(KernelStatus::Active { driver }) => {
@@ -814,7 +861,14 @@ impl shell::App for App {
     fn logic(&mut self, ctx: &egui::Context, minimized: bool) {
         self.apply_theme(ctx);
         self.drain();
+        if let Some(u) = &mut self.updater {
+            u.poll();
+        }
         self.sync_subscription(minimized);
+    }
+
+    fn close_to_tray(&self) -> bool {
+        self.prefs.close_to_tray
     }
 
     fn ui(&mut self, ui: &mut Ui) {
@@ -822,6 +876,7 @@ impl shell::App for App {
         let view = self.compute_view();
         egui::Panel::top("top").frame(egui::Frame::new().fill(pal().bg)).show(ui, |ui| {
             self.banner(ui);
+            self.update_banner(ui);
             egui::Frame::new().inner_margin(Margin { left: 12, right: 12, top: 10, bottom: 10 }).show(ui, |ui| self.toolbar(ui));
         });
         egui::Panel::bottom("status")
@@ -853,16 +908,28 @@ impl shell::App for App {
 }
 
 fn main() -> Result<(), winit::error::EventLoopError> {
-    let opts = shell::Options { title: "HWAX", size: [980.0, 680.0], min_size: [640.0, 360.0] };
+    let start_hidden = std::env::args().any(|a| a == "--tray");
+    let opts = shell::Options { title: "HWAX", size: [1120.0, 680.0], min_size: [640.0, 360.0], start_hidden };
     shell::run(opts, |ctx, wake| {
         theme::install(ctx);
-        let mut app = App::new(wake);
+        let mut app = App::new(wake.clone());
+        app.updater = Some(update::Updater::spawn(app.prefs.check_updates, wake));
         app.apply_theme(ctx);
         app
     })
 }
 
 /// Italian text for the daemon's (English, protocol-level) fallback reasons.
+fn hidden_it(s: &str) -> &str {
+    match s {
+        "CPU Temperatures" => "temperature CPU",
+        "CPU Package Power" => "potenza CPU",
+        "CPU Core Clocks & Power" | "CPU Core Clocks (MSR)" => "frequenze e potenza per core",
+        "Motherboard Fans & Voltages" => "ventole e tensioni della scheda madre",
+        _ => s,
+    }
+}
+
 fn reason_it(reason: &str) -> String {
     const MAP: &[(&str, &str)] = &[
         ("PawnIO disabled in settings (driver unloaded)", "disattivato nelle impostazioni (driver scaricato)"),
@@ -909,7 +976,7 @@ mod tests {
     fn sensor_list_swap_keeps_stats_and_settings_panel_works() {
         let ctx = egui::Context::default();
         theme::install(&ctx);
-        let mut app = App::new(Box::new(|| {}));
+        let mut app = App::new(std::sync::Arc::new(|| {}));
         let (tx, sent) = std::sync::mpsc::channel();
         (app.tx, app.rx, app.prefs, app.labels) = (tx, std::sync::mpsc::channel().1, Prefs::default(), model::Labels::default());
         app.sparkline = true;
@@ -962,7 +1029,7 @@ mod tests {
     fn table_rows_take_clicks_and_context_menu() {
         let ctx = egui::Context::default();
         theme::install(&ctx);
-        let mut app = App::new(Box::new(|| {}));
+        let mut app = App::new(std::sync::Arc::new(|| {}));
         app.labels = model::Labels::default();
         let d = |id: &str| SensorDescriptor {
             id: id.into(),
