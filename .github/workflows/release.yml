@@ -1,0 +1,48 @@
+name: Release
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: streamdeck-plugin/package-lock.json
+      - run: npm ci
+        working-directory: streamdeck-plugin
+      - run: choco install innosetup -y --no-progress
+      - name: Read version
+        shell: pwsh
+        run: |
+          $v = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
+          if ($env:GITHUB_REF_TYPE -eq "tag" -and "v$v" -ne $env:GITHUB_REF_NAME) { throw "tag $env:GITHUB_REF_NAME != Cargo version $v" }
+          "VERSION=$v" >> $env:GITHUB_ENV
+      - run: cargo test --workspace
+      - name: Build installer
+        shell: powershell
+        run: |
+          & .\installer\build.ps1
+          if (-not (Test-Path "installer\Output\HWAX-Setup-$env:VERSION.exe")) { exit 1 }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: installer
+          path: installer/Output/*.exe
+      - name: Publish release
+        if: github.ref_type == 'tag'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $exe = "installer\Output\HWAX-Setup-$env:VERSION.exe"
+          gh release view $env:GITHUB_REF_NAME *> $null
+          if ($LASTEXITCODE) { gh release create $env:GITHUB_REF_NAME $exe --title "HWAX $env:VERSION" --generate-notes }
+          else { gh release upload $env:GITHUB_REF_NAME $exe --clobber }
+          if ($LASTEXITCODE) { exit 1 }
