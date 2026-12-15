@@ -16,6 +16,9 @@ use tracing::{debug, info, warn};
 const MAX_CLIENTS: usize = 64;
 const MAX_MESSAGE: usize = 64 * 1024;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Real clients (UI, Stream Deck) send a request right after connecting; silent ones are dropped so they cannot hold the
+/// MAX_CLIENTS slots. Pings do not count.
+const FIRST_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub async fn serve(addr: SocketAddr, hub: Arc<Hub>) -> anyhow::Result<()> {
     let listener = TcpListener::bind(addr).await?;
@@ -135,9 +138,24 @@ async fn handle(stream: TcpStream, peer: SocketAddr, hub: &Hub) -> anyhow::Resul
         anyhow::Ok(())
     };
     let reader = async {
-        while let Some(msg) = source.next().await {
+        let deadline = tokio::time::Instant::now() + FIRST_REQUEST_TIMEOUT;
+        let mut greeted = false;
+        loop {
+            let next = source.next();
+            let msg = if greeted {
+                next.await
+            } else if let Ok(m) = tokio::time::timeout_at(deadline, next).await {
+                m
+            } else {
+                debug!(client = id, "no request within the deadline, closing");
+                break;
+            };
+            let Some(msg) = msg else { break };
             let reply = match msg? {
-                Message::Text(t) => handle_text(hub, id, ui, t.as_str()),
+                Message::Text(t) => {
+                    greeted = true;
+                    handle_text(hub, id, ui, t.as_str())
+                }
                 Message::Binary(_) => Some(ServerMessage::Error {
                     code: ErrorCode::InvalidRequest,
                     message: "Binary frames are not supported".into(),
