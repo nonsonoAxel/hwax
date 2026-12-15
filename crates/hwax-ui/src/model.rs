@@ -2,6 +2,7 @@ use crate::theme::ThemeChoice;
 use hwax_protocol::{SensorCategory, SensorDescriptor, SensorUnit};
 use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 pub const HISTORY_LEN: usize = 60;
 
@@ -126,18 +127,30 @@ impl Labels {
     }
 }
 
-/// UI preferences in `%APPDATA%\HWAX\ui.json` (`{"theme":"dark"|"light"|"system","close_to_tray":bool,"check_updates":bool}`);
-/// missing/invalid keys → defaults (theme dark, both flags on).
+/// UI preferences in `%APPDATA%\HWAX\ui.json` (`{"theme":"dark"|"light"|"system","close_to_tray":bool,"check_updates":bool,
+/// "notify_alerts":bool,"tray_sensor":"<id>"|"","alerts":{"<id>":threshold}}`); missing/invalid keys → defaults (theme dark, flags on,
+/// `tray_sensor` absent = automatic CPU temperature, `""` = plain logo, no alerts).
 pub struct Prefs {
     pub theme: ThemeChoice,
     pub close_to_tray: bool,
     pub check_updates: bool,
+    pub notify_alerts: bool,
+    pub tray_sensor: Option<String>,
+    pub alerts: BTreeMap<String, f64>,
     path: Option<PathBuf>,
 }
 
 impl Default for Prefs {
     fn default() -> Self {
-        Prefs { theme: ThemeChoice::default(), close_to_tray: true, check_updates: true, path: None }
+        Prefs {
+            theme: ThemeChoice::default(),
+            close_to_tray: true,
+            check_updates: true,
+            notify_alerts: true,
+            tray_sensor: None,
+            alerts: BTreeMap::new(),
+            path: None,
+        }
     }
 }
 
@@ -158,7 +171,10 @@ impl Prefs {
         let Some(path) = &self.path else { return Ok(()) };
         let tmp = path.with_extension("json.tmp");
         let json = serde_json::to_vec_pretty(
-            &serde_json::json!({ "theme": self.theme.key(), "close_to_tray": self.close_to_tray, "check_updates": self.check_updates }),
+            &serde_json::json!({
+                "theme": self.theme.key(), "close_to_tray": self.close_to_tray, "check_updates": self.check_updates,
+                "notify_alerts": self.notify_alerts, "tray_sensor": self.tray_sensor, "alerts": self.alerts,
+            }),
         )
         .map_err(|e| e.to_string())?;
         path.parent()
@@ -173,7 +189,47 @@ fn parse(bytes: &[u8]) -> Prefs {
     let v = serde_json::from_slice::<serde_json::Value>(bytes).unwrap_or_default();
     let flag = |k| v.get(k).and_then(serde_json::Value::as_bool).unwrap_or(true);
     let theme = v.get("theme").and_then(|t| ThemeChoice::from_key(t.as_str()?)).unwrap_or_default();
-    Prefs { theme, close_to_tray: flag("close_to_tray"), check_updates: flag("check_updates"), path: None }
+    let alerts = v
+        .get("alerts")
+        .and_then(serde_json::Value::as_object)
+        .map(|m| m.iter().filter_map(|(k, t)| Some((k.clone(), t.as_f64().filter(|t| t.is_finite())?))).collect())
+        .unwrap_or_default();
+    let tray_sensor = v.get("tray_sensor").and_then(serde_json::Value::as_str).map(str::to_owned);
+    Prefs { theme, close_to_tray: flag("close_to_tray"), check_updates: flag("check_updates"), notify_alerts: flag("notify_alerts"), tray_sensor, alerts, path: None }
+}
+
+pub const ALERT_COOLDOWN: Duration = Duration::from_secs(300);
+
+/// Per-sensor threshold latch: fires on a rising crossing, re-arms below `threshold - 3%`, at most once per `ALERT_COOLDOWN`.
+#[derive(Default)]
+pub struct AlertState {
+    fired: bool,
+    last: Option<Instant>,
+}
+
+impl AlertState {
+    pub fn update(&mut self, v: f64, threshold: f64, now: Instant) -> bool {
+        if v >= threshold {
+            if self.fired {
+                return false;
+            }
+            self.fired = true;
+            let due = self.last.is_none_or(|t| now.duration_since(t) >= ALERT_COOLDOWN);
+            if due {
+                self.last = Some(now);
+            }
+            return due;
+        }
+        if v < threshold - threshold.abs() * 0.03 {
+            self.fired = false;
+        }
+        false
+    }
+}
+
+/// Threshold typed by the user (decimal comma accepted); `None` if not a finite number.
+pub fn parse_threshold(s: &str) -> Option<f64> {
+    s.trim().replace(',', ".").parse::<f64>().ok().filter(|v| v.is_finite())
 }
 
 /// Number and unit separately, so the unit can be drawn dimmer.
@@ -299,7 +355,23 @@ mod tests {
             let d = parse(bad);
             assert_eq!((d.theme, d.close_to_tray, d.check_updates), (ThemeChoice::Dark, true, true));
         }
-        let l = parse(br#"{"theme":"light","close_to_tray":false}"#);
-        assert_eq!((l.theme, l.close_to_tray, l.check_updates), (ThemeChoice::Light, false, true));
+        let l = parse(br#"{"theme":"light","close_to_tray":false,"notify_alerts":false,"tray_sensor":"","alerts":{"a":90,"b":"x"}}"#);
+        assert_eq!((l.theme, l.close_to_tray, l.check_updates, l.notify_alerts), (ThemeChoice::Light, false, true, false));
+        assert_eq!((l.tray_sensor.as_deref(), l.alerts.len(), l.alerts.get("a")), (Some(""), 1, Some(&90.0)));
+        assert!(parse(b"{}").tray_sensor.is_none());
+    }
+
+    #[test]
+    fn alert_hysteresis_and_cooldown() {
+        let t0 = Instant::now();
+        let at = |s| t0 + Duration::from_secs(s);
+        let mut a = AlertState::default();
+        let r: Vec<bool> = [(80.0, 0), (95.0, 1), (96.0, 2), (91.0, 3), (95.0, 4), (80.0, 5), (95.0, 6), (80.0, 400), (95.0, 401)]
+            .iter()
+            .map(|&(v, s)| a.update(v, 90.0, at(s)))
+            .collect();
+        assert_eq!(r, [false, true, false, false, false, false, false, false, true]);
+        assert_eq!(parse_threshold(" 87,5 "), Some(87.5));
+        assert_eq!((parse_threshold("x"), parse_threshold("inf")), (None, None));
     }
 }

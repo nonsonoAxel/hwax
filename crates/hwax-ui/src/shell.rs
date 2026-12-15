@@ -1,6 +1,6 @@
 //! Minimal winit + egui-winit + softbuffer host (replaces eframe to avoid loading a GPU driver).
 use crate::raster::Raster;
-use crate::tray::Tray;
+use crate::tray::{Tray, TrayState};
 use egui::ViewportId;
 use std::num::NonZeroU32;
 use std::rc::Rc;
@@ -17,6 +17,8 @@ pub trait App {
     fn logic(&mut self, ctx: &egui::Context, minimized: bool);
     fn ui(&mut self, ui: &mut egui::Ui);
     fn close_to_tray(&self) -> bool;
+    /// Polled after `logic`; balloons in the returned state are consumed.
+    fn tray(&mut self) -> TrayState;
 }
 
 pub struct Options {
@@ -55,7 +57,7 @@ struct Shell<A> {
 
 pub type Waker = Arc<dyn Fn() + Send + Sync>;
 
-pub fn run<A: App>(opts: Options, make: impl FnOnce(&egui::Context, Waker) -> A) -> Result<(), winit::error::EventLoopError> {
+pub fn run<A: App>(opts: Options, make: impl FnOnce(&egui::Context, Waker, Waker) -> A) -> Result<(), winit::error::EventLoopError> {
     let event_loop = EventLoop::<Ev>::with_user_event().build()?;
     let proxy = event_loop.create_proxy();
     let ctx = egui::Context::default();
@@ -68,9 +70,13 @@ pub fn run<A: App>(opts: Options, make: impl FnOnce(&egui::Context, Waker) -> A)
     let waker: Waker = Arc::new(move || {
         let _ = wake_proxy.send_event(Ev::Repaint(Instant::now()));
     });
+    let quit_proxy = event_loop.create_proxy();
+    let quit: Waker = Arc::new(move || {
+        let _ = quit_proxy.send_event(Ev::Quit);
+    });
     let tray = Tray::new(event_loop.create_proxy());
     let hidden = opts.start_hidden && tray.is_some();
-    let app = make(&ctx, waker);
+    let app = make(&ctx, waker, quit);
     let mut shell = Shell { opts, ctx, app, gfx: None, raster: Raster::default(), next: Some(Instant::now()), tray, hidden };
     event_loop.run_app(&mut shell)
 }
@@ -95,6 +101,10 @@ impl<A: App> Shell<A> {
     fn frame(&mut self) {
         let minimized = self.minimized();
         self.app.logic(&self.ctx, minimized);
+        let st = self.app.tray();
+        if let Some(t) = &mut self.tray {
+            t.update(st);
+        }
         let Some(g) = self.gfx.as_mut() else { return };
         let light = crate::theme::is_light();
         if g.light != Some(light) {

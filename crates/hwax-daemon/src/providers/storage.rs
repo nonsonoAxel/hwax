@@ -14,10 +14,17 @@ use windows_sys::Win32::System::IO::DeviceIoControl;
 
 const MAX_DISKS: u32 = 32;
 const TEMP_MIN_INTERVAL: Duration = Duration::from_millis(5000);
+const HEALTH_MIN_INTERVAL: Duration = Duration::from_secs(60);
+const HEALTH: [(&str, &str, U, f64); 3] = [
+    ("life", "Life Remaining", U::Percent, 100.0),
+    ("spare", "Available Spare", U::Percent, 100.0),
+    ("written_gb", "Data Written", U::Gigabyte, 500_000.0),
+];
 
 struct Disk {
     handle: HANDLE,
     temp_cache: Option<(Instant, Option<f64>)>,
+    health_cache: Option<(Instant, Option<[f64; 3]>)>,
 }
 
 impl Drop for Disk {
@@ -34,7 +41,7 @@ struct IoQuery {
 
 #[derive(Default)]
 pub struct Storage {
-    temps: BTreeMap<u32, Disk>,
+    disks: BTreeMap<u32, Disk>,
     io: Option<IoQuery>,
 }
 
@@ -62,7 +69,11 @@ fn query_property(h: HANDLE, prop: STORAGE_PROPERTY_ID, buf: &mut [u64]) -> usiz
             null_mut(),
         )
     };
-    if ok == 0 { 0 } else { (ret as usize).min(buf.len() * 8) }
+    if ok == 0 {
+        0
+    } else {
+        (ret as usize).min(buf.len() * 8)
+    }
 }
 
 fn read_model(h: HANDLE) -> Option<String> {
@@ -93,6 +104,44 @@ fn read_temp(h: HANDLE) -> Option<f64> {
     (d.InfoCount > 0 && t > 0 && t < 150).then_some(f64::from(t))
 }
 
+/// NVMe SMART / Health log (page 0x02) via StorageDeviceProtocolSpecificProperty, ProtocolTypeNvme, NVMeDataTypeLogPage.
+fn read_health(h: HANDLE) -> Option<[f64; 3]> {
+    const HDR: usize = 8 + 40;
+    const LEN: usize = HDR + 512;
+    let mut buf = [0u64; LEN / 8];
+    let b = unsafe { std::slice::from_raw_parts_mut(buf.as_mut_ptr().cast::<u8>(), LEN) };
+    for (i, w) in [50u32, 0, 3, 2, 0x02, 0, 40, 512].iter().enumerate() {
+        b[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+    }
+    let mut ret = 0u32;
+    let ok = unsafe {
+        DeviceIoControl(
+            h,
+            IOCTL_STORAGE_QUERY_PROPERTY,
+            b.as_ptr().cast(),
+            LEN as u32,
+            b.as_mut_ptr().cast(),
+            LEN as u32,
+            &mut ret,
+            null_mut(),
+        )
+    };
+    if ok == 0 || (ret as usize) < HDR + 64 {
+        return None;
+    }
+    let off = 8 + u32::from_le_bytes(b[24..28].try_into().ok()?) as usize;
+    parse_health(b.get(off..off + 64)?)
+}
+
+fn parse_health(log: &[u8]) -> Option<[f64; 3]> {
+    let (spare, used) = (log[3], log[5]);
+    if spare > 100 {
+        return None;
+    }
+    let units = u128::from_le_bytes(log[48..64].try_into().ok()?);
+    Some([f64::from(100u8.saturating_sub(used)), f64::from(spare), units as f64 * 512_000.0 / 1e9])
+}
+
 /// PhysicalDisk instance names look like "0 C:" or "1 D: E:".
 fn disk_index(instance: &str) -> Option<u32> {
     instance.split_whitespace().next()?.parse().ok()
@@ -116,18 +165,33 @@ impl HardwareProvider for Storage {
         for n in 0..MAX_DISKS {
             let Some(h) = open_disk(n) else { continue };
             models.insert(n, read_model(h).unwrap_or_else(|| format!("Disk {n}")));
-            match read_temp(h) {
-                Some(t) => {
-                    self.temps.insert(n, Disk { handle: h, temp_cache: Some((Instant::now(), Some(t))) });
-                }
-                None => unsafe {
-                    CloseHandle(h);
-                },
+            let now = Instant::now();
+            let temp = read_temp(h).map(|t| (now, Some(t)));
+            let health = read_health(h).map(|v| (now, Some(v)));
+            if temp.is_none() && health.is_none() {
+                unsafe { CloseHandle(h) };
+                continue;
             }
+            self.disks.insert(n, Disk { handle: h, temp_cache: temp, health_cache: health });
         }
         let mut out = Vec::new();
-        for &n in self.temps.keys() {
-            out.push(desc(format!("storage.{n}.temp"), &models[&n], "Drive Temperature", Cat, U::Celsius, 20.0, 85.0));
+        for (&n, d) in &self.disks {
+            if d.temp_cache.is_some() {
+                out.push(desc(
+                    format!("storage.{n}.temp"),
+                    &models[&n],
+                    "Drive Temperature",
+                    Cat,
+                    U::Celsius,
+                    20.0,
+                    85.0,
+                ));
+            }
+            if d.health_cache.is_some() {
+                for (key, name, unit, hi) in HEALTH {
+                    out.push(desc(format!("storage.{n}.{key}"), &models[&n], name, Cat, unit, 0.0, hi));
+                }
+            }
         }
         match io_query() {
             Ok(io) => {
@@ -152,7 +216,9 @@ impl HardwareProvider for Storage {
         if let Some(io) = self.io.as_ref().filter(|io| wants_io && io.q.collect()) {
             for (counter, suffix) in [(io.read, "read_mbps"), (io.write, "write_mbps")] {
                 for (name, v) in counter.array() {
-                    let (Some(v), Some(n)) = (v, disk_index(&name)) else { continue };
+                    let (Some(v), Some(n)) = (v, disk_index(&name)) else {
+                        continue;
+                    };
                     let id = format!("storage.{n}.{suffix}");
                     if requested.contains(&id) {
                         out.insert(id, v / MIB);
@@ -162,11 +228,32 @@ impl HardwareProvider for Storage {
         }
         let now = Instant::now();
         for id in requested {
-            let Some(n) = id.strip_prefix("storage.").and_then(|r| r.strip_suffix(".temp")).and_then(|n| n.parse().ok())
-            else {
+            let Some((n, key)) = id.strip_prefix("storage.").and_then(|r| r.split_once('.')) else {
                 continue;
             };
-            let Some(disk) = self.temps.get_mut(&n) else { continue };
+            let Some(n) = n.parse::<u32>().ok() else {
+                continue;
+            };
+            let Some(disk) = self.disks.get_mut(&n) else {
+                continue;
+            };
+            if let Some(i) = HEALTH.iter().position(|h| h.0 == key) {
+                let v = match disk.health_cache {
+                    Some((t, v)) if now.duration_since(t) < HEALTH_MIN_INTERVAL => v,
+                    _ => {
+                        let v = read_health(disk.handle);
+                        disk.health_cache = Some((now, v));
+                        v
+                    }
+                };
+                if let Some(v) = v {
+                    out.insert(id.clone(), v[i]);
+                }
+                continue;
+            }
+            if key != "temp" {
+                continue;
+            }
             let v = match disk.temp_cache {
                 Some((t, v)) if now.duration_since(t) < TEMP_MIN_INTERVAL => v,
                 _ => {
@@ -180,5 +267,31 @@ impl HardwareProvider for Storage {
             }
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn nvme_health_log() {
+        let mut log = [0u8; 64];
+        log[3] = 100;
+        log[5] = 7;
+        log[48..51].copy_from_slice(&[0x40, 0x42, 0x0F]);
+        assert_eq!(super::parse_health(&log), Some([93.0, 100.0, 512.0]));
+        log[3] = 0xFF;
+        assert_eq!(super::parse_health(&log), None);
+    }
+}
+
+#[cfg(test)]
+#[test]
+#[ignore]
+fn nvme_health_dump() {
+    for n in 0..6 {
+        if let Some(h) = open_disk(n) {
+            println!("disk {n}: {:?}", read_health(h));
+            unsafe { CloseHandle(h) };
+        }
     }
 }

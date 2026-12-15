@@ -1,0 +1,156 @@
+//! CSV recording: one row per daemon tick in `Documents\HWAX\hwax-<date>-<time>.csv` (UTF-8 BOM, CRLF).
+//! Separator and decimal mark follow the Windows regional settings, so Excel opens the file directly.
+use crate::model::format_parts;
+use core::ffi::c_void;
+use core::mem::zeroed;
+use core::ptr::null_mut;
+use hwax_protocol::{SensorDescriptor, SensorId};
+use std::collections::BTreeMap;
+use std::fs::{File, OpenOptions};
+use std::io::{BufWriter, Write};
+use std::os::windows::ffi::OsStringExt;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+use windows_sys::Win32::Globalization::{GetLocaleInfoEx, GetUserDefaultLocaleName, LOCALE_SDECIMAL, LOCALE_SLIST};
+use windows_sys::Win32::System::Com::CoTaskMemFree;
+use windows_sys::Win32::System::SystemInformation::GetLocalTime;
+use windows_sys::Win32::UI::Shell::{FOLDERID_Documents, SHGetKnownFolderPath};
+
+const FLUSH_EVERY: Duration = Duration::from_secs(3);
+
+pub struct Recorder {
+    w: BufWriter<File>,
+    cols: Vec<SensorId>,
+    sep: char,
+    dec: char,
+    flushed: Instant,
+    pub since: Instant,
+    pub path: PathBuf,
+}
+
+fn documents() -> Option<PathBuf> {
+    let mut p: *mut u16 = null_mut();
+    // SAFETY: on success `p` is a NUL-terminated wide string owned by us until `CoTaskMemFree`.
+    unsafe {
+        if SHGetKnownFolderPath(&FOLDERID_Documents, 0, null_mut(), &mut p) < 0 {
+            CoTaskMemFree(p as *const c_void);
+            return None;
+        }
+        let len = (0..).take_while(|&i| *p.add(i) != 0).count();
+        let dir = PathBuf::from(std::ffi::OsString::from_wide(core::slice::from_raw_parts(p, len)));
+        CoTaskMemFree(p as *const c_void);
+        Some(dir)
+    }
+}
+
+fn locale_char(kind: u32, default: char) -> char {
+    let (mut name, mut buf) = ([0u16; 85], [0u16; 8]);
+    // SAFETY: buffers are valid for the lengths passed.
+    let n = unsafe {
+        if GetUserDefaultLocaleName(name.as_mut_ptr(), name.len() as i32) == 0 {
+            return default;
+        }
+        GetLocaleInfoEx(name.as_ptr(), kind, buf.as_mut_ptr(), buf.len() as i32)
+    };
+    if n <= 0 {
+        return default;
+    }
+    char::decode_utf16(buf).next().and_then(Result::ok).filter(|c| *c != '\0').unwrap_or(default)
+}
+
+fn local_time() -> [u16; 7] {
+    // SAFETY: plain-old-data struct, all-zero is valid and `GetLocalTime` fills it.
+    let t = unsafe {
+        let mut t = zeroed();
+        GetLocalTime(&mut t);
+        t
+    };
+    [t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond, t.wMilliseconds]
+}
+
+pub fn csv_field(s: &str, sep: char) -> String {
+    if s.contains([sep, '"', '\r', '\n']) {
+        format!("\"{}\"", s.replace('"', "\"\""))
+    } else {
+        s.to_owned()
+    }
+}
+
+/// `None` when the tick carries none of the recorded sensors; missing sensors are empty cells.
+fn fmt_row(ts: &str, cols: &[SensorId], values: &BTreeMap<SensorId, f64>, sep: char, dec: char) -> Option<String> {
+    let mut line = ts.to_owned();
+    let mut any = false;
+    for id in cols {
+        line.push(sep);
+        if let Some(v) = values.get(id).filter(|v| v.is_finite()) {
+            any = true;
+            let t = format!("{v:.3}");
+            line.push_str(&if dec == '.' { t } else { t.replace('.', &dec.to_string()) });
+        }
+    }
+    line.push_str("\r\n");
+    any.then_some(line)
+}
+
+impl Recorder {
+    /// Columns are fixed at start, in the given order.
+    pub fn start<'a>(sensors: impl Iterator<Item = &'a SensorDescriptor>) -> Result<Recorder, String> {
+        let err = |e: std::io::Error| format!("registrazione: {e}");
+        let dir = documents().ok_or("registrazione: cartella Documenti non trovata")?.join("HWAX");
+        std::fs::create_dir_all(&dir).map_err(err)?;
+        let [y, mo, d, h, mi, s, _] = local_time();
+        let path = dir.join(format!("hwax-{y:04}{mo:02}{d:02}-{h:02}{mi:02}{s:02}.csv"));
+        let file = OpenOptions::new().write(true).create_new(true).open(&path).map_err(err)?;
+        let (dec, mut sep) = (locale_char(LOCALE_SDECIMAL, '.'), locale_char(LOCALE_SLIST, ','));
+        if !matches!(sep, ',' | ';') || sep == dec {
+            sep = ';';
+        }
+        let (mut cols, mut head) = (Vec::new(), String::from("\u{feff}Timestamp"));
+        for d in sensors {
+            head.push(sep);
+            head.push_str(&csv_field(&format!("{} / {} [{}]", d.device, d.name, format_parts(0.0, d.unit).1), sep));
+            cols.push(d.id.clone());
+        }
+        head.push_str("\r\n");
+        let mut w = BufWriter::new(file);
+        w.write_all(head.as_bytes()).map_err(err)?;
+        let now = Instant::now();
+        Ok(Recorder { w, cols, sep, dec, flushed: now, since: now, path })
+    }
+
+    pub fn row(&mut self, values: &BTreeMap<SensorId, f64>) -> std::io::Result<()> {
+        let [y, mo, d, h, mi, s, ms] = local_time();
+        let ts = format!("{y:04}-{mo:02}-{d:02} {h:02}:{mi:02}:{s:02}.{ms:03}");
+        if let Some(line) = fmt_row(&ts, &self.cols, values, self.sep, self.dec) {
+            self.w.write_all(line.as_bytes())?;
+        }
+        if self.flushed.elapsed() >= FLUSH_EVERY {
+            self.flushed = Instant::now();
+            self.w.flush()?;
+        }
+        Ok(())
+    }
+
+    pub fn finish(mut self) -> std::io::Result<PathBuf> {
+        self.w.flush()?;
+        Ok(self.path)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn csv_escaping_and_rows() {
+        assert_eq!(csv_field("CPU / Load [%]", ','), "CPU / Load [%]");
+        assert_eq!(csv_field("a,b \"x\"", ','), "\"a,b \"\"x\"\"\"");
+        assert_eq!(csv_field("a;b", ','), "a;b");
+        assert_eq!(csv_field("a;b", ';'), "\"a;b\"");
+        assert_eq!(csv_field("l1\nl2", ';'), "\"l1\nl2\"");
+        let cols: Vec<SensorId> = ["a", "b", "c"].map(String::from).to_vec();
+        let vals: BTreeMap<SensorId, f64> = [("a".to_string(), 1.5), ("c".to_string(), f64::NAN), ("z".to_string(), 9.0)].into();
+        assert_eq!(fmt_row("T", &cols, &vals, ';', ',').as_deref(), Some("T;1,500;;\r\n"));
+        assert_eq!(fmt_row("T", &cols, &BTreeMap::new(), ',', '.'), None);
+    }
+}

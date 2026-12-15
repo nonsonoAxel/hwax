@@ -12,10 +12,10 @@ Ultra-light hardware monitor for Windows 10/11 x64 (hardware from 2016 on): a ba
 
 | Source | Sensors |
 |---|---|
-| Windows (user mode) | CPU load per thread, clocks, RAM, GPU (D3DKMT), storage temperature and throughput, network |
+| Windows (user mode) | CPU load per thread, clocks, RAM, GPU (D3DKMT), storage temperature and throughput, NVMe health (life remaining, available spare, data written), network |
 | PawnIO, AMD Zen 2–5 | Tctl/Tdie, CCD temperatures, package power, per-core effective clock and power |
 | PawnIO, Intel | Package temperature and power, per-core clock and temperature (untested) |
-| PawnIO, Super I/O | Nuvoton NCT6687D (MSI boards): fans, voltages, board temperatures. Other chips are not supported yet |
+| PawnIO, Super I/O | Nuvoton NCT6687D (MSI boards): fans, voltages, board temperatures. Nuvoton NCT6791D–NCT6799D and ITE IT86xx/IT87xx (register maps from LibreHardwareMonitor / Linux hwmon, untested on hardware): fans, temperatures, chip-internal voltages; other inputs as raw "Voltage #N" |
 
 `hwax-daemon.exe --dump` (as administrator for PawnIO sensors) prints every sensor with its current value.
 
@@ -32,7 +32,7 @@ Ultra-light hardware monitor for Windows 10/11 x64 (hardware from 2016 on): a ba
 
 ## Install
 
-Download `HWAX-Setup-<version>.exe` from the Releases page, or build it (below). The installer registers the `HWAX` service, installs the UI and, optionally, the Stream Deck plugin and the PawnIO driver (via `winget`).
+Download `HWAX-Setup-<version>.exe` from the Releases page (built by GitHub Actions from the tagged source), or build it (below). The installer registers the `HWAX` service, installs the UI and, optionally, the Stream Deck plugin and the PawnIO driver (via `winget`).
 
 ## Stream Deck
 
@@ -65,7 +65,10 @@ From the UI (gear icon):
 - **External access:** allow or block the Stream Deck plugin and other local apps (the UI always works).
 - **PawnIO driver:** on/off.
 - **Close to tray:** the window close button hides HWAX in the notification area.
-- **Check for updates:** once a day the UI asks GitHub (`api.github.com`) for the latest release; nothing else is sent. This is the only network request HWAX makes.
+- **Alert notifications:** right-click a sensor → "Avvisami sopra…" to get a Windows notification when it goes above a value (re-armed after it drops 3 % below, at most one every 5 minutes).
+- **Recording:** "Registra" in the toolbar writes every sensor once per update to `Documents\HWAX\hwax-<date>-<time>.csv` (separator and decimal mark follow the Windows regional settings, so Excel opens it directly), also while the window is hidden.
+- **Value in the tray icon:** show a live number (default: CPU temperature) instead of the logo.
+- **Check for updates:** once a day the UI asks GitHub (`api.github.com`) for the latest release; nothing else is sent. This is the only network request HWAX makes. "Installa" downloads the installer from the GitHub release, checks its SHA-256 against the digest GitHub publishes and runs it (UAC prompt), then HWAX reopens.
 
 ## License
 

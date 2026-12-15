@@ -1,16 +1,20 @@
 //! Notification-area icon. A hidden top-level window (message-only windows miss the TaskbarCreated broadcast) lives on the UI thread, whose winit loop already pumps this thread's
 //! messages: the WndProc runs inside it and forwards clicks as user events (no extra thread, no polling).
 use crate::shell::Ev;
+use core::cell::{Cell, RefCell};
 use core::mem::{size_of, zeroed};
 use core::ptr::{null, null_mut};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows_sys::Win32::Graphics::Gdi::{CreateBitmap, DeleteObject};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows_sys::Win32::UI::Shell::{Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW};
+use windows_sys::Win32::UI::Shell::{
+    Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_WARNING, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow, GetCursorPos,
-    GetSystemMetrics, GetWindowLongPtrW, LoadImageW, PostMessageW, RegisterClassW, RegisterWindowMessageW, SetForegroundWindow,
-    SetWindowLongPtrW, TrackPopupMenu, GWLP_USERDATA, HICON, IMAGE_ICON, LR_DEFAULTCOLOR, MF_STRING, SM_CXSMICON,
-    TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WNDCLASSW,
+    AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow,
+    GetCursorPos, GetSystemMetrics, GetWindowLongPtrW, LoadImageW, PostMessageW, RegisterClassW, RegisterWindowMessageW,
+    SetForegroundWindow, SetWindowLongPtrW, TrackPopupMenu, GWLP_USERDATA, HICON, ICONINFO, IMAGE_ICON, LR_DEFAULTCOLOR, MF_STRING,
+    SM_CXSMICON, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WNDCLASSW,
 };
 use winit::event_loop::EventLoopProxy;
 
@@ -22,15 +26,33 @@ pub fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Level {
+    Normal,
+    Warn,
+    Bad,
+}
+
+/// What the app wants in the notification area this frame.
+pub struct TrayState {
+    /// Integer + level drawn into the icon, and its tooltip; `None` = plain logo.
+    pub icon: Option<(u32, Level, String)>,
+    /// `(title, body)` balloons to show once.
+    pub balloons: Vec<(String, String)>,
+}
+
 struct Inner {
     proxy: EventLoopProxy<Ev>,
-    icon: HICON,
+    logo: HICON,
+    icon: Cell<HICON>,
+    tip: RefCell<String>,
     taskbar_created: u32,
 }
 
 pub struct Tray {
     hwnd: HWND,
     inner: Box<Inner>,
+    shown: Option<(u32, Level)>,
 }
 
 fn data(hwnd: HWND) -> NOTIFYICONDATAW {
@@ -42,16 +64,103 @@ fn data(hwnd: HWND) -> NOTIFYICONDATAW {
     nid
 }
 
-fn add(hwnd: HWND, icon: HICON) {
+/// Copies as much of `s` as fits, keeping the final NUL.
+fn put(dst: &mut [u16], s: &str) {
+    let room = dst.len() - 1;
+    for (d, c) in dst.iter_mut().zip(s.encode_utf16().take(room)) {
+        *d = c;
+    }
+}
+
+fn add(hwnd: HWND, icon: HICON, tip: &str) {
     let mut nid = data(hwnd);
     nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
     nid.uCallbackMessage = CALLBACK;
     nid.hIcon = icon;
-    for (d, s) in nid.szTip.iter_mut().zip("HWAX".encode_utf16()) {
-        *d = s;
-    }
+    put(&mut nid.szTip, tip);
     // SAFETY: `nid` is fully initialised and outlives the call.
     unsafe { Shell_NotifyIconW(NIM_ADD, &nid) };
+}
+
+fn modify(hwnd: HWND, icon: HICON, tip: &str) {
+    let mut nid = data(hwnd);
+    nid.uFlags = NIF_ICON | NIF_TIP;
+    nid.hIcon = icon;
+    put(&mut nid.szTip, tip);
+    // SAFETY: `nid` is fully initialised and outlives the call.
+    unsafe { Shell_NotifyIconW(NIM_MODIFY, &nid) };
+}
+
+fn balloon(hwnd: HWND, title: &str, body: &str) {
+    let mut nid = data(hwnd);
+    nid.uFlags = NIF_INFO;
+    nid.dwInfoFlags = NIIF_WARNING;
+    put(&mut nid.szInfoTitle, title);
+    put(&mut nid.szInfo, body);
+    // SAFETY: `nid` is fully initialised and outlives the call.
+    unsafe { Shell_NotifyIconW(NIM_MODIFY, &nid) };
+}
+
+/// 3x5 digit glyphs, one row per byte (bit 2 = left column).
+const FONT: [[u8; 5]; 10] = [
+    [7, 5, 5, 5, 7],
+    [2, 6, 2, 2, 7],
+    [7, 1, 7, 4, 7],
+    [7, 1, 7, 1, 7],
+    [5, 5, 7, 1, 1],
+    [7, 4, 7, 1, 7],
+    [7, 4, 7, 5, 7],
+    [7, 1, 1, 1, 1],
+    [7, 5, 7, 5, 7],
+    [7, 5, 7, 1, 7],
+];
+
+/// `px`x`px` BGRA pixels (0xAARRGGBB): opaque dark tile with the number (clamped to 999) centred, as large as fits.
+fn pixels(px: usize, v: u32, level: Level) -> Vec<u32> {
+    let fg = match level {
+        Level::Normal => 0xFFF2F2F2,
+        Level::Warn => 0xFFFFB020,
+        Level::Bad => 0xFFFF5050,
+    };
+    let mut out = vec![0xFF1E1E22u32; px * px];
+    let digits = v.min(999).to_string();
+    let n = digits.len();
+    let sy = ((px - 1) / 5).max(1);
+    let sx = ((px - 1) / (4 * n - 1)).min(sy).max(1);
+    let (x0, y0) = (px.saturating_sub((4 * n - 1) * sx) / 2, px.saturating_sub(5 * sy) / 2);
+    for (i, d) in digits.bytes().enumerate() {
+        for (r, row) in FONT[(d - b'0') as usize].iter().enumerate() {
+            for c in 0..3 {
+                if row >> (2 - c) & 1 == 0 {
+                    continue;
+                }
+                for (dy, dx) in (0..sy).flat_map(|y| (0..sx).map(move |x| (y, x))) {
+                    let (x, y) = (x0 + (i * 4 + c) * sx + dx, y0 + r * sy + dy);
+                    if x < px && y < px {
+                        out[y * px + x] = fg;
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Null on failure. GDI bitmaps are released right after the icon copies them.
+fn render(v: u32, level: Level) -> HICON {
+    // SAFETY: bitmaps are created from buffers valid for their size and deleted before returning.
+    unsafe {
+        let px = GetSystemMetrics(SM_CXSMICON).clamp(16, 64) as usize;
+        let bits = pixels(px, v, level);
+        let mask = vec![0u8; px.div_ceil(16) * 2 * px];
+        let color = CreateBitmap(px as i32, px as i32, 1, 32, bits.as_ptr().cast());
+        let mono = CreateBitmap(px as i32, px as i32, 1, 1, mask.as_ptr().cast());
+        let info = ICONINFO { fIcon: 1, xHotspot: 0, yHotspot: 0, hbmMask: mono, hbmColor: color };
+        let icon = if color.is_null() || mono.is_null() { null_mut() } else { CreateIconIndirect(&info) };
+        DeleteObject(color);
+        DeleteObject(mono);
+        icon
+    }
 }
 
 impl Tray {
@@ -69,21 +178,53 @@ impl Tray {
             }
             let px = GetSystemMetrics(SM_CXSMICON);
             let icon = LoadImageW(hinst, core::ptr::without_provenance::<u16>(1), IMAGE_ICON, px, px, LR_DEFAULTCOLOR) as HICON;
-            let inner = Box::new(Inner { proxy, icon, taskbar_created: RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()) });
+            let inner = Box::new(Inner {
+                proxy,
+                logo: icon,
+                icon: Cell::new(icon),
+                tip: RefCell::new("HWAX".into()),
+                taskbar_created: RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()),
+            });
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, &*inner as *const Inner as isize);
-            add(hwnd, icon);
-            Some(Tray { hwnd, inner })
+            add(hwnd, icon, "HWAX");
+            Some(Tray { hwnd, inner, shown: None })
+        }
+    }
+
+    /// `NIM_MODIFY` only when the integer or level changed; the previous generated icon is destroyed after the swap.
+    pub fn update(&mut self, st: TrayState) {
+        let want = st.icon.as_ref().map(|(v, l, _)| (*v, *l));
+        if want != self.shown {
+            self.shown = want;
+            let (icon, tip) = match st.icon {
+                Some((v, l, tip)) => (render(v, l), tip),
+                None => (null_mut(), "HWAX".into()),
+            };
+            let icon = if icon.is_null() { self.inner.logo } else { icon };
+            let old = self.inner.icon.replace(icon);
+            modify(self.hwnd, icon, &tip);
+            *self.inner.tip.borrow_mut() = tip;
+            if old != self.inner.logo {
+                // SAFETY: `old` was created by `render` and the shell no longer references it after the modify above.
+                unsafe { DestroyIcon(old) };
+            }
+        }
+        for (title, body) in st.balloons {
+            balloon(self.hwnd, &title, &body);
         }
     }
 }
 
 impl Drop for Tray {
     fn drop(&mut self) {
-        // SAFETY: handles were created in `new` and are released exactly once.
+        // SAFETY: handles were created in `new`/`update` and are released exactly once.
         unsafe {
             Shell_NotifyIconW(NIM_DELETE, &data(self.hwnd));
             DestroyWindow(self.hwnd);
-            DestroyIcon(self.inner.icon);
+            if self.inner.icon.get() != self.inner.logo {
+                DestroyIcon(self.inner.icon.get());
+            }
+            DestroyIcon(self.inner.logo);
         }
     }
 }
@@ -92,7 +233,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
     // SAFETY: USERDATA is null (before `new` sets it) or points at the live `Inner` owned by `Tray`.
     if let Some(t) = unsafe { (GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const Inner).as_ref() } {
         if msg == t.taskbar_created {
-            add(hwnd, t.icon);
+            add(hwnd, t.icon.get(), &t.tip.borrow());
             return 0;
         }
         if msg == CALLBACK {
@@ -132,3 +273,27 @@ fn menu(hwnd: HWND) -> Option<Ev> {
     }
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn digits_fit_every_icon_size() {
+        for px in [16, 20, 24, 32, 48] {
+            for v in [0, 7, 95, 100, 999, 5000] {
+                let p = pixels(px, v, Level::Warn);
+                assert_eq!(p.len(), px * px);
+                assert!(p.contains(&0xFFFFB020) && p.contains(&0xFF1E1E22), "{px} {v}");
+            }
+        }
+    }
+
+    #[test]
+    fn icon_is_created_and_released() {
+        let icon = render(95, Level::Bad);
+        assert!(!icon.is_null());
+        // SAFETY: created just above and not used afterwards.
+        unsafe { DestroyIcon(icon) };
+    }
+}

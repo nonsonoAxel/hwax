@@ -75,6 +75,7 @@ Name: "{userstartup}\HWAX"; Filename: "{app}\hwax.exe"; Parameters: "--tray"; Ta
 
 [Run]
 Filename: "{app}\hwax.exe"; Description: "{cm:RunUi}"; Flags: postinstall nowait skipifsilent runasoriginaluser
+Filename: "{app}\hwax.exe"; Flags: nowait runasoriginaluser; Check: LaunchRequested
 Filename: "{app}\{#SdPlugin}"; Description: "{cm:RunSd}"; Flags: postinstall shellexec nowait skipifsilent runasoriginaluser unchecked; Check: StreamDeckInstalled
 
 [UninstallRun]
@@ -85,6 +86,16 @@ Filename: "{app}\hwax-daemon.exe"; Parameters: "--uninstall-service"; Flags: run
 Type: filesandordirs; Name: "{commonappdata}\HWAX"
 
 [Code]
+{ Silent self-update from the UI passes /LAUNCH so HWAX reopens afterwards (the normal postinstall entry is skipped when silent). }
+function LaunchRequested: Boolean;
+var
+  I: Integer;
+begin
+  Result := False;
+  for I := 1 to ParamCount do
+    if CompareText(ParamStr(I), '/LAUNCH') = 0 then Result := True;
+end;
+
 function StreamDeckInstalled: Boolean;
 begin
   Result := FileExists(ExpandConstant('{commonpf64}\Elgato\StreamDeck\StreamDeck.exe'));
