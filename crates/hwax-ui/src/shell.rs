@@ -88,7 +88,7 @@ impl<A: App> Shell<A> {
             egui_winit::update_viewport_info(vp, &self.ctx, &g.window, false);
         }
         let app = &mut self.app;
-        let out = self.ctx.run_ui(input, |ui| app.ui(ui));
+        let mut out = self.ctx.run_ui(input, |ui| app.ui(ui));
         g.state.handle_platform_output(&g.window, out.platform_output);
         let prims = self.ctx.tessellate(out.shapes, out.pixels_per_point);
         self.raster.set_textures(&out.textures_delta);
@@ -100,6 +100,7 @@ impl<A: App> Shell<A> {
             }
         }
         self.raster.free_textures(&out.textures_delta);
+        out.textures_delta.clear();
     }
 }
 
@@ -110,6 +111,7 @@ impl<A: App> ApplicationHandler<Repaint> for Shell<A> {
         }
         let attrs = Window::default_attributes()
             .with_title(self.opts.title)
+            .with_window_icon(winit::platform::windows::IconExtWindows::from_resource(1, None).ok())
             .with_inner_size(LogicalSize::new(self.opts.size[0], self.opts.size[1]))
             .with_min_inner_size(LogicalSize::new(self.opts.min_size[0], self.opts.min_size[1]));
         let window = match el.create_window(attrs) {

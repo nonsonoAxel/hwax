@@ -1,0 +1,48 @@
+// Regenerates every icon from ../assets/hwax-mark.svg: node scripts/gen-icons.ts
+import { Resvg } from "@resvg/resvg-js";
+import { readFileSync, writeFileSync } from "node:fs";
+
+const root = new URL("../../", import.meta.url);
+const at = (p: string): URL => new URL(p, root);
+const src = readFileSync(at("assets/hwax-mark.svg"), "utf8");
+const [vx, vy, vw, vh] = src.match(/viewBox="([^"]+)"/)![1]!.split(" ").map(Number) as [number, number, number, number];
+const inner = src.replace(/^[\s\S]*?<svg[^>]*>/, "").replace(/<\/svg>\s*$/, "");
+const mono = inner.replace(/<defs>[\s\S]*<\/defs>/, "").replace(/(fill|stroke)="[^"]*"/g, '$1="#FFFFFF"');
+
+const place = (body: string, box: number, scale: number): string => {
+  const s = (box * scale) / Math.max(vw, vh);
+  return `<g transform="translate(${(box - vw * s) / 2} ${(box - vh * s) / 2}) scale(${s}) translate(${-vx} ${-vy})">${body}</g>`;
+};
+const tile = (box: number): string =>
+  `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${box} ${box}" width="${box}" height="${box}"><rect width="${box}" height="${box}" rx="${box * 0.22}" fill="#0C0C10"/>${place(inner, box, 0.74)}</svg>`;
+const glyph = (box: number): string =>
+  `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${box} ${box}" width="${box}" height="${box}">${place(mono, box, 0.94)}</svg>\n`;
+const png = (svg: string, n: number): Buffer => Buffer.from(new Resvg(svg, { fitTo: { mode: "width", value: n } }).render().asPng());
+
+const ico = (sizes: number[]): Buffer => {
+  const imgs = sizes.map((n) => png(tile(256), n));
+  const head = Buffer.alloc(6 + 16 * sizes.length);
+  head.writeUInt16LE(1, 2);
+  head.writeUInt16LE(sizes.length, 4);
+  let off = head.length;
+  sizes.forEach((n, i) => {
+    const e = 6 + 16 * i;
+    head[e] = n & 255;
+    head[e + 1] = n & 255;
+    head.writeUInt16LE(1, e + 4);
+    head.writeUInt16LE(32, e + 6);
+    head.writeUInt32LE(imgs[i]!.length, e + 8);
+    head.writeUInt32LE(off, e + 12);
+    off += imgs[i]!.length;
+  });
+  return Buffer.concat([head, ...imgs]);
+};
+
+const sd = "streamdeck-plugin/com.hwax.monitor.sdPlugin/imgs/";
+writeFileSync(at("assets/hwax.ico"), ico([16, 20, 24, 32, 40, 48, 64, 256]));
+writeFileSync(at("assets/hwax-256.png"), png(tile(256), 256));
+writeFileSync(at(sd + "plugin/marketplace.png"), png(tile(256), 256));
+writeFileSync(at(sd + "plugin/marketplace@2x.png"), png(tile(512), 512));
+writeFileSync(at(sd + "plugin/category-icon.svg"), glyph(28));
+writeFileSync(at(sd + "actions/sensor/icon.svg"), glyph(20));
+writeFileSync(at(sd + "actions/sensor/key.svg"), tile(144).replace('rx="31.68"', 'rx="0"') + "\n");
