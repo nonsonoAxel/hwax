@@ -1,0 +1,181 @@
+use crate::subscription::{ClientId, Hub};
+use futures_util::{SinkExt, StreamExt};
+use hwax_protocol::{ClientMessage, ErrorCode, ServerMessage, CLOSE_ACCESS_DISABLED, UI_CLIENT_QUERY, WS_PATH};
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::net::{TcpListener, TcpStream};
+use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
+use tokio_tungstenite::tungstenite::http::StatusCode;
+use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+use tokio_tungstenite::tungstenite::protocol::{CloseFrame, WebSocketConfig};
+use tokio_tungstenite::tungstenite::Message;
+use tracing::{debug, info, warn};
+
+const MAX_CLIENTS: usize = 64;
+const MAX_MESSAGE: usize = 64 * 1024;
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+
+pub async fn serve(addr: SocketAddr, hub: Arc<Hub>) -> anyhow::Result<()> {
+    let listener = TcpListener::bind(addr).await?;
+    info!("WebSocket server listening on ws://{addr}{WS_PATH}");
+    let active = Arc::new(AtomicUsize::new(0));
+    loop {
+        let (stream, peer) = match listener.accept().await {
+            Ok(c) => c,
+            Err(e) => {
+                warn!(error = %e, "accept failed");
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                continue;
+            }
+        };
+        if active.load(Ordering::Relaxed) >= MAX_CLIENTS {
+            warn!(%peer, "too many clients, connection refused");
+            continue;
+        }
+        active.fetch_add(1, Ordering::Relaxed);
+        let (hub, active) = (hub.clone(), active.clone());
+        tokio::spawn(async move {
+            if let Err(e) = handle(stream, peer, &hub).await {
+                debug!(%peer, error = %e, "connection closed with error");
+            }
+            active.fetch_sub(1, Ordering::Relaxed);
+        });
+    }
+}
+
+fn reject(code: StatusCode, msg: &str) -> ErrorResponse {
+    let mut r = ErrorResponse::new(Some(msg.to_string()));
+    *r.status_mut() = code;
+    r
+}
+
+/// Browsers always send Origin: only local pages may connect (blocks cross-site WebSocket hijacking).
+fn origin_allowed(origin: &str) -> bool {
+    let Some(rest) = origin.strip_prefix("http://").or_else(|| origin.strip_prefix("https://")) else {
+        return false;
+    };
+    let (host, port) = match rest.strip_prefix("[::1]") {
+        Some(p) => ("[::1]", p),
+        None => rest.split_at(rest.find(':').unwrap_or(rest.len())),
+    };
+    let port_ok = port.is_empty()
+        || port.strip_prefix(':').is_some_and(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()));
+    matches!(host, "localhost" | "127.0.0.1" | "[::1]") && port_ok
+}
+
+fn check_handshake(req: &Request, resp: Response) -> Result<Response, ErrorResponse> {
+    if req.uri().path() != WS_PATH {
+        return Err(reject(StatusCode::NOT_FOUND, "not found"));
+    }
+    if let Some(o) = req.headers().get("origin") {
+        if !origin_allowed(o.to_str().unwrap_or("")) {
+            return Err(reject(StatusCode::FORBIDDEN, "origin not allowed"));
+        }
+    }
+    Ok(resp)
+}
+
+fn is_ui(req: &Request) -> bool {
+    req.uri().query().is_some_and(|q| q.split('&').any(|kv| kv == UI_CLIENT_QUERY))
+}
+
+fn handle_text(hub: &Hub, id: ClientId, ui: bool, text: &str) -> Option<ServerMessage> {
+    match serde_json::from_str::<ClientMessage>(text) {
+        Ok(ClientMessage::SensorsList) => Some(hub.sensors_list()),
+        Ok(ClientMessage::Subscribe { interval_ms, sensors }) => hub.subscribe(id, sensors, interval_ms),
+        Ok(ClientMessage::SettingsGet) => Some(ServerMessage::Settings(hub.settings())),
+        // Not a security boundary (any local process can claim to be the UI): keeps external tools from flipping settings by accident.
+        Ok(ClientMessage::SettingsSet { .. }) if !ui => {
+            Some(ServerMessage::Error { code: ErrorCode::Forbidden, message: "Settings can only be changed from the HWAX UI".into() })
+        }
+        Ok(ClientMessage::SettingsSet { external_access, pawnio_enabled }) => {
+            hub.set_settings(external_access, pawnio_enabled);
+            None
+        }
+        Err(e) => Some(ServerMessage::Error { code: ErrorCode::InvalidRequest, message: format!("Invalid request: {e}") }),
+    }
+}
+
+async fn handle(stream: TcpStream, peer: SocketAddr, hub: &Hub) -> anyhow::Result<()> {
+    stream.set_nodelay(true)?;
+    let cfg = WebSocketConfig::default().max_message_size(Some(MAX_MESSAGE)).max_frame_size(Some(MAX_MESSAGE));
+    let mut ui = false;
+    let callback = |req: &Request, resp: Response| {
+        ui = is_ui(req);
+        check_handshake(req, resp)
+    };
+    let ws = tokio::time::timeout(HANDSHAKE_TIMEOUT, tokio_tungstenite::accept_hdr_async_with_config(stream, callback, Some(cfg)))
+        .await??;
+    let (mut sink, mut source) = ws.split();
+    let close_disabled = || {
+        Message::Close(Some(CloseFrame { code: CloseCode::from(CLOSE_ACCESS_DISABLED), reason: "external access disabled".into() }))
+    };
+    if !ui && !hub.settings().external_access {
+        debug!(%peer, "external client refused: access disabled");
+        sink.send(Message::text(serde_json::to_string(&hub.access_disabled_message())?)).await?;
+        sink.send(close_disabled()).await?;
+        return Ok(());
+    }
+    let (id, tx, mut rx) = hub.register(ui);
+    info!(client = id, %peer, ui, "client connected");
+    tx.send(hub.status_message()).await?;
+
+    let writer = async {
+        while let Some(m) = rx.recv().await {
+            let kick = matches!(m, ServerMessage::Error { code: ErrorCode::AccessDisabled, .. });
+            sink.send(Message::text(serde_json::to_string(&m)?)).await?;
+            if kick {
+                sink.send(close_disabled()).await?;
+                break;
+            }
+        }
+        anyhow::Ok(())
+    };
+    let reader = async {
+        while let Some(msg) = source.next().await {
+            let reply = match msg? {
+                Message::Text(t) => handle_text(hub, id, ui, t.as_str()),
+                Message::Binary(_) => Some(ServerMessage::Error {
+                    code: ErrorCode::InvalidRequest,
+                    message: "Binary frames are not supported".into(),
+                }),
+                Message::Close(_) => break,
+                _ => None,
+            };
+            if let Some(r) = reply {
+                tx.send(r).await?;
+            }
+        }
+        anyhow::Ok(())
+    };
+    let res = tokio::select! { r = writer => r, r = reader => r };
+    hub.unregister(id);
+    let _ = tokio::time::timeout(Duration::from_secs(1), sink.close()).await;
+    info!(client = id, "client disconnected");
+    res
+}
+
+#[cfg(test)]
+mod tests {
+    use super::origin_allowed;
+
+    #[test]
+    fn origin_policy() {
+        for ok in ["http://localhost", "http://localhost:5173", "https://127.0.0.1:8443", "http://[::1]:3000"] {
+            assert!(origin_allowed(ok), "{ok}");
+        }
+        for bad in [
+            "null",
+            "file://",
+            "https://evil.com",
+            "http://localhost.evil.com",
+            "http://localhost:80@evil.com",
+            "http://127.0.0.1.nip.io",
+            "http://localhost:",
+        ] {
+            assert!(!origin_allowed(bad), "{bad}");
+        }
+    }
+}

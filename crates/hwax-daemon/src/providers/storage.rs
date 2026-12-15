@@ -1,0 +1,184 @@
+use super::pdh::{Counter, Query};
+use super::{desc, wide, MIB};
+use crate::provider::{HardwareProvider, Readings};
+use anyhow::Result;
+use hwax_protocol::{SensorCategory::Storage as Cat, SensorDescriptor, SensorId, SensorUnit as U};
+use std::collections::BTreeMap;
+use std::ptr::{null, null_mut};
+use std::time::{Duration, Instant};
+use tracing::warn;
+use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::Storage::FileSystem::{CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING};
+use windows_sys::Win32::System::Ioctl::*;
+use windows_sys::Win32::System::IO::DeviceIoControl;
+
+const MAX_DISKS: u32 = 32;
+const TEMP_MIN_INTERVAL: Duration = Duration::from_millis(5000);
+
+struct Disk {
+    handle: HANDLE,
+    temp_cache: Option<(Instant, Option<f64>)>,
+}
+
+impl Drop for Disk {
+    fn drop(&mut self) {
+        unsafe { CloseHandle(self.handle) };
+    }
+}
+
+struct IoQuery {
+    q: Query,
+    read: Counter,
+    write: Counter,
+}
+
+#[derive(Default)]
+pub struct Storage {
+    temps: BTreeMap<u32, Disk>,
+    io: Option<IoQuery>,
+}
+
+fn open_disk(n: u32) -> Option<HANDLE> {
+    let path = wide(&format!(r"\\.\PhysicalDrive{n}"));
+    // Zero access rights: enough for IOCTL_STORAGE_QUERY_PROPERTY, no admin needed.
+    let h = unsafe {
+        CreateFileW(path.as_ptr(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE, null(), OPEN_EXISTING, 0, null_mut())
+    };
+    (h != INVALID_HANDLE_VALUE && !h.is_null()).then_some(h)
+}
+
+fn query_property(h: HANDLE, prop: STORAGE_PROPERTY_ID, buf: &mut [u64]) -> usize {
+    let q = STORAGE_PROPERTY_QUERY { PropertyId: prop, QueryType: PropertyStandardQuery, AdditionalParameters: [0] };
+    let mut ret = 0u32;
+    let ok = unsafe {
+        DeviceIoControl(
+            h,
+            IOCTL_STORAGE_QUERY_PROPERTY,
+            (&q as *const STORAGE_PROPERTY_QUERY).cast(),
+            size_of::<STORAGE_PROPERTY_QUERY>() as u32,
+            buf.as_mut_ptr().cast(),
+            (buf.len() * 8) as u32,
+            &mut ret,
+            null_mut(),
+        )
+    };
+    if ok == 0 { 0 } else { (ret as usize).min(buf.len() * 8) }
+}
+
+fn read_model(h: HANDLE) -> Option<String> {
+    let mut buf = [0u64; 128];
+    let len = query_property(h, StorageDeviceProperty, &mut buf);
+    if len < size_of::<STORAGE_DEVICE_DESCRIPTOR>() {
+        return None;
+    }
+    let d = unsafe { &*buf.as_ptr().cast::<STORAGE_DEVICE_DESCRIPTOR>() };
+    let bytes = unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), len) };
+    let off = d.ProductIdOffset as usize;
+    if off == 0 || off >= len {
+        return None;
+    }
+    let s = &bytes[off..];
+    let s = &s[..s.iter().position(|&b| b == 0).unwrap_or(s.len())];
+    Some(String::from_utf8_lossy(s).trim().to_string()).filter(|s| !s.is_empty())
+}
+
+fn read_temp(h: HANDLE) -> Option<f64> {
+    let mut buf = [0u64; 64];
+    let len = query_property(h, StorageDeviceTemperatureProperty, &mut buf);
+    if len < size_of::<STORAGE_TEMPERATURE_DATA_DESCRIPTOR>() {
+        return None;
+    }
+    let d = unsafe { &*buf.as_ptr().cast::<STORAGE_TEMPERATURE_DATA_DESCRIPTOR>() };
+    let t = d.TemperatureInfo[0].Temperature;
+    (d.InfoCount > 0 && t > 0 && t < 150).then_some(f64::from(t))
+}
+
+/// PhysicalDisk instance names look like "0 C:" or "1 D: E:".
+fn disk_index(instance: &str) -> Option<u32> {
+    instance.split_whitespace().next()?.parse().ok()
+}
+
+fn io_query() -> Result<IoQuery> {
+    let q = Query::open()?;
+    let read = q.add(r"\PhysicalDisk(*)\Disk Read Bytes/sec")?;
+    let write = q.add(r"\PhysicalDisk(*)\Disk Write Bytes/sec")?;
+    q.collect();
+    Ok(IoQuery { q, read, write })
+}
+
+impl HardwareProvider for Storage {
+    fn name(&self) -> &'static str {
+        "storage"
+    }
+
+    fn probe(&mut self) -> Result<Vec<SensorDescriptor>> {
+        let mut models = BTreeMap::new();
+        for n in 0..MAX_DISKS {
+            let Some(h) = open_disk(n) else { continue };
+            models.insert(n, read_model(h).unwrap_or_else(|| format!("Disk {n}")));
+            match read_temp(h) {
+                Some(t) => {
+                    self.temps.insert(n, Disk { handle: h, temp_cache: Some((Instant::now(), Some(t))) });
+                }
+                None => unsafe {
+                    CloseHandle(h);
+                },
+            }
+        }
+        let mut out = Vec::new();
+        for &n in self.temps.keys() {
+            out.push(desc(format!("storage.{n}.temp"), &models[&n], "Drive Temperature", Cat, U::Celsius, 20.0, 85.0));
+        }
+        match io_query() {
+            Ok(io) => {
+                let mut idx: Vec<u32> = io.read.instances().iter().filter_map(|n| disk_index(n)).collect();
+                idx.sort_unstable();
+                idx.dedup();
+                for n in idx {
+                    let dev = models.get(&n).cloned().unwrap_or_else(|| format!("Disk {n}"));
+                    out.push(desc(format!("storage.{n}.read_mbps"), &dev, "Read Rate", Cat, U::Mbps, 0.0, 7000.0));
+                    out.push(desc(format!("storage.{n}.write_mbps"), &dev, "Write Rate", Cat, U::Mbps, 0.0, 7000.0));
+                }
+                self.io = Some(io);
+            }
+            Err(e) => warn!(error = %e, "disk activity counters unavailable"),
+        }
+        Ok(out)
+    }
+
+    fn poll(&mut self, requested: &[SensorId]) -> Readings {
+        let mut out = Readings::new();
+        let wants_io = requested.iter().any(|id| id.ends_with("_mbps"));
+        if let Some(io) = self.io.as_ref().filter(|io| wants_io && io.q.collect()) {
+            for (counter, suffix) in [(io.read, "read_mbps"), (io.write, "write_mbps")] {
+                for (name, v) in counter.array() {
+                    let (Some(v), Some(n)) = (v, disk_index(&name)) else { continue };
+                    let id = format!("storage.{n}.{suffix}");
+                    if requested.contains(&id) {
+                        out.insert(id, v / MIB);
+                    }
+                }
+            }
+        }
+        let now = Instant::now();
+        for id in requested {
+            let Some(n) = id.strip_prefix("storage.").and_then(|r| r.strip_suffix(".temp")).and_then(|n| n.parse().ok())
+            else {
+                continue;
+            };
+            let Some(disk) = self.temps.get_mut(&n) else { continue };
+            let v = match disk.temp_cache {
+                Some((t, v)) if now.duration_since(t) < TEMP_MIN_INTERVAL => v,
+                _ => {
+                    let v = read_temp(disk.handle);
+                    disk.temp_cache = Some((now, v));
+                    v
+                }
+            };
+            if let Some(v) = v {
+                out.insert(id.clone(), v);
+            }
+        }
+        out
+    }
+}

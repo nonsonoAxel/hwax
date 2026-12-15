@@ -1,0 +1,42 @@
+{
+	"Name": "HWAX",
+	"Version": "0.1.0.0",
+	"Author": "HWAX",
+	"Actions": [
+		{
+			"Name": "Sensor Display",
+			"UUID": "com.hwax.monitor.sensor",
+			"Icon": "imgs/actions/sensor/icon",
+			"Tooltip": "Mostra un sensore hardware dal daemon HWAX.",
+			"PropertyInspectorPath": "ui/sensor.html",
+			"Controllers": [
+				"Keypad"
+			],
+			"States": [
+				{
+					"Image": "imgs/actions/sensor/key",
+					"ShowTitle": false
+				}
+			]
+		}
+	],
+	"Category": "HWAX",
+	"CategoryIcon": "imgs/plugin/category-icon",
+	"CodePath": "bin/plugin.js",
+	"Description": "Monitor hardware ultra leggero: mostra i sensori del daemon HWAX sui tasti.",
+	"Icon": "imgs/plugin/marketplace",
+	"SDKVersion": 3,
+	"Software": {
+		"MinimumVersion": "7.1"
+	},
+	"OS": [
+		{
+			"Platform": "windows",
+			"MinimumVersion": "10"
+		}
+	],
+	"Nodejs": {
+		"Version": "24"
+	},
+	"UUID": "com.hwax.monitor"
+}

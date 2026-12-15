@@ -1,0 +1,65 @@
+import { clampInterval } from "./protocol.ts";
+
+export type KeyInfo = { sensorId?: string; intervalMs: number };
+export type Plan = { sensors: string[]; intervalMs: number };
+
+export const plan = (keys: Iterable<KeyInfo>): Plan => {
+  const ids = new Set<string>();
+  let min = Infinity;
+  for (const k of keys) {
+    if (!k.sensorId) continue;
+    ids.add(k.sensorId);
+    min = Math.min(min, clampInterval(k.intervalMs));
+  }
+  return { sensors: [...ids].sort(), intervalMs: ids.size ? min : 1000 };
+};
+
+export class Subscriptions {
+  private keys = new Map<string, KeyInfo>();
+  private last?: Plan;
+  private timer?: ReturnType<typeof setTimeout>;
+
+  private send: (p: Plan) => void;
+  private delayMs: number;
+  private onPlan?: (p: Plan) => void;
+
+  constructor(send: (p: Plan) => void, delayMs = 75, onPlan?: (p: Plan) => void) {
+    this.send = send;
+    this.delayMs = delayMs;
+    this.onPlan = onPlan;
+  }
+
+  set(key: string, info: KeyInfo): void {
+    this.keys.set(key, info);
+    this.dirty();
+  }
+
+  remove(key: string): void {
+    if (this.keys.delete(key)) this.dirty();
+  }
+
+  get size(): number {
+    return this.keys.size;
+  }
+
+  resetSent(): void {
+    this.last = undefined;
+  }
+
+  flush(): void {
+    clearTimeout(this.timer);
+    this.timer = undefined;
+    const p = plan(this.keys.values());
+    this.onPlan?.(p);
+    const l = this.last;
+    if (l && l.intervalMs === p.intervalMs && l.sensors.length === p.sensors.length && l.sensors.every((s, i) => s === p.sensors[i])) return;
+    if (!l && !p.sensors.length) return;
+    this.last = p;
+    this.send(p);
+  }
+
+  private dirty(): void {
+    clearTimeout(this.timer);
+    this.timer = setTimeout(() => this.flush(), this.delayMs);
+  }
+}

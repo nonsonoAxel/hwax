@@ -1,0 +1,39 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { plan, Subscriptions, type Plan } from "../src/lib/subscription.ts";
+
+const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+test("plan dedupes, min interval, empty", () => {
+  assert.deepEqual(plan([]), { sensors: [], intervalMs: 1000 });
+  assert.deepEqual(plan([{ sensorId: "b", intervalMs: 2000 }, { sensorId: "a", intervalMs: 500 }, { sensorId: "a", intervalMs: 5000 }, { intervalMs: 250 }]), { sensors: ["a", "b"], intervalMs: 500 });
+  assert.equal(plan([{ sensorId: "a", intervalMs: 10 }]).intervalMs, 250);
+});
+
+test("debounce, no duplicate sends, empty on none visible", async () => {
+  const sent: Plan[] = [];
+  const s = new Subscriptions((p) => sent.push(p), 10);
+  s.set("k1", { sensorId: "a", intervalMs: 1000 });
+  s.set("k2", { sensorId: "b", intervalMs: 1000 });
+  await wait(40);
+  assert.equal(sent.length, 1);
+  assert.deepEqual(sent[0], { sensors: ["a", "b"], intervalMs: 1000 });
+  s.set("k1", { sensorId: "a", intervalMs: 1000 });
+  await wait(40);
+  assert.equal(sent.length, 1);
+  s.remove("k1");
+  s.remove("k2");
+  await wait(40);
+  assert.equal(sent.length, 2);
+  assert.deepEqual(sent[1], { sensors: [], intervalMs: 1000 });
+});
+
+test("resetSent forces resend", async () => {
+  const sent: Plan[] = [];
+  const s = new Subscriptions((p) => sent.push(p), 5);
+  s.set("k", { sensorId: "a", intervalMs: 500 });
+  await wait(30);
+  s.resetSent();
+  s.flush();
+  assert.equal(sent.length, 2);
+});

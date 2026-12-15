@@ -1,0 +1,13 @@
+/target
+node_modules/
+streamdeck-plugin/com.hwax.monitor.sdPlugin/bin/
+streamdeck-plugin/com.hwax.monitor.sdPlugin/logs/
+*.streamDeckPlugin
+installer/Output/
+installer/build/
+*.log
+# local working notes (contain machine-specific paths)
+task_plan.md
+progress.md
+findings.md
+.planning/

@@ -1,0 +1,5 @@
+node_modules/
+bin/
+*.streamDeckPlugin
+*.sdPlugin/logs/
+com.hwax.monitor.sdPlugin/logs/

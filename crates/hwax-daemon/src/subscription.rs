@@ -1,0 +1,370 @@
+use crate::provider::Registry;
+use crate::{providers, settings};
+use hwax_protocol::{
+    clamp_interval, DaemonSettings, ErrorCode, KernelStatus, SensorDescriptor, SensorId, ServerMessage, PROTOCOL_VERSION,
+};
+use std::collections::hash_map::Entry;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Condvar, Mutex, MutexGuard, RwLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tokio::sync::mpsc::{self, error::TrySendError};
+use tracing::{debug, info};
+
+pub type ClientId = u64;
+
+struct ClientSub {
+    sensors: HashSet<SensorId>,
+    interval_ms: u64,
+    next_due: Instant,
+}
+
+#[derive(Default)]
+pub struct SubscriptionManager {
+    clients: HashMap<ClientId, ClientSub>,
+    refcount: HashMap<SensorId, usize>,
+}
+
+impl SubscriptionManager {
+    /// Replaces the client's subscription; empty `sensors` pauses it.
+    pub fn subscribe(&mut self, client: ClientId, sensors: HashSet<SensorId>, interval_ms: u64, now: Instant) {
+        self.remove(client);
+        if sensors.is_empty() {
+            return;
+        }
+        for s in &sensors {
+            *self.refcount.entry(s.clone()).or_default() += 1;
+        }
+        self.clients.insert(client, ClientSub { sensors, interval_ms: clamp_interval(interval_ms), next_due: now });
+    }
+
+    pub fn remove(&mut self, client: ClientId) {
+        let Some(sub) = self.clients.remove(&client) else { return };
+        for s in sub.sensors {
+            if let Entry::Occupied(mut e) = self.refcount.entry(s) {
+                *e.get_mut() -= 1;
+                if *e.get() == 0 {
+                    e.remove();
+                }
+            }
+        }
+    }
+
+    pub fn active_sensors(&self) -> HashSet<SensorId> {
+        self.refcount.keys().cloned().collect()
+    }
+
+    pub fn next_deadline(&self) -> Option<Instant> {
+        self.clients.values().map(|c| c.next_due).min()
+    }
+
+    /// Returns due clients with their sensors, plus the union to poll; reschedules them.
+    pub fn take_due(&mut self, now: Instant) -> (Vec<(ClientId, Vec<SensorId>)>, HashSet<SensorId>) {
+        let mut due = Vec::new();
+        let mut union = HashSet::new();
+        for (&id, c) in self.clients.iter_mut().filter(|(_, c)| c.next_due <= now) {
+            let iv = Duration::from_millis(c.interval_ms);
+            c.next_due += iv;
+            if c.next_due <= now {
+                c.next_due = now + iv;
+            }
+            union.extend(c.sensors.iter().cloned());
+            due.push((id, c.sensors.iter().cloned().collect()));
+        }
+        (due, union)
+    }
+}
+
+const OUT_QUEUE: usize = 16;
+
+struct Client {
+    tx: mpsc::Sender<ServerMessage>,
+    ui: bool,
+}
+
+struct Catalog {
+    descriptors: Vec<SensorDescriptor>,
+    known: HashSet<SensorId>,
+    kernel_status: KernelStatus,
+}
+
+struct HubState {
+    subs: SubscriptionManager,
+    sinks: HashMap<ClientId, Client>,
+    settings: DaemonSettings,
+    /// Pending PawnIO on/off, applied by the poller thread (it owns the providers).
+    pawnio_request: Option<bool>,
+    shutdown: bool,
+}
+
+pub struct Hub {
+    state: Mutex<HubState>,
+    wake: Condvar,
+    next_id: AtomicU64,
+    catalog: RwLock<Catalog>,
+}
+
+fn access_disabled() -> ServerMessage {
+    ServerMessage::Error { code: ErrorCode::AccessDisabled, message: "External access is disabled in HWAX settings".into() }
+}
+
+impl Hub {
+    pub fn new(descriptors: Vec<SensorDescriptor>, kernel_status: KernelStatus, settings: DaemonSettings) -> Self {
+        let known = descriptors.iter().map(|d| d.id.clone()).collect();
+        Hub {
+            state: Mutex::new(HubState {
+                subs: SubscriptionManager::default(),
+                sinks: HashMap::new(),
+                settings,
+                pawnio_request: None,
+                shutdown: false,
+            }),
+            wake: Condvar::new(),
+            next_id: AtomicU64::new(1),
+            catalog: RwLock::new(Catalog { descriptors, known, kernel_status }),
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, HubState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn catalog(&self) -> std::sync::RwLockReadGuard<'_, Catalog> {
+        self.catalog.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn register(&self, ui: bool) -> (ClientId, mpsc::Sender<ServerMessage>, mpsc::Receiver<ServerMessage>) {
+        let (tx, rx) = mpsc::channel(OUT_QUEUE);
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        self.lock().sinks.insert(id, Client { tx: tx.clone(), ui });
+        (id, tx, rx)
+    }
+
+    pub fn unregister(&self, id: ClientId) {
+        let mut st = self.lock();
+        st.subs.remove(id);
+        st.sinks.remove(&id);
+        self.wake.notify_all();
+    }
+
+    pub fn shutdown(&self) {
+        self.lock().shutdown = true;
+        self.wake.notify_all();
+    }
+
+    pub fn settings(&self) -> DaemonSettings {
+        self.lock().settings
+    }
+
+    /// Applies, persists and broadcasts a settings change (UI clients get `settings`).
+    pub fn set_settings(&self, external_access: Option<bool>, pawnio_enabled: Option<bool>) {
+        let mut st = self.lock();
+        let old = st.settings;
+        let new = DaemonSettings {
+            external_access: external_access.unwrap_or(old.external_access),
+            pawnio_enabled: pawnio_enabled.unwrap_or(old.pawnio_enabled),
+        };
+        if new != old {
+            st.settings = new;
+            settings::save(&new);
+            info!(?new, "settings changed");
+        }
+        for c in st.sinks.values() {
+            if c.ui {
+                let _ = c.tx.try_send(ServerMessage::Settings(new));
+            } else if old.external_access && !new.external_access {
+                // The connection writer closes the socket after this message.
+                let _ = c.tx.try_send(access_disabled());
+            }
+        }
+        if new.pawnio_enabled != old.pawnio_enabled {
+            st.pawnio_request = Some(new.pawnio_enabled);
+            self.wake.notify_all();
+        }
+    }
+
+    pub fn access_disabled_message(&self) -> ServerMessage {
+        access_disabled()
+    }
+
+    pub fn status_message(&self) -> ServerMessage {
+        ServerMessage::Status { version: PROTOCOL_VERSION.to_string(), kernel_status: self.catalog().kernel_status.clone() }
+    }
+
+    pub fn sensors_list(&self) -> ServerMessage {
+        ServerMessage::SensorsListResult { sensors: self.catalog().descriptors.clone() }
+    }
+
+    /// New sensor set after a provider change: replace and push status + list to every client.
+    fn set_catalog(&self, descriptors: Vec<SensorDescriptor>, kernel_status: KernelStatus) {
+        let known = descriptors.iter().map(|d| d.id.clone()).collect();
+        *self.catalog.write().unwrap_or_else(|e| e.into_inner()) = Catalog { descriptors, known, kernel_status };
+        let (status, list) = (self.status_message(), self.sensors_list());
+        let st = self.lock();
+        for c in st.sinks.values() {
+            let _ = c.tx.try_send(status.clone());
+            let _ = c.tx.try_send(list.clone());
+        }
+    }
+
+    /// Subscribes to the known ids; returns an error message listing unknown ones, if any.
+    pub fn subscribe(&self, id: ClientId, sensors: Vec<SensorId>, interval_ms: u64) -> Option<ServerMessage> {
+        let (known, unknown): (Vec<_>, Vec<_>) = {
+            let cat = self.catalog();
+            sensors.into_iter().partition(|s| cat.known.contains(s))
+        };
+        let known: HashSet<_> = known.into_iter().collect();
+        {
+            let mut st = self.lock();
+            st.subs.subscribe(id, known, interval_ms, Instant::now());
+            debug!(client = id, active = st.subs.active_sensors().len(), "subscription updated");
+        }
+        self.wake.notify_all();
+        (!unknown.is_empty()).then(|| {
+            let mut list: Vec<_> = unknown.iter().take(10).map(String::as_str).collect();
+            if unknown.len() > 10 {
+                list.push("...");
+            }
+            ServerMessage::Error { code: ErrorCode::UnknownSensor, message: format!("Unknown sensor ids: {}", list.join(", ")) }
+        })
+    }
+}
+
+/// Runs on the poller thread.
+fn apply_pawnio(hub: &Hub, registry: &mut Registry, enable: bool) {
+    if enable {
+        if !registry.has(providers::PAWNIO) {
+            registry.add(providers::pawnio());
+        }
+    } else {
+        registry.remove(providers::PAWNIO);
+        providers::pawnio_disabled();
+    }
+    let kernel = providers::kernel_status();
+    info!(?kernel, sensors = registry.descriptors().len(), "PawnIO {}", if enable { "enabled" } else { "disabled" });
+    hub.set_catalog(registry.descriptors().to_vec(), kernel);
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+}
+
+/// Blocking loop owning all providers; polls only sensors of clients whose interval is due.
+pub fn run_poller(hub: &Hub, mut registry: Registry) {
+    loop {
+        let (due, requested, sinks) = {
+            let mut st = hub.lock();
+            loop {
+                if st.shutdown {
+                    return;
+                }
+                if let Some(enable) = st.pawnio_request.take() {
+                    drop(st);
+                    apply_pawnio(hub, &mut registry, enable);
+                    st = hub.lock();
+                    continue;
+                }
+                let now = Instant::now();
+                st = match st.subs.next_deadline() {
+                    None => hub.wake.wait(st).unwrap_or_else(|e| e.into_inner()),
+                    Some(d) if d > now => hub.wake.wait_timeout(st, d - now).unwrap_or_else(|e| e.into_inner()).0,
+                    Some(_) => break,
+                };
+            }
+            let (due, requested) = st.subs.take_due(Instant::now());
+            let sinks: HashMap<_, _> =
+                due.iter().filter_map(|(id, _)| st.sinks.get(id).map(|c| (*id, c.tx.clone()))).collect();
+            (due, requested, sinks)
+        };
+        let values = registry.poll(&requested);
+        let ts_ms = now_ms();
+        for (id, sensors) in due {
+            let Some(sink) = sinks.get(&id) else { continue };
+            let values: BTreeMap<_, _> =
+                sensors.into_iter().filter_map(|s| values.get(&s).map(|v| (s, *v))).collect();
+            if let Err(TrySendError::Full(_)) = sink.try_send(ServerMessage::Tick { ts_ms, values }) {
+                debug!(client = id, "slow client, tick dropped");
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::provider::{HardwareProvider, Readings};
+    use hwax_protocol::{SensorCategory, SensorUnit};
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    struct Mock {
+        ids: Vec<&'static str>,
+        polls: Rc<Cell<u32>>,
+    }
+
+    impl HardwareProvider for Mock {
+        fn name(&self) -> &'static str {
+            "mock"
+        }
+        fn probe(&mut self) -> anyhow::Result<Vec<SensorDescriptor>> {
+            Ok(self
+                .ids
+                .iter()
+                .map(|id| SensorDescriptor {
+                    id: id.to_string(),
+                    device: "dev".into(),
+                    name: id.to_string(),
+                    category: SensorCategory::Cpu,
+                    unit: SensorUnit::Percent,
+                    min_expected: 0.0,
+                    max_expected: 100.0,
+                })
+                .collect())
+        }
+        fn poll(&mut self, requested: &[SensorId]) -> Readings {
+            self.polls.set(self.polls.get() + 1);
+            requested.iter().map(|id| (id.clone(), 1.0)).collect()
+        }
+    }
+
+    fn set(ids: &[&str]) -> HashSet<SensorId> {
+        ids.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn providers_polled_only_when_subscribed() {
+        let (pa, pb) = (Rc::new(Cell::new(0)), Rc::new(Cell::new(0)));
+        let mut reg = Registry::probe_all(vec![
+            Box::new(Mock { ids: vec!["a.0.x", "a.0.y"], polls: pa.clone() }),
+            Box::new(Mock { ids: vec!["b.0.z"], polls: pb.clone() }),
+            Box::new(Mock { ids: vec![], polls: Rc::default() }),
+        ]);
+        assert_eq!(reg.descriptors().len(), 3);
+        let mut m = SubscriptionManager::default();
+        let t0 = Instant::now();
+
+        assert!(m.next_deadline().is_none());
+        assert!(reg.poll(&m.take_due(t0).1).is_empty());
+        assert_eq!((pa.get(), pb.get()), (0, 0));
+
+        m.subscribe(1, set(&["a.0.x"]), 10, t0);
+        let (due, req) = m.take_due(t0);
+        assert_eq!(due.len(), 1);
+        let vals = reg.poll(&req);
+        assert_eq!(vals.keys().collect::<Vec<_>>(), vec!["a.0.x"]);
+        assert_eq!((pa.get(), pb.get()), (1, 0));
+        assert_eq!(m.next_deadline(), Some(t0 + Duration::from_millis(250)));
+
+        m.subscribe(2, set(&["a.0.x", "b.0.z"]), 1000, t0);
+        assert_eq!(m.refcount["a.0.x"], 2);
+        m.remove(2);
+        assert_eq!(m.active_sensors(), set(&["a.0.x"]));
+        assert!(m.take_due(t0).1.is_empty());
+
+        m.subscribe(1, HashSet::new(), 1000, t0);
+        assert!(m.active_sensors().is_empty());
+        assert!(m.next_deadline().is_none());
+        reg.poll(&m.take_due(t0 + Duration::from_secs(60)).1);
+        assert_eq!((pa.get(), pb.get()), (1, 0));
+    }
+}

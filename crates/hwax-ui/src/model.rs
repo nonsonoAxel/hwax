@@ -1,0 +1,284 @@
+use crate::theme::ThemeChoice;
+use hwax_protocol::{SensorCategory, SensorDescriptor, SensorUnit};
+use std::collections::{BTreeMap, VecDeque};
+use std::path::PathBuf;
+
+pub const HISTORY_LEN: usize = 60;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pill {
+    All,
+    Cpu,
+    Gpu,
+    Ram,
+    Storage,
+    Net,
+}
+
+impl Pill {
+    pub const ALL: [Pill; 6] = [Pill::All, Pill::Cpu, Pill::Gpu, Pill::Ram, Pill::Storage, Pill::Net];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Pill::All => "Tutti",
+            Pill::Cpu => "CPU",
+            Pill::Gpu => "GPU",
+            Pill::Ram => "RAM",
+            Pill::Storage => "Storage",
+            Pill::Net => "Rete",
+        }
+    }
+
+    pub fn category(self) -> Option<SensorCategory> {
+        match self {
+            Pill::All => None,
+            Pill::Cpu => Some(SensorCategory::Cpu),
+            Pill::Gpu => Some(SensorCategory::Gpu),
+            Pill::Ram => Some(SensorCategory::Memory),
+            Pill::Storage => Some(SensorCategory::Storage),
+            Pill::Net => Some(SensorCategory::Network),
+        }
+    }
+
+    pub fn matches(self, c: SensorCategory) -> bool {
+        match self {
+            Pill::All => true,
+            Pill::Cpu => c == SensorCategory::Cpu,
+            Pill::Gpu => c == SensorCategory::Gpu,
+            Pill::Ram => c == SensorCategory::Memory,
+            Pill::Storage => c == SensorCategory::Storage,
+            Pill::Net => c == SensorCategory::Network,
+        }
+    }
+}
+
+pub fn category_rank(c: SensorCategory) -> u8 {
+    match c {
+        SensorCategory::Cpu => 0,
+        SensorCategory::Gpu => 1,
+        SensorCategory::Memory => 2,
+        SensorCategory::Storage => 3,
+        SensorCategory::Network => 4,
+        SensorCategory::Motherboard => 5,
+    }
+}
+
+pub fn category_label(c: SensorCategory) -> &'static str {
+    match c {
+        SensorCategory::Cpu => "CPU",
+        SensorCategory::Gpu => "GPU",
+        SensorCategory::Memory => "RAM",
+        SensorCategory::Storage => "Storage",
+        SensorCategory::Network => "Rete",
+        SensorCategory::Motherboard => "Scheda madre",
+    }
+}
+
+/// Lowercased haystack for live search (name, device, id, user labels).
+pub fn search_key(d: &SensorDescriptor, labels: &[&str]) -> String {
+    let mut s = format!("{}\n{}\n{}", d.name, d.device, d.id);
+    for l in labels {
+        s.push('\n');
+        s.push_str(l);
+    }
+    s.to_lowercase()
+}
+
+pub const MAX_LABEL_CHARS: usize = 64;
+
+/// User renames, keyed `device:<group key>` / `sensor:<id>`, stored in `%APPDATA%\HWAX\labels.json`.
+#[derive(Default)]
+pub struct Labels {
+    map: BTreeMap<String, String>,
+    path: Option<PathBuf>,
+}
+
+impl Labels {
+    pub fn load() -> Self {
+        let path = std::env::var_os("APPDATA").map(|d| PathBuf::from(d).join("HWAX").join("labels.json"));
+        let map = path
+            .as_ref()
+            .and_then(|p| std::fs::read(p).ok())
+            .and_then(|b| serde_json::from_slice::<BTreeMap<String, String>>(&b).ok())
+            .unwrap_or_default();
+        Labels { map, path }
+    }
+
+    pub fn get(&self, key: &str) -> Option<&str> {
+        self.map.get(key).map(String::as_str)
+    }
+
+    /// Empty (after trim) removes the label. Returns the save error, if any.
+    pub fn set(&mut self, key: &str, value: &str) -> Result<(), String> {
+        let v: String = value.trim().chars().take(MAX_LABEL_CHARS).collect();
+        if v.is_empty() {
+            self.map.remove(key);
+        } else {
+            self.map.insert(key.to_owned(), v);
+        }
+        let Some(path) = &self.path else { return Ok(()) };
+        let json = serde_json::to_vec_pretty(&self.map).map_err(|e| e.to_string())?;
+        path.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| std::fs::write(path, json)).map_err(|e| format!("salvataggio etichette: {e}"))
+    }
+}
+
+/// UI preferences in `%APPDATA%\HWAX\ui.json` (`{"theme":"dark"|"light"|"system"}`); missing/invalid → defaults.
+#[derive(Default)]
+pub struct Prefs {
+    pub theme: ThemeChoice,
+    path: Option<PathBuf>,
+}
+
+impl Prefs {
+    pub fn load() -> Self {
+        let path = std::env::var_os("APPDATA").map(|d| PathBuf::from(d).join("HWAX").join("ui.json"));
+        let theme = path.as_ref().and_then(|p| std::fs::read(p).ok()).map(|b| parse_theme(&b)).unwrap_or_default();
+        Prefs { theme, path }
+    }
+
+    /// Sets and persists atomically (temp file + rename). Returns the save error, if any.
+    pub fn set_theme(&mut self, t: ThemeChoice) -> Result<(), String> {
+        self.theme = t;
+        let Some(path) = &self.path else { return Ok(()) };
+        let tmp = path.with_extension("json.tmp");
+        let json = serde_json::to_vec_pretty(&serde_json::json!({ "theme": t.key() })).map_err(|e| e.to_string())?;
+        path.parent()
+            .map_or(Ok(()), std::fs::create_dir_all)
+            .and_then(|()| std::fs::write(&tmp, json))
+            .and_then(|()| std::fs::rename(&tmp, path))
+            .map_err(|e| format!("salvataggio impostazioni: {e}"))
+    }
+}
+
+fn parse_theme(bytes: &[u8]) -> ThemeChoice {
+    serde_json::from_slice::<serde_json::Value>(bytes)
+        .ok()
+        .and_then(|v| v.get("theme")?.as_str().and_then(ThemeChoice::from_key))
+        .unwrap_or_default()
+}
+
+/// Number and unit separately, so the unit can be drawn dimmer.
+pub fn format_parts(v: f64, unit: SensorUnit) -> (String, &'static str) {
+    match unit {
+        SensorUnit::Percent => (format!("{v:.1}"), "%"),
+        SensorUnit::Celsius => (format!("{v:.1}"), "°C"),
+        SensorUnit::Mhz => (format!("{v:.0}"), "MHz"),
+        SensorUnit::Watt => (format!("{v:.1}"), "W"),
+        SensorUnit::Volt => (format!("{v:.3}"), "V"),
+        SensorUnit::Rpm => (format!("{v:.0}"), "RPM"),
+        SensorUnit::Megabyte => (format!("{v:.0}"), "MB"),
+        SensorUnit::Gigabyte => (format!("{v:.2}"), "GB"),
+        SensorUnit::Kbps => (format!("{v:.1}"), "KB/s"),
+        SensorUnit::Mbps => (format!("{v:.2}"), "MB/s"),
+    }
+}
+
+/// `"CPU Thread #12 Load"` → `"CPU Thread Load"`: names that differ only by `#N` form one sub-group.
+pub fn series_template(name: &str) -> Option<String> {
+    let at = name.find('#')?;
+    let digits = name[at + 1..].bytes().take_while(u8::is_ascii_digit).count();
+    (digits > 0).then(|| format!("{}{}", name[..at].trim_end(), &name[at + 1 + digits..]))
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Stats {
+    pub cur: Option<f64>,
+    min: f64,
+    max: f64,
+    sum: f64,
+    n: u64,
+}
+
+impl Stats {
+    pub fn push(&mut self, v: f64) {
+        if !v.is_finite() {
+            return;
+        }
+        self.cur = Some(v);
+        if self.n == 0 {
+            self.min = v;
+            self.max = v;
+        } else {
+            self.min = self.min.min(v);
+            self.max = self.max.max(v);
+        }
+        self.sum += v;
+        self.n += 1;
+    }
+
+    pub fn reset(&mut self) {
+        *self = Stats { cur: self.cur, ..Stats::default() };
+    }
+
+    pub fn min(&self) -> Option<f64> {
+        (self.n > 0).then_some(self.min)
+    }
+
+    pub fn max(&self) -> Option<f64> {
+        (self.n > 0).then_some(self.max)
+    }
+
+    pub fn avg(&self) -> Option<f64> {
+        (self.n > 0).then(|| self.sum / self.n as f64)
+    }
+}
+
+/// Fixed-size ring: never grows past `HISTORY_LEN`.
+pub fn push_history(buf: &mut VecDeque<f64>, v: f64) {
+    if !v.is_finite() {
+        return;
+    }
+    if buf.len() == HISTORY_LEN {
+        buf.pop_front();
+    }
+    buf.push_back(v);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stats_ring_and_pills() {
+        let mut s = Stats::default();
+        assert_eq!((s.min(), s.max(), s.avg()), (None, None, None));
+        for v in [10.0, 30.0, f64::NAN, 20.0] {
+            s.push(v);
+        }
+        assert_eq!((s.cur, s.min(), s.max(), s.avg()), (Some(20.0), Some(10.0), Some(30.0), Some(20.0)));
+        s.reset();
+        assert_eq!((s.cur, s.min(), s.avg()), (Some(20.0), None, None));
+        s.push(5.0);
+        assert_eq!((s.min(), s.max()), (Some(5.0), Some(5.0)));
+
+        let mut h = VecDeque::with_capacity(HISTORY_LEN);
+        for i in 0..150 {
+            push_history(&mut h, i as f64);
+        }
+        assert_eq!(h.len(), HISTORY_LEN);
+        assert_eq!((h.front(), h.back()), (Some(&90.0), Some(&149.0)));
+
+        assert!(Pill::Ram.matches(SensorCategory::Memory));
+        assert!(Pill::Net.matches(SensorCategory::Network));
+        assert!(!Pill::Cpu.matches(SensorCategory::Gpu));
+        assert!(Pill::ALL.iter().filter(|p| p.matches(SensorCategory::Motherboard)).eq([&Pill::All]));
+        assert_eq!(format_parts(1.5, SensorUnit::Mbps), ("1.50".into(), "MB/s"));
+        assert_eq!(series_template("CPU Thread #12 Load").as_deref(), Some("CPU Thread Load"));
+        assert_eq!(series_template("GPU Fan #0").as_deref(), Some("GPU Fan"));
+        assert_eq!(series_template("CPU Total Load"), None);
+    }
+
+    #[test]
+    fn prefs_roundtrip_and_tolerance() {
+        let dir = std::env::temp_dir().join(format!("hwax-prefs-{}", std::process::id()));
+        let mut p = Prefs { theme: ThemeChoice::Dark, path: Some(dir.join("ui.json")) };
+        p.set_theme(ThemeChoice::System).unwrap();
+        assert_eq!(parse_theme(&std::fs::read(dir.join("ui.json")).unwrap()), ThemeChoice::System);
+        assert!(!dir.join("ui.json.tmp").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+        for bad in [&b""[..], b"{", b"[]", br#"{"theme":"neon"}"#, br#"{"theme":3}"#] {
+            assert_eq!(parse_theme(bad), ThemeChoice::Dark);
+        }
+        assert_eq!(parse_theme(br#"{"theme":"light"}"#), ThemeChoice::Light);
+    }
+}

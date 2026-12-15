@@ -1,0 +1,230 @@
+//! Vendor-agnostic GPU sensors via the WDDM kernel thunks (D3DKMT*, gdi32): the same source as Task Manager.
+//! ~0 MB vs ~21 MB private for NVML, which maps the whole NVIDIA user-mode driver and never releases it.
+use super::{desc, from_wide, MIB};
+use crate::provider::{HardwareProvider, Readings};
+use anyhow::Result;
+use hwax_protocol::{SensorCategory::Gpu as Cat, SensorDescriptor, SensorId, SensorUnit as U};
+use std::mem::{size_of, zeroed};
+use std::time::Instant;
+use windows_sys::Wdk::Graphics::Direct3D::*;
+use windows_sys::Win32::Foundation::LUID;
+
+const RENDER: u32 = 1 << 0;
+const SOFTWARE: u32 = 1 << 2;
+const INDIRECT_DISPLAY: u32 = 1 << 6;
+const NO_PCI_BUS: u32 = u32::MAX;
+
+struct Gpu {
+    h: u32,
+    luid: LUID,
+    nodes: u32,
+    core_node: Option<u32>,
+    vram_segs: Vec<u32>,
+    last_busy: Option<(Instant, Vec<i64>)>,
+}
+
+#[derive(Default)]
+pub struct GpuKmt {
+    gpus: Vec<Gpu>,
+}
+
+fn close(h: u32) {
+    let c = D3DKMT_CLOSEADAPTER { hAdapter: h };
+    unsafe { D3DKMTCloseAdapter(&c) };
+}
+
+impl Drop for GpuKmt {
+    fn drop(&mut self) {
+        self.gpus.iter().for_each(|g| close(g.h));
+    }
+}
+
+fn query<T>(h: u32, ty: KMTQUERYADAPTERINFOTYPE, v: &mut T) -> bool {
+    let mut q = D3DKMT_QUERYADAPTERINFO {
+        hAdapter: h,
+        Type: ty,
+        pPrivateDriverData: (v as *mut T).cast(),
+        PrivateDriverDataSize: size_of::<T>() as u32,
+    };
+    unsafe { D3DKMTQueryAdapterInfo(&mut q) == 0 }
+}
+
+/// `id` is a node or segment id depending on `ty`.
+fn stats(luid: LUID, ty: D3DKMT_QUERYSTATISTICS_TYPE, id: u32) -> Option<D3DKMT_QUERYSTATISTICS_RESULT> {
+    let mut s: D3DKMT_QUERYSTATISTICS = unsafe { zeroed() };
+    s.Type = ty;
+    s.AdapterLuid = luid;
+    match ty {
+        D3DKMT_QUERYSTATISTICS_NODE => s.Anonymous.QueryNode.NodeId = id,
+        _ => s.Anonymous.QuerySegment.SegmentId = id,
+    }
+    (unsafe { D3DKMTQueryStatistics(&s) } == 0).then_some(s.QueryResult)
+}
+
+fn perf(h: u32) -> Option<D3DKMT_ADAPTER_PERFDATA> {
+    let mut p: D3DKMT_ADAPTER_PERFDATA = unsafe { zeroed() };
+    query(h, KMTQAITYPE_ADAPTERPERFDATA, &mut p).then_some(p)
+}
+
+fn node_perf(h: u32, node: u32) -> Option<D3DKMT_NODE_PERFDATA> {
+    let mut p: D3DKMT_NODE_PERFDATA = unsafe { zeroed() };
+    p.NodeOrdinal = node;
+    query(h, KMTQAITYPE_NODEPERFDATA, &mut p).then_some(p)
+}
+
+fn busy_times(g: &Gpu) -> Vec<i64> {
+    (0..g.nodes)
+        .map(|n| {
+            stats(g.luid, D3DKMT_QUERYSTATISTICS_NODE, n)
+                .map_or(0, |r| unsafe { r.NodeInformation.GlobalInformation.RunningTime })
+        })
+        .collect()
+}
+
+fn vram(g: &Gpu) -> (f64, f64) {
+    g.vram_segs.iter().fold((0.0, 0.0), |(used, total), &s| {
+        match stats(g.luid, D3DKMT_QUERYSTATISTICS_SEGMENT, s) {
+            Some(r) => {
+                let si = unsafe { r.SegmentInformation };
+                (used + si.BytesResident as f64 / MIB, total + si.CommitLimit as f64 / MIB)
+            }
+            None => (used, total),
+        }
+    })
+}
+
+impl HardwareProvider for GpuKmt {
+    fn name(&self) -> &'static str {
+        "gpu"
+    }
+
+    fn probe(&mut self) -> Result<Vec<SensorDescriptor>> {
+        let mut e = D3DKMT_ENUMADAPTERS2 { NumAdapters: 0, pAdapters: std::ptr::null_mut() };
+        if unsafe { D3DKMTEnumAdapters2(&mut e) } != 0 || e.NumAdapters == 0 {
+            return Ok(Vec::new());
+        }
+        let mut list: Vec<D3DKMT_ADAPTERINFO> = vec![unsafe { zeroed() }; e.NumAdapters as usize];
+        e.pAdapters = list.as_mut_ptr();
+        if unsafe { D3DKMTEnumAdapters2(&mut e) } != 0 {
+            return Ok(Vec::new());
+        }
+        list.truncate((e.NumAdapters as usize).min(list.len()));
+        let mut out = Vec::new();
+        let mut seen_bus = Vec::new();
+        for a in list {
+            let mut ty = 0u32;
+            let mut addr: D3DKMT_ADAPTERADDRESS = unsafe { zeroed() };
+            let physical = query(a.hAdapter, KMTQAITYPE_ADAPTERTYPE, &mut ty)
+                && ty & RENDER != 0
+                && ty & (SOFTWARE | INDIRECT_DISPLAY) == 0
+                && query(a.hAdapter, KMTQAITYPE_ADAPTERADDRESS, &mut addr)
+                && addr.BusNumber != NO_PCI_BUS;
+            let bus = (addr.BusNumber, addr.DeviceNumber, addr.FunctionNumber);
+            let Some(pd) = perf(a.hAdapter).filter(|_| physical && !seen_bus.contains(&bus)) else {
+                close(a.hAdapter);
+                continue;
+            };
+            seen_bus.push(bus);
+            let mut reg: D3DKMT_ADAPTERREGISTRYINFO = unsafe { zeroed() };
+            query(a.hAdapter, KMTQAITYPE_ADAPTERREGISTRYINFO, &mut reg);
+            let mut caps: D3DKMT_ADAPTER_PERFDATACAPS = unsafe { zeroed() };
+            query(a.hAdapter, KMTQAITYPE_ADAPTERPERFDATA_CAPS, &mut caps);
+            let info = stats(a.AdapterLuid, D3DKMT_QUERYSTATISTICS_ADAPTER, 0)
+                .map(|r| unsafe { r.AdapterInformation })
+                .map_or((0, 0), |ai| (ai.NodeCount, ai.NbSegments));
+            let mut g = Gpu { h: a.hAdapter, luid: a.AdapterLuid, nodes: info.0, core_node: None, vram_segs: Vec::new(), last_busy: None };
+            g.vram_segs = (0..info.1)
+                .filter(|&s| {
+                    stats(g.luid, D3DKMT_QUERYSTATISTICS_SEGMENT, s).is_some_and(|r| unsafe { r.SegmentInformation.Aperture } == 0)
+                })
+                .collect();
+            let core = (0..g.nodes).filter_map(|n| node_perf(g.h, n).map(|p| (n, p.MaxFrequency))).max_by_key(|&(_, f)| f);
+            g.core_node = core.filter(|&(_, f)| f > 0).map(|(n, _)| n);
+
+            let i = self.gpus.len();
+            let dev = [from_wide(&reg.AdapterString), from_wide(&reg.ChipType)]
+                .into_iter()
+                .find(|s| !s.is_empty())
+                .unwrap_or_else(|| format!("GPU {i}"));
+            let mut add = |m: &str, n: &str, u: U, min: f64, max: f64| out.push(desc(format!("gpu.{i}.{m}"), &dev, n, Cat, u, min, max));
+            if pd.Temperature > 0 || caps.TemperatureMax > 0 {
+                let max = if caps.TemperatureMax > 0 { caps.TemperatureMax as f64 / 10.0 } else { 95.0 };
+                add("temp.core", "GPU Core Temperature", U::Celsius, 20.0, max);
+            }
+            if g.nodes > 0 {
+                add("load.core", "GPU Core Load", U::Percent, 0.0, 100.0);
+            }
+            if !g.vram_segs.is_empty() {
+                let total = vram(&g).1;
+                add("vram.used_mb", "VRAM Used", U::Megabyte, 0.0, total);
+                add("vram.total_mb", "VRAM Total", U::Megabyte, 0.0, total);
+            }
+            if let Some((_, max)) = core.filter(|&(_, f)| f > 0) {
+                add("clock.core", "GPU Core Clock", U::Mhz, 0.0, max as f64 / 1e6);
+            }
+            if pd.MemoryFrequency > 0 || pd.MaxMemoryFrequency > 0 {
+                let max = pd.MaxMemoryFrequency.max(pd.MemoryFrequency) as f64 / 1e6;
+                add("clock.memory", "GPU Memory Clock", U::Mhz, 0.0, max);
+            }
+            if pd.Power > 0 {
+                add("power.percent", "GPU Power (% TDP)", U::Percent, 0.0, 100.0);
+            }
+            if caps.MaxFanRPM > 0 {
+                add("fan.0.rpm", "GPU Fan Speed", U::Rpm, 0.0, caps.MaxFanRPM as f64);
+            }
+            self.gpus.push(g);
+        }
+        Ok(out)
+    }
+
+    fn poll(&mut self, requested: &[SensorId]) -> Readings {
+        let mut out = Readings::new();
+        for (i, g) in self.gpus.iter_mut().enumerate() {
+            let prefix = format!("gpu.{i}.");
+            let metrics: Vec<&str> = requested.iter().filter_map(|id| id.strip_prefix(&prefix)).collect();
+            if metrics.is_empty() {
+                g.last_busy = None;
+                continue;
+            }
+            let pd = metrics
+                .iter()
+                .any(|m| matches!(*m, "temp.core" | "clock.memory" | "power.percent" | "fan.0.rpm"))
+                .then(|| perf(g.h))
+                .flatten();
+            if !metrics.contains(&"load.core") {
+                g.last_busy = None;
+            }
+            let mut mem = None;
+            for m in metrics {
+                let v = match m {
+                    "temp.core" => pd.map(|p| p.Temperature as f64 / 10.0),
+                    "clock.memory" => pd.map(|p| p.MemoryFrequency as f64 / 1e6),
+                    "power.percent" => pd.map(|p| p.Power as f64 / 10.0),
+                    "fan.0.rpm" => pd.map(|p| p.FanRPM as f64),
+                    "clock.core" => g.core_node.and_then(|n| node_perf(g.h, n)).map(|p| p.Frequency as f64 / 1e6),
+                    "vram.used_mb" | "vram.total_mb" => {
+                        let (used, total) = *mem.get_or_insert_with(|| vram(g));
+                        Some(if m == "vram.used_mb" { used } else { total })
+                    }
+                    "load.core" => {
+                        // Task Manager semantics: busiest engine over the elapsed wall time (100 ns units).
+                        let now = (Instant::now(), busy_times(g));
+                        let load = g.last_busy.as_ref().and_then(|(t0, b0)| {
+                            let wall = now.0.duration_since(*t0).as_nanos() as f64 / 100.0;
+                            (wall > 0.0).then(|| {
+                                now.1.iter().zip(b0).map(|(b, a)| (b - a).max(0) as f64 / wall * 100.0).fold(0.0, f64::max).min(100.0)
+                            })
+                        });
+                        g.last_busy = Some(now);
+                        load
+                    }
+                    _ => None,
+                };
+                if let Some(v) = v {
+                    out.insert(format!("{prefix}{m}"), v);
+                }
+            }
+        }
+        out
+    }
+}

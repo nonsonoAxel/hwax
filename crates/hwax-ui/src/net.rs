@@ -1,0 +1,116 @@
+use hwax_protocol::{ClientMessage, ErrorCode, ServerMessage, DEFAULT_PORT, UI_CLIENT_QUERY, WS_PATH};
+use std::io::ErrorKind;
+use std::net::{SocketAddr, TcpStream};
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender, TryRecvError};
+use std::thread;
+use std::time::Duration;
+use tungstenite::{Message, WebSocket};
+
+pub const BACKOFF_MIN: Duration = Duration::from_millis(500);
+pub const BACKOFF_MAX: Duration = Duration::from_secs(30);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(3);
+const POLL: Duration = Duration::from_millis(100);
+
+pub fn ws_url() -> String {
+    format!("ws://127.0.0.1:{DEFAULT_PORT}{WS_PATH}?{UI_CLIENT_QUERY}")
+}
+
+pub enum NetEvent {
+    Connected,
+    Disconnected { retry_in: Duration, error: String },
+    Msg(ServerMessage),
+}
+
+/// Background WebSocket client. Exits when the UI drops its `Sender`/`Receiver`.
+pub fn spawn(wake: crate::shell::Waker) -> (Sender<ClientMessage>, Receiver<NetEvent>) {
+    let (cmd_tx, cmd_rx) = channel();
+    let (ev_tx, ev_rx) = channel();
+    thread::Builder::new()
+        .name("ws-client".into())
+        .spawn(move || run(&wake, &cmd_rx, &ev_tx))
+        .expect("spawn ws-client thread");
+    (cmd_tx, ev_rx)
+}
+
+/// `Ok(())` = UI gone, stop; `Err` = connection failed/lost, retry.
+type Session = Result<(), String>;
+
+fn run(wake: &crate::shell::Waker, cmd_rx: &Receiver<ClientMessage>, ev_tx: &Sender<NetEvent>) {
+    let mut backoff = BACKOFF_MIN;
+    loop {
+        let error = match session(wake, cmd_rx, ev_tx, &mut backoff) {
+            Ok(()) => return,
+            Err(e) => e,
+        };
+        if ev_tx.send(NetEvent::Disconnected { retry_in: backoff, error }).is_err() {
+            return;
+        }
+        wake();
+        let deadline = std::time::Instant::now() + backoff;
+        loop {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            match cmd_rx.recv_timeout(left) {
+                Ok(_) => {}
+                Err(RecvTimeoutError::Timeout) => break,
+                Err(RecvTimeoutError::Disconnected) => return,
+            }
+        }
+        backoff = (backoff * 2).min(BACKOFF_MAX);
+    }
+}
+
+fn send(ws: &mut WebSocket<TcpStream>, m: &ClientMessage) -> Session {
+    let json = serde_json::to_string(m).map_err(|e| e.to_string())?;
+    ws.send(Message::text(json)).map_err(|e| e.to_string())
+}
+
+fn session(
+    wake: &crate::shell::Waker,
+    cmd_rx: &Receiver<ClientMessage>,
+    ev_tx: &Sender<NetEvent>,
+    backoff: &mut Duration,
+) -> Session {
+    let addr = SocketAddr::from(([127, 0, 0, 1], DEFAULT_PORT));
+    let stream = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT).map_err(|e| e.to_string())?;
+    stream.set_nodelay(true).map_err(|e| e.to_string())?;
+    stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT)).map_err(|e| e.to_string())?;
+    let (mut ws, _) = tungstenite::client(ws_url(), stream).map_err(|e| e.to_string())?;
+    ws.get_ref().set_read_timeout(Some(POLL)).map_err(|e| e.to_string())?;
+    *backoff = BACKOFF_MIN;
+    let emit = |ev: NetEvent| {
+        let ok = ev_tx.send(ev).is_ok();
+        wake();
+        ok
+    };
+    if !emit(NetEvent::Connected) {
+        return Ok(());
+    }
+    send(&mut ws, &ClientMessage::SensorsList)?;
+    send(&mut ws, &ClientMessage::SettingsGet)?;
+    loop {
+        loop {
+            match cmd_rx.try_recv() {
+                Ok(m) => send(&mut ws, &m)?,
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    let _ = ws.close(None);
+                    let _ = ws.flush();
+                    return Ok(());
+                }
+            }
+        }
+        let msg = match ws.read() {
+            Ok(Message::Text(t)) => serde_json::from_str::<ServerMessage>(t.as_str()).unwrap_or_else(|e| {
+                ServerMessage::Error { code: ErrorCode::Internal, message: format!("messaggio non valido dal daemon: {e}") }
+            }),
+            Ok(Message::Close(_)) => return Err("connessione chiusa dal daemon".into()),
+            Ok(_) => continue,
+            Err(tungstenite::Error::Io(e)) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => continue,
+            Err(e) => return Err(e.to_string()),
+        };
+        if !emit(NetEvent::Msg(msg)) {
+            return Ok(());
+        }
+    }
+}
