@@ -1,5 +1,6 @@
 //! Release check and one-click install through WinHTTP + BCrypt (no TLS/HTTP/hash crates). One background thread, asleep between checks.
 use crate::shell::Waker;
+use crate::tr::tr;
 use crate::tray::wide;
 use core::ffi::c_void;
 use core::ptr::{null, null_mut};
@@ -131,7 +132,7 @@ impl Updater {
             }
         });
         if spawned.is_err() {
-            self.install = Install::Failed("impossibile avviare il download".into());
+            self.install = Install::Failed(tr().start_failed.into());
         }
     }
 }
@@ -191,7 +192,7 @@ fn check() -> Option<Release> {
 fn download_and_launch(asset: &Asset, version: &str, progress: impl Fn(u8)) -> Result<(), String> {
     let path = std::env::temp_dir().join(format!("HWAX-Setup-{version}.exe"));
     let _ = std::fs::remove_file(&path);
-    let io = |e: std::io::Error| format!("file temporaneo: {e}");
+    let io = |e: std::io::Error| (tr().temp_file)(&e.to_string());
     {
         let mut f = File::options().write(true).create_new(true).open(&path).map_err(io)?;
         let (mut got, mut last) = (0u64, 255u8);
@@ -204,19 +205,19 @@ fn download_and_launch(asset: &Asset, version: &str, progress: impl Fn(u8)) -> R
             }
             got <= MAX_DOWNLOAD && f.write_all(chunk).is_ok()
         })
-        .map_err(|e| format!("download non riuscito: {e}"))?;
+        .map_err(|e| (tr().download_failed)(e))?;
     }
     // Reopened with writers denied, hashed through this very handle and kept open until the installer has started: the verified bytes are the executed bytes.
     let mut f = File::options().read(true).share_mode(FILE_SHARE_READ).open(&path).map_err(io)?;
     if sha256_hex(&mut f).as_deref() != Some(asset.sha256.as_str()) {
         drop(f);
         let _ = std::fs::remove_file(&path);
-        return Err("verifica SHA-256 fallita, file scartato".into());
+        return Err(tr().hash_failed.into());
     }
     if exec(&path.to_string_lossy(), Some(INSTALL_ARGS)) {
         Ok(())
     } else {
-        Err("installer non avviato (richiesta di amministratore rifiutata?)".into())
+        Err(tr().not_launched.into())
     }
 }
 
@@ -281,18 +282,18 @@ fn fetch(host: &str, path: &str, accept: &str, mut on: impl FnMut(&[u8], u64) ->
     // SAFETY: every pointer passed is valid for the call; handles are closed by `Handle`.
     unsafe {
         let ua = wide(concat!("HWAX/", env!("CARGO_PKG_VERSION")));
-        let session = handle(WinHttpOpen(ua.as_ptr(), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, null(), null(), 0)).ok_or("sessione")?;
+        let session = handle(WinHttpOpen(ua.as_ptr(), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, null(), null(), 0)).ok_or(tr().e_session)?;
         WinHttpSetTimeouts(session.0, TIMEOUT_MS, TIMEOUT_MS, TIMEOUT_MS, TIMEOUT_MS);
-        let conn = handle(WinHttpConnect(session.0, wide(host).as_ptr(), INTERNET_DEFAULT_HTTPS_PORT, 0)).ok_or("connessione")?;
-        let req = handle(WinHttpOpenRequest(conn.0, wide("GET").as_ptr(), wide(path).as_ptr(), null(), null(), null(), WINHTTP_FLAG_SECURE)).ok_or("richiesta")?;
+        let conn = handle(WinHttpConnect(session.0, wide(host).as_ptr(), INTERNET_DEFAULT_HTTPS_PORT, 0)).ok_or(tr().e_connect)?;
+        let req = handle(WinHttpOpenRequest(conn.0, wide("GET").as_ptr(), wide(path).as_ptr(), null(), null(), null(), WINHTTP_FLAG_SECURE)).ok_or(tr().e_request)?;
         let accept = wide(accept);
         if WinHttpSendRequest(req.0, accept.as_ptr(), u32::MAX, null(), 0, 0, 0) == 0 || WinHttpReceiveResponse(req.0, null_mut()) == 0 {
-            return Err("server non raggiungibile");
+            return Err(tr().e_unreachable);
         }
         let (mut status, mut len) = (0u32, 4u32);
         let q = WinHttpQueryHeaders(req.0, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, null(), (&raw mut status).cast(), &mut len, null_mut());
         if q == 0 || status != 200 {
-            return Err("risposta HTTP non valida");
+            return Err(tr().e_http);
         }
         let (mut total, mut len) = (0u32, 4u32);
         let q = WinHttpQueryHeaders(req.0, WINHTTP_QUERY_CONTENT_LENGTH | WINHTTP_QUERY_FLAG_NUMBER, null(), (&raw mut total).cast(), &mut len, null_mut());
@@ -301,13 +302,13 @@ fn fetch(host: &str, path: &str, accept: &str, mut on: impl FnMut(&[u8], u64) ->
         loop {
             let mut n = 0;
             if WinHttpReadData(req.0, buf.as_mut_ptr().cast(), buf.len() as u32, &mut n) == 0 {
-                return Err("lettura interrotta");
+                return Err(tr().e_read);
             }
             if n == 0 {
                 return Ok(());
             }
             if !on(&buf[..n as usize], total) {
-                return Err("dati rifiutati o troppo grandi");
+                return Err(tr().e_rejected);
             }
         }
     }

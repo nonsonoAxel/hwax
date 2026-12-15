@@ -62,6 +62,7 @@ Service management (administrator): `hwax-daemon.exe --install-service` / `--uni
 
 From the UI (gear icon):
 - **Theme:** dark, light or follow Windows.
+- **Language:** Italian, English or follow Windows.
 - **External access:** allow or block the Stream Deck plugin and other local apps (the UI always works).
 - **PawnIO driver:** on/off.
 - **Close to tray:** the window close button hides HWAX in the notification area.

@@ -256,8 +256,8 @@ fn menu(hwnd: HWND) -> Option<Ev> {
     // SAFETY: the menu is created, tracked and destroyed within this call.
     let cmd = unsafe {
         let m = CreatePopupMenu();
-        AppendMenuW(m, MF_STRING, ID_OPEN as usize, wide("Apri HWAX").as_ptr());
-        AppendMenuW(m, MF_STRING, ID_EXIT as usize, wide("Esci").as_ptr());
+        AppendMenuW(m, MF_STRING, ID_OPEN as usize, wide(crate::tr::tr().open_app).as_ptr());
+        AppendMenuW(m, MF_STRING, ID_EXIT as usize, wide(crate::tr::tr().exit).as_ptr());
         let mut pt = POINT { x: 0, y: 0 };
         GetCursorPos(&mut pt);
         SetForegroundWindow(hwnd);

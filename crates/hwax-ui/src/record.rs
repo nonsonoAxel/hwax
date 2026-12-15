@@ -1,6 +1,7 @@
 //! CSV recording: one row per daemon tick in `Documents\HWAX\hwax-<date>-<time>.csv` (UTF-8 BOM, CRLF).
 //! Separator and decimal mark follow the Windows regional settings, so Excel opens the file directly.
 use crate::model::format_parts;
+use crate::tr::tr;
 use core::ffi::c_void;
 use core::mem::zeroed;
 use core::ptr::null_mut;
@@ -95,8 +96,8 @@ fn fmt_row(ts: &str, cols: &[SensorId], values: &BTreeMap<SensorId, f64>, sep: c
 impl Recorder {
     /// Columns are fixed at start, in the given order.
     pub fn start<'a>(sensors: impl Iterator<Item = &'a SensorDescriptor>) -> Result<Recorder, String> {
-        let err = |e: std::io::Error| format!("registrazione: {e}");
-        let dir = documents().ok_or("registrazione: cartella Documenti non trovata")?.join("HWAX");
+        let err = |e: std::io::Error| (tr().rec_err)(&e.to_string());
+        let dir = documents().ok_or_else(|| (tr().rec_err)(tr().no_documents))?.join("HWAX");
         std::fs::create_dir_all(&dir).map_err(err)?;
         let [y, mo, d, h, mi, s, _] = local_time();
         let path = dir.join(format!("hwax-{y:04}{mo:02}{d:02}-{h:02}{mi:02}{s:02}.csv"));

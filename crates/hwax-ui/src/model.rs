@@ -1,4 +1,5 @@
 use crate::theme::ThemeChoice;
+use crate::tr::{tr, Lang};
 use hwax_protocol::{SensorCategory, SensorDescriptor, SensorUnit};
 use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
@@ -22,13 +23,13 @@ impl Pill {
 
     pub fn label(self) -> &'static str {
         match self {
-            Pill::All => "Tutti",
+            Pill::All => tr().all,
             Pill::Cpu => "CPU",
             Pill::Gpu => "GPU",
             Pill::Ram => "RAM",
             Pill::Storage => "Storage",
-            Pill::Net => "Rete",
-            Pill::Mb => "Scheda madre",
+            Pill::Net => tr().network,
+            Pill::Mb => tr().motherboard,
         }
     }
 
@@ -74,8 +75,8 @@ pub fn category_label(c: SensorCategory) -> &'static str {
         SensorCategory::Gpu => "GPU",
         SensorCategory::Memory => "RAM",
         SensorCategory::Storage => "Storage",
-        SensorCategory::Network => "Rete",
-        SensorCategory::Motherboard => "Scheda madre",
+        SensorCategory::Network => tr().network,
+        SensorCategory::Motherboard => tr().motherboard,
     }
 }
 
@@ -123,18 +124,19 @@ impl Labels {
         }
         let Some(path) = &self.path else { return Ok(()) };
         let json = serde_json::to_vec_pretty(&self.map).map_err(|e| e.to_string())?;
-        path.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| std::fs::write(path, json)).map_err(|e| format!("salvataggio etichette: {e}"))
+        path.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| std::fs::write(path, json)).map_err(|e| (tr().save_labels)(&e.to_string()))
     }
 }
 
 /// UI preferences in `%APPDATA%\HWAX\ui.json` (`{"theme":"dark"|"light"|"system","close_to_tray":bool,"check_updates":bool,
-/// "notify_alerts":bool,"tray_sensor":"<id>"|"","alerts":{"<id>":threshold}}`); missing/invalid keys → defaults (theme dark, flags on,
-/// `tray_sensor` absent = automatic CPU temperature, `""` = plain logo, no alerts).
+/// "notify_alerts":bool,"lang":"auto"|"it"|"en","tray_sensor":"<id>"|"","alerts":{"<id>":threshold}}`); missing/invalid keys → defaults (theme dark, flags on,
+/// `lang` auto, `tray_sensor` absent = automatic CPU temperature, `""` = plain logo, no alerts).
 pub struct Prefs {
     pub theme: ThemeChoice,
     pub close_to_tray: bool,
     pub check_updates: bool,
     pub notify_alerts: bool,
+    pub lang: Lang,
     pub tray_sensor: Option<String>,
     pub alerts: BTreeMap<String, f64>,
     path: Option<PathBuf>,
@@ -147,6 +149,7 @@ impl Default for Prefs {
             close_to_tray: true,
             check_updates: true,
             notify_alerts: true,
+            lang: Lang::default(),
             tray_sensor: None,
             alerts: BTreeMap::new(),
             path: None,
@@ -166,6 +169,13 @@ impl Prefs {
         self.save()
     }
 
+    /// Stores the choice and applies it to the whole UI at once.
+    pub fn set_lang(&mut self, l: Lang) -> Result<(), String> {
+        self.lang = l;
+        crate::tr::set(l);
+        self.save()
+    }
+
     /// Persists atomically (temp file + rename). Returns the save error, if any.
     pub fn save(&self) -> Result<(), String> {
         let Some(path) = &self.path else { return Ok(()) };
@@ -173,7 +183,7 @@ impl Prefs {
         let json = serde_json::to_vec_pretty(
             &serde_json::json!({
                 "theme": self.theme.key(), "close_to_tray": self.close_to_tray, "check_updates": self.check_updates,
-                "notify_alerts": self.notify_alerts, "tray_sensor": self.tray_sensor, "alerts": self.alerts,
+                "notify_alerts": self.notify_alerts, "lang": self.lang.key(), "tray_sensor": self.tray_sensor, "alerts": self.alerts,
             }),
         )
         .map_err(|e| e.to_string())?;
@@ -181,7 +191,7 @@ impl Prefs {
             .map_or(Ok(()), std::fs::create_dir_all)
             .and_then(|()| std::fs::write(&tmp, json))
             .and_then(|()| std::fs::rename(&tmp, path))
-            .map_err(|e| format!("salvataggio impostazioni: {e}"))
+            .map_err(|e| (tr().save_prefs)(&e.to_string()))
     }
 }
 
@@ -194,8 +204,9 @@ fn parse(bytes: &[u8]) -> Prefs {
         .and_then(serde_json::Value::as_object)
         .map(|m| m.iter().filter_map(|(k, t)| Some((k.clone(), t.as_f64().filter(|t| t.is_finite())?))).collect())
         .unwrap_or_default();
+    let lang = v.get("lang").and_then(|l| Lang::from_key(l.as_str()?)).unwrap_or_default();
     let tray_sensor = v.get("tray_sensor").and_then(serde_json::Value::as_str).map(str::to_owned);
-    Prefs { theme, close_to_tray: flag("close_to_tray"), check_updates: flag("check_updates"), notify_alerts: flag("notify_alerts"), tray_sensor, alerts, path: None }
+    Prefs { theme, close_to_tray: flag("close_to_tray"), check_updates: flag("check_updates"), notify_alerts: flag("notify_alerts"), lang, tray_sensor, alerts, path: None }
 }
 
 pub const ALERT_COOLDOWN: Duration = Duration::from_secs(300);

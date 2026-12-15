@@ -16,8 +16,11 @@ pub enum ThemeChoice {
 }
 
 impl ThemeChoice {
-    pub const ALL: [(ThemeChoice, &'static str); 3] =
-        [(ThemeChoice::Dark, "Scuro"), (ThemeChoice::Light, "Chiaro"), (ThemeChoice::System, "Sistema")];
+    pub const ALL: [ThemeChoice; 3] = [ThemeChoice::Dark, ThemeChoice::Light, ThemeChoice::System];
+
+    pub fn label(self) -> &'static str {
+        crate::tr::tr().themes[self as usize]
+    }
 
     pub fn key(self) -> &'static str {
         match self {
@@ -28,7 +31,7 @@ impl ThemeChoice {
     }
 
     pub fn from_key(k: &str) -> Option<Self> {
-        Self::ALL.iter().map(|&(c, _)| c).find(|c| c.key() == k)
+        Self::ALL.into_iter().find(|c| c.key() == k)
     }
 }
 

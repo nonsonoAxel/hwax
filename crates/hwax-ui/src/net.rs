@@ -102,9 +102,9 @@ fn session(
         }
         let msg = match ws.read() {
             Ok(Message::Text(t)) => serde_json::from_str::<ServerMessage>(t.as_str()).unwrap_or_else(|e| {
-                ServerMessage::Error { code: ErrorCode::Internal, message: format!("messaggio non valido dal daemon: {e}") }
+                ServerMessage::Error { code: ErrorCode::Internal, message: (crate::tr::tr().bad_message)(&e.to_string()) }
             }),
-            Ok(Message::Close(_)) => return Err("connessione chiusa dal daemon".into()),
+            Ok(Message::Close(_)) => return Err(crate::tr::tr().closed.into()),
             Ok(_) => continue,
             Err(tungstenite::Error::Io(e)) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => continue,
             Err(e) => return Err(e.to_string()),

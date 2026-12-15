@@ -6,6 +6,7 @@ mod raster;
 mod record;
 mod shell;
 mod theme;
+mod tr;
 mod tray;
 mod update;
 
@@ -23,9 +24,12 @@ use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender};
 use std::time::{Duration, Instant};
 use theme::{accent, pal, semibold, ThemeChoice};
+use tr::{tr, Lang};
 use tray::{Level, TrayState};
 
 const ROW_H: f32 = 26.0;
+const TOOL_H: f32 = 30.0;
+const SEARCH_W: f32 = 220.0;
 const GROUP_H: f32 = 32.0;
 const SERIES_MIN: usize = 4;
 const MAX_QUERY_CHARS: usize = 64;
@@ -101,6 +105,7 @@ struct App {
     collapsed: HashSet<String>,
     /// Width of the right-hand toolbar controls in the previous frame (pills wrap before them).
     tool_right: f32,
+    pills_w: f32,
     open_series: HashSet<String>,
     query: String,
     pill: Pill,
@@ -144,6 +149,7 @@ impl App {
             groups: Vec::new(),
             collapsed: HashSet::new(),
             tool_right: 340.0,
+            pills_w: 0.0,
             open_series: HashSet::new(),
             query: String::new(),
             pill: Pill::All,
@@ -213,7 +219,7 @@ impl App {
         match (text.trim().is_empty(), model::parse_threshold(text)) {
             (true, _) => drop(self.prefs.alerts.remove(id)),
             (false, Some(t)) => drop(self.prefs.alerts.insert(id.to_owned(), t)),
-            (false, None) => return self.last_error = Some("soglia avviso non valida".into()),
+            (false, None) => return self.last_error = Some(tr().bad_threshold.into()),
         }
         self.alert_state.remove(id);
         if let Err(e) = self.prefs.save() {
@@ -227,7 +233,7 @@ impl App {
             let s = &self.sensors[i];
             let (n, u) = model::format_parts(v, s.d.unit);
             let (t, _) = model::format_parts(thr, s.d.unit);
-            let msg = (format!("HWAX: {} {n} {u}", self.display_name(i)), format!("{} — soglia {t} {u}", s.d.device));
+            let msg = (format!("HWAX: {} {n} {u}", self.display_name(i)), (tr().balloon_body)(&s.d.device, &t, u));
             self.balloons.push(msg);
         }
     }
@@ -236,7 +242,7 @@ impl App {
         let Some(r) = self.rec.take() else { return };
         self.last_csv = Some(r.path.clone());
         if let Err(e) = r.finish() {
-            self.last_error = Some(format!("registrazione: {e}"));
+            self.last_error = Some((tr().rec_err)(&e.to_string()));
         }
     }
 
@@ -303,7 +309,7 @@ impl App {
             ServerMessage::Tick { values, .. } => {
                 if let Some(r) = &mut self.rec {
                     if let Err(e) = r.row(&values) {
-                        self.last_error = Some(format!("registrazione: {e}"));
+                        self.last_error = Some((tr().rec_err)(&e.to_string()));
                         self.stop_recording();
                     }
                 }
@@ -498,10 +504,10 @@ impl App {
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
                     theme::warn_icon(ui, pal().warn);
-                    ui.label(RichText::new("Modalità User-Mode attiva: PawnIO non rilevato.").font(semibold(13.0)).color(pal().banner_title))
-                        .on_hover_text(reason_it(reason));
-                    ui.label(RichText::new(format!("Sensori nascosti: {}.", hidden_sensors.iter().map(|s| hidden_it(s)).collect::<Vec<_>>().join(", "))).size(13.0).color(pal().banner_text))
-                        .on_hover_text(reason_it(reason));
+                    ui.label(RichText::new(tr().usermode).font(semibold(13.0)).color(pal().banner_title))
+                        .on_hover_text(tr().reason(reason));
+                    ui.label(RichText::new((tr().hidden_sensors)(&hidden_sensors.iter().map(|s| tr().hidden(s)).collect::<Vec<_>>().join(", "))).size(13.0).color(pal().banner_text))
+                        .on_hover_text(tr().reason(reason));
                 });
             });
     }
@@ -509,28 +515,28 @@ impl App {
     fn update_banner(&mut self, ui: &mut Ui) {
         let Some(u) = self.updater.as_mut().filter(|_| self.prefs.check_updates) else { return };
         let Some((version, url, can_install)) = u.latest.as_ref().map(|r| (r.version.clone(), r.url.clone(), r.asset.is_some())) else { return };
-        let mut install = false;
+        let (mut install, t) = (false, tr());
         egui::Frame::new().fill(pal().banner_bg).inner_margin(Margin::symmetric(14, 7)).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
                 let text = |t: String| RichText::new(t).size(13.0).color(pal().banner_text);
-                ui.label(text(format!("È disponibile HWAX {version}")));
+                ui.label(text((t.update_available)(&version)));
                 match &u.install {
                     update::Install::Busy(p) => {
                         ui.label(text(match p {
-                            Some(p) if *p < 100 => format!("· download {p}%"),
-                            Some(_) => "· verifica e avvio dell'installer…".into(),
-                            None => "· download in corso…".into(),
+                            Some(p) if *p < 100 => (t.dl_pct)(*p),
+                            Some(_) => t.dl_verify.into(),
+                            None => t.dl_busy.into(),
                         }));
                     }
                     st => {
                         if let update::Install::Failed(e) = st {
-                            ui.label(RichText::new(format!("Aggiornamento non riuscito: {e}.")).size(13.0).color(pal().bad));
+                            ui.label(RichText::new((t.update_failed)(e)).size(13.0).color(pal().bad));
                         }
-                        if can_install && ui.button("Installa").on_hover_text("Scarica l'installer, ne verifica lo SHA-256 e lo avvia (richiede conferma di amministratore).").clicked() {
+                        if can_install && ui.button(t.install).on_hover_text(t.install_tip).clicked() {
                             install = true;
                         }
-                        if ui.button("Scarica").clicked() {
+                        if ui.button(t.download).clicked() {
                             update::open(&url);
                         }
                     }
@@ -543,48 +549,47 @@ impl App {
     }
 
     fn toolbar(&mut self, ui: &mut Ui) {
+        let t = tr();
         let q = self.query.trim().to_lowercase();
         let counts: Vec<usize> = Pill::ALL
             .iter()
             .map(|p| self.sensors.iter().filter(|s| p.matches(s.d.category) && (q.is_empty() || s.search.contains(&q))).count())
             .collect();
-        ui.horizontal(|ui| {
+        let avail = ui.available_width();
+        // One row when everything fits (decided from last frame's widths), else search + controls, then pills.
+        let one_row = SEARCH_W + self.pills_w + self.tool_right + 24.0 <= avail;
+        ui.allocate_ui_with_layout(vec2(avail, TOOL_H), Layout::left_to_right(Align::Center), |ui| {
+            ui.set_height(TOOL_H);
+            let sw = if one_row { SEARCH_W } else { (avail - self.tool_right - 16.0).clamp(140.0, 420.0) };
             let edit = egui::TextEdit::singleline(&mut self.query)
-                .hint_text("Cerca sensore…")
-                .desired_width(220.0)
+                .hint_text(t.search_hint)
+                .desired_width(sw)
                 .char_limit(MAX_QUERY_CHARS)
                 .margin(Margin { left: 28, right: 8, top: 5, bottom: 5 });
             let r = ui.add(edit);
             theme::search_icon(ui, r.rect.left_center() + vec2(14.0, -1.5), if r.has_focus() { pal().text } else { pal().text_faint });
-            ui.add_space(6.0);
-            ui.spacing_mut().item_spacing.x = 6.0;
-            let w = (ui.available_width() - self.tool_right - 8.0).max(120.0);
-            ui.allocate_ui_with_layout(vec2(w, 0.0), Layout::left_to_right(Align::Center).with_main_wrap(true), |ui| {
-                ui.spacing_mut().item_spacing.y = 6.0;
-                for (p, n) in Pill::ALL.into_iter().zip(counts) {
-                    if theme::pill(ui, p.label(), n, self.pill == p, accent(p.category())).clicked() {
-                        self.pill = p;
-                    }
-                }
-            });
+            if one_row {
+                ui.add_space(6.0);
+                self.pills_w = self.pills(ui, &counts);
+            }
             self.tool_right = ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if theme::gear_button(ui, self.settings_open).on_hover_text("Impostazioni").clicked() {
+                if theme::gear_button(ui, self.settings_open).on_hover_text(t.settings).clicked() {
                     self.settings_open = !self.settings_open;
                 }
                 let rec_label = match &self.rec {
-                    Some(r) => RichText::new(format!("Ferma  {}", hms(r.since.elapsed().as_secs()))).color(pal().bad),
-                    None => RichText::new("Registra"),
+                    Some(r) => RichText::new(format!("{}  {}", t.rec_stop, hms(r.since.elapsed().as_secs()))).color(pal().bad),
+                    None => RichText::new(t.rec_start),
                 };
                 let can_rec = self.rec.is_some() || (self.list_ok && !self.sensors.is_empty());
-                if ui.add_enabled(can_rec, egui::Button::new(rec_label)).on_hover_text("Registra tutti i sensori in un file CSV (Documenti\\HWAX)").clicked() {
+                if ui.add_enabled(can_rec, egui::Button::new(rec_label)).on_hover_text(t.rec_tip).clicked() {
                     self.toggle_recording();
                 }
                 if let Some(p) = self.last_csv.as_ref().filter(|_| self.rec.is_none()) {
-                    if ui.button("Apri cartella").on_hover_text(p.display().to_string()).clicked() {
+                    if ui.button(t.open_folder).on_hover_text(p.display().to_string()).clicked() {
                         update::exec("explorer.exe", Some(&format!("/select,\"{}\"", p.display())));
                     }
                 }
-                if ui.button("Reset").on_hover_text("Azzera minimo, massimo e media").clicked() {
+                if ui.button(t.reset).on_hover_text(t.reset_tip).clicked() {
                     self.sensors.iter_mut().for_each(|s| s.stats.reset());
                 }
                 ui.add_space(4.0);
@@ -594,6 +599,27 @@ impl App {
                 ui.min_rect().width()
             }).inner;
         });
+        if !one_row {
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.y = 6.0;
+                self.pills_w = self.pills(ui, &counts);
+            });
+        }
+    }
+
+    /// Draws the category pills; returns their total width laid out on one line.
+    fn pills(&mut self, ui: &mut Ui, counts: &[usize]) -> f32 {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        let mut w = -6.0;
+        for (p, &n) in Pill::ALL.into_iter().zip(counts) {
+            let r = theme::pill(ui, p.label(), n, self.pill == p, accent(p.category()));
+            w += r.rect.width() + 6.0;
+            if r.clicked() {
+                self.pill = p;
+            }
+        }
+        w
     }
 
     fn send_settings(&mut self, external_access: Option<bool>, pawnio_enabled: Option<bool>) {
@@ -604,21 +630,21 @@ impl App {
 
     /// Modal "Impostazioni": Esc, click outside or × closes it.
     fn settings_modal(&mut self, ctx: &egui::Context) {
-        let p = theme::pal();
+        let (p, t) = (theme::pal(), tr());
         let frame = egui::Frame::popup(&ctx.global_style()).inner_margin(Margin::same(16));
         let mut close = false;
         let resp = egui::Modal::new(egui::Id::unique("settings")).frame(frame).show(ctx, |ui| {
             ui.set_width(430.0);
             ui.horizontal(|ui| {
-                ui.label(RichText::new("Impostazioni").font(semibold(16.0)).color(p.text));
+                ui.label(RichText::new(t.settings).font(semibold(16.0)).color(p.text));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| close = theme::close_button(ui).clicked());
             });
             ui.add_space(8.0);
             let sub = |t: &str| RichText::new(t).size(12.0).color(p.text_dim);
-            ui.label(RichText::new("Tema").font(semibold(13.5)).color(p.text));
+            ui.label(RichText::new(t.theme).font(semibold(13.5)).color(p.text));
             ui.horizontal(|ui| {
-                for (choice, label) in ThemeChoice::ALL {
-                    if theme::chip(ui, label, self.prefs.theme == choice).clicked() && self.prefs.theme != choice {
+                for choice in ThemeChoice::ALL {
+                    if theme::chip(ui, choice.label(), self.prefs.theme == choice).clicked() && self.prefs.theme != choice {
                         if let Err(e) = self.prefs.set_theme(choice) {
                             self.last_error = Some(e);
                         }
@@ -626,35 +652,46 @@ impl App {
                     }
                 }
             });
+            ui.label(RichText::new(t.language).font(semibold(13.5)).color(p.text));
+            ui.horizontal(|ui| {
+                for choice in Lang::ALL {
+                    if theme::chip(ui, choice.label(), self.prefs.lang == choice).clicked() && self.prefs.lang != choice {
+                        if let Err(e) = self.prefs.set_lang(choice) {
+                            self.last_error = Some(e);
+                        }
+                        ctx.request_repaint();
+                    }
+                }
+            });
             ui.separator();
             let mut flip = (false, false, false);
             ui.horizontal(|ui| {
                 flip.0 = theme::toggle(ui, self.prefs.close_to_tray, "", true).clicked();
-                ui.label(RichText::new("Chiudi nell'area di notifica").font(semibold(13.5)).color(p.text));
+                ui.label(RichText::new(t.close_to_tray).font(semibold(13.5)).color(p.text));
             });
-            ui.label(sub("Il pulsante di chiusura nasconde HWAX vicino all'orologio invece di uscire. Per uscire usa il menu dell'icona."));
+            ui.label(sub(t.close_to_tray_sub));
             ui.horizontal(|ui| {
                 flip.1 = theme::toggle(ui, self.prefs.check_updates, "", true).clicked();
-                ui.label(RichText::new("Controlla aggiornamenti").font(semibold(13.5)).color(p.text));
+                ui.label(RichText::new(t.check_updates).font(semibold(13.5)).color(p.text));
             });
-            ui.label(sub("Cerca nuove versioni su GitHub all'avvio e ogni 24 ore. Non scarica né installa nulla da solo."));
+            ui.label(sub(t.check_updates_sub));
             ui.horizontal(|ui| {
                 flip.2 = theme::toggle(ui, self.prefs.notify_alerts, "", true).clicked();
-                ui.label(RichText::new("Notifiche avvisi").font(semibold(13.5)).color(p.text));
+                ui.label(RichText::new(t.notify_alerts).font(semibold(13.5)).color(p.text));
             });
-            ui.label(sub("Mostra una notifica di Windows quando un sensore supera la soglia impostata (clic destro su un sensore → Avvisami sopra…)."));
+            ui.label(sub(t.notify_alerts_sub));
             let mut pick: Option<Option<String>> = None;
             ui.horizontal(|ui| {
-                ui.label(RichText::new("Valore nell'icona").font(semibold(13.5)).color(p.text));
+                ui.label(RichText::new(t.tray_value).font(semibold(13.5)).color(p.text));
                 let cur = match self.prefs.tray_sensor.as_deref() {
-                    None => "Automatico (temperatura CPU)".to_owned(),
-                    Some("") => "Nessuno (logo)".to_owned(),
+                    None => t.tray_auto.to_owned(),
+                    Some("") => t.tray_none.to_owned(),
                     Some(id) => self.index.get(id).map_or_else(|| id.to_owned(), |&i| self.display_name(i).to_owned()),
                 };
                 egui::ComboBox::from_id_salt("tray_sensor").selected_text(cur).width(230.0).show_ui(ui, |ui| {
                     egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
                         let sel = self.prefs.tray_sensor.as_deref();
-                        for (v, label) in [(None, "Automatico (temperatura CPU)"), (Some(""), "Nessuno (logo)")] {
+                        for (v, label) in [(None, t.tray_auto), (Some(""), t.tray_none)] {
                             if ui.selectable_label(sel == v, label).clicked() {
                                 pick = Some(v.map(str::to_owned));
                             }
@@ -667,7 +704,7 @@ impl App {
                     });
                 });
             });
-            ui.label(sub("Disegna il valore (intero, 0-999) nell'icona vicino all'orologio; colore ambra/rosso in base alla soglia."));
+            ui.label(sub(t.tray_value_sub));
             if let Some(t) = pick {
                 self.prefs.tray_sensor = t;
                 self.refresh_tray();
@@ -688,7 +725,7 @@ impl App {
             }
             ui.separator();
             let live = matches!(self.conn, Conn::Connected);
-            let note = if !live { Some("Daemon non connesso") } else if self.daemon.is_none() { Some("Caricamento…") } else { None };
+            let note = if !live { Some(t.daemon_down) } else if self.daemon.is_none() { Some(t.loading) } else { None };
             let can = note.is_none() && !self.pending_settings;
             let cur = self.daemon.unwrap_or_default();
             let mut set = (None, None);
@@ -696,9 +733,9 @@ impl App {
                 if theme::toggle(ui, cur.external_access, "", can).clicked() {
                     set.0 = Some(!cur.external_access);
                 }
-                ui.label(RichText::new("Accesso esterno (Stream Deck e altre app)").font(semibold(13.5)).color(p.text));
+                ui.label(RichText::new(t.external_access).font(semibold(13.5)).color(p.text));
             });
-            ui.label(sub("Consente al plugin Stream Deck e ad altre app locali di leggere i sensori. La UI di HWAX funziona sempre."));
+            ui.label(sub(t.external_access_sub));
             if let Some(n) = note {
                 ui.label(RichText::new(n).size(12.0).color(p.warn));
             }
@@ -707,18 +744,18 @@ impl App {
                 if theme::toggle(ui, cur.pawnio_enabled, "", can).clicked() {
                     set.1 = Some(!cur.pawnio_enabled);
                 }
-                ui.label(RichText::new("Driver PawnIO (sensori CPU e scheda madre)").font(semibold(13.5)).color(p.text));
+                ui.label(RichText::new(t.pawnio).font(semibold(13.5)).color(p.text));
             });
             match &self.kernel {
                 Some(KernelStatus::Active { driver }) => {
-                    ui.label(RichText::new(format!("Attivo — {driver}")).size(12.0).color(p.ok));
+                    ui.label(RichText::new((t.pawnio_active)(driver)).size(12.0).color(p.ok));
                 }
                 Some(KernelStatus::FallbackUserMode { reason, .. }) => {
-                    ui.label(sub(&format!("Non attivo — {}", reason_it(reason))));
+                    ui.label(sub(&(t.pawnio_inactive)(&t.reason(reason))));
                 }
                 None => {}
             }
-            ui.label(sub("Spegnilo prima di giocare con anti-cheat come FACEIT: HWAX smette subito di usare il driver, ma Windows lo toglie dalla memoria solo al prossimo riavvio. Dopo il riavvio HWAX non lo carica più."));
+            ui.label(sub(t.pawnio_sub));
             if let Some(n) = note {
                 ui.label(RichText::new(n).size(12.0).color(p.warn));
             }
@@ -732,30 +769,31 @@ impl App {
     }
 
     fn status_bar(&self, ui: &mut Ui) {
+        let t = tr();
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
             let small = |t: String| RichText::new(t).size(12.0).color(pal().text_dim);
             match &self.conn {
                 Conn::Connecting => {
                     theme::dot(ui, pal().text_faint);
-                    ui.label(small("Connessione…".into()));
+                    ui.label(small(t.connecting.into()));
                 }
                 Conn::Connected => {
                     theme::dot(ui, pal().ok);
-                    ui.label(small("Connesso".into())).on_hover_text(net::ws_url());
+                    ui.label(small(t.connected.into())).on_hover_text(net::ws_url());
                 }
                 Conn::Retry { at, error } => {
                     let secs = at.saturating_duration_since(Instant::now()).as_secs_f32().ceil();
                     theme::dot(ui, pal().bad);
-                    ui.label(small(format!("Daemon non raggiungibile, nuovo tentativo tra {secs:.0} s"))).on_hover_text(error);
+                    ui.label(small((t.retry)(secs as u64))).on_hover_text(error);
                 }
             }
             if let Some(v) = &self.version {
                 ui.label(small(format!("· daemon v{v}")));
             }
             let subscribed = self.sent.as_ref().map_or(0, Vec::len);
-            ui.label(small(format!("· {} sensori · {} letti", self.sensors.len(), subscribed)))
-                .on_hover_text("Il daemon interroga solo i sensori visibili (gruppi aperti e filtri attivi).");
+            ui.label(small((t.sensors_read)(self.sensors.len(), subscribed)))
+                .on_hover_text(t.read_tip);
             if let Some(e) = &self.last_error {
                 ui.label(RichText::new(e).size(12.0).color(pal().bad));
             }
@@ -763,20 +801,19 @@ impl App {
     }
 
     fn table(&mut self, ui: &mut Ui, view: &[Row]) {
-        let spark = self.sparkline;
-        let name_w = ui.available_width();
+        let (spark, tx) = (self.sparkline, tr());
         let mut tb = TableBuilder::new(ui)
             .striped(false)
             .resizable(true)
             .sense(Sense::click())
             .cell_layout(Layout::left_to_right(Align::Center))
-            .column(Column::initial((name_w - 4.0 * 108.0 - if spark { 150.0 } else { 0.0 } - 56.0).max(300.0)).at_least(160.0).clip(true))
+            .column(Column::remainder().at_least(140.0).clip(true).resizable(false))
             .columns(Column::initial(108.0).at_least(84.0), 4);
         if spark {
             tb = tb.column(Column::initial(150.0).at_least(80.0));
         }
-        // Filler keeps the table full-width: resizable columns store fixed widths.
-        tb = tb.column(Column::remainder().resizable(false));
+        // Name column takes the leftover width (shrinks with the window); value columns keep their resized widths.
+        tb = tb.column(Column::exact(0.0).resizable(false));
         let ncols = if spark { 6 } else { 5 };
         let mut toggle_group: Option<String> = None;
         let mut toggle_series: Option<String> = None;
@@ -784,15 +821,16 @@ impl App {
         let mut editing = self.editing.take();
         let mut acts: Vec<LabelAction> = Vec::new();
         tb.header(28.0, |mut h| {
-            for (k, t) in ["SENSORE", "ATTUALE", "MIN", "MAX", "MEDIA", "GRAFICO"].into_iter().take(ncols).enumerate() {
+            for (k, t) in tx.columns.into_iter().take(ncols).enumerate() {
                 h.col(|ui| {
                     let text = RichText::new(t).size(11.0).color(pal().text_faint);
                     if k == 0 || k == 5 {
                         ui.add_space(12.0);
                         ui.label(text);
                     } else {
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            ui.add_space(UNIT_W + 10.0);
+                        ui.scope_builder(egui::UiBuilder::new().max_rect(val_block(ui.max_rect())).layout(Layout::right_to_left(Align::Center)), |ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            ui.add_space(UNIT_W);
                             ui.label(text);
                         });
                     }
@@ -858,7 +896,7 @@ impl App {
                                     ui.add_space(24.0);
                                     collapse_icon(ui, open);
                                     ui.label(RichText::new(label).color(pal().text_dim));
-                                    ui.label(RichText::new(format!("{n} sensori")).size(11.5).color(pal().text_faint));
+                                    ui.label(RichText::new((tx.n_sensors)(n)).size(11.5).color(pal().text_faint));
                                 });
                                 if resp.clicked() {
                                     toggle_series = Some(key.clone());
@@ -879,7 +917,7 @@ impl App {
                                 paint_stripe(ui, stripe);
                                 ui.add_space(if depth == 0 { 30.0 } else { 50.0 });
                                 if let Some(ed) = editing.as_mut().filter(|_| is_edit) {
-                                    let hint = if ed.key == akey { format!("Avvisami sopra (in {})", model::format_parts(0.0, s.d.unit).1) } else { String::new() };
+                                    let hint = if ed.key == akey { (tx.alert_hint)(model::format_parts(0.0, s.d.unit).1) } else { String::new() };
                                     label_editor(ui, ed, &hint, &mut acts);
                                     return;
                                 }
@@ -888,7 +926,7 @@ impl App {
                                 if let Some(t) = thr {
                                     let (n, u) = model::format_parts(t, s.d.unit);
                                     theme::dot(ui, pal().warn);
-                                    ui.label(RichText::new(format!("avviso > {n} {u}")).size(11.5).color(pal().text_faint)).on_hover_text("Notifica quando il valore supera la soglia");
+                                    ui.label(RichText::new((tx.alert_chip)(&n, u)).size(11.5).color(pal().text_faint)).on_hover_text(tx.alert_tip);
                                 }
                             });
                             if !is_edit {
@@ -959,32 +997,35 @@ impl App {
 }
 
 const UNIT_W: f32 = 34.0;
+const VAL_W: f32 = 104.0;
 
 fn name_hint(original: &str, id: Option<&str>, renamed: bool) -> String {
-    let mut s = if renamed { format!("Nome originale: {original}") } else { original.to_owned() };
+    let t = tr();
+    let mut s = if renamed { (t.original_name)(original) } else { original.to_owned() };
     match id {
-        Some(id) => s.push_str(&format!("\n{id}\nDoppio clic per rinominare · clic destro per altre opzioni")),
-        None => s.push_str("\nClic per comprimere · clic destro per rinominare"),
+        Some(id) => s.push_str(&format!("\n{id}\n{}", t.hint_sensor)),
+        None => s.push_str(&format!("\n{}", t.hint_group)),
     }
     s
 }
 
 /// `alert` = (editor key, current threshold) for sensor rows; devices have none.
 fn label_menu(ui: &mut Ui, key: &str, current: &str, original: &str, renamed: bool, alert: Option<(&str, Option<f64>)>, acts: &mut Vec<LabelAction>) {
-    if ui.button("Rinomina…").clicked() {
+    let t = tr();
+    if ui.button(t.rename).clicked() {
         acts.push(LabelAction::Start(key.to_owned(), current.to_owned()));
         ui.close();
     }
-    if renamed && ui.button(format!("Ripristina \"{original}\"")).clicked() {
+    if renamed && ui.button((t.restore)(original)).clicked() {
         acts.push(LabelAction::Set(key.to_owned(), String::new()));
         ui.close();
     }
     let Some((akey, thr)) = alert else { return };
-    if ui.button("Avvisami sopra…").clicked() {
+    if ui.button(t.alert_above).clicked() {
         acts.push(LabelAction::Start(akey.to_owned(), thr.map_or_else(String::new, |t| t.to_string())));
         ui.close();
     }
-    if thr.is_some() && ui.button("Rimuovi avviso").clicked() {
+    if thr.is_some() && ui.button(t.alert_remove).clicked() {
         acts.push(LabelAction::Set(akey.to_owned(), String::new()));
         ui.close();
     }
@@ -1032,17 +1073,22 @@ fn level_bar(ui: &Ui, frac: f64, color: Color32) {
     if !frac.is_finite() {
         return;
     }
-    let cell = ui.max_rect();
-    let track = Rect::from_min_max(cell.left_bottom() + vec2(10.0, -5.0), cell.right_bottom() + vec2(-10.0, -3.0));
+    let b = val_block(ui.max_rect());
+    let track = Rect::from_min_max(b.left_bottom() + vec2(0.0, -5.0), b.right_bottom() + vec2(0.0, -3.0));
     let fill = Rect::from_min_size(track.min, vec2(track.width() * frac.clamp(0.0, 1.0) as f32, track.height()));
     ui.painter().rect_filled(track, CornerRadius::same(1), pal().surface_hi);
     ui.painter().rect_filled(fill, CornerRadius::same(1), color.gamma_multiply(0.85));
 }
 
+/// Number + unit block, centered in its column, so values line up on the decimal and stay centered when resized.
+fn val_block(cell: Rect) -> Rect {
+    Rect::from_center_size(cell.center(), vec2(VAL_W.min(cell.width() - 8.0).max(0.0), cell.height()))
+}
+
 fn value_cell(ui: &mut Ui, v: Option<f64>, unit: SensorUnit, strong: bool, color: Color32) {
-    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+    let b = val_block(ui.max_rect());
+    ui.scope_builder(egui::UiBuilder::new().max_rect(b).layout(Layout::right_to_left(Align::Center)), |ui| {
         ui.spacing_mut().item_spacing.x = 4.0;
-        ui.add_space(6.0);
         let Some(v) = v else {
             ui.add_space(UNIT_W + 4.0);
             ui.label(RichText::new("—").color(pal().text_faint));
@@ -1111,9 +1157,9 @@ impl shell::App for App {
             if self.sensors.is_empty() {
                 ui.centered_and_justified(|ui| {
                     ui.label(RichText::new(if matches!(self.conn, Conn::Connected) {
-                        "In attesa della lista sensori…"
+                        tr().waiting_list
                     } else {
-                        "Connessione al daemon HWAX…"
+                        tr().connecting_daemon
                     })
                     .color(pal().text_dim));
                 });
@@ -1141,34 +1187,11 @@ fn main() -> Result<(), winit::error::EventLoopError> {
     shell::run(opts, |ctx, wake, quit| {
         theme::install(ctx);
         let mut app = App::new(wake.clone());
+        tr::set(app.prefs.lang);
         app.updater = Some(update::Updater::spawn(app.prefs.check_updates, wake, quit));
         app.apply_theme(ctx);
         app
     })
-}
-
-/// Italian text for the daemon's (English, protocol-level) fallback reasons.
-fn hidden_it(s: &str) -> &str {
-    match s {
-        "CPU Temperatures" => "temperature CPU",
-        "CPU Package Power" => "potenza CPU",
-        "CPU Core Clocks & Power" | "CPU Core Clocks (MSR)" => "frequenze e potenza per core",
-        "Motherboard Fans & Voltages" => "ventole e tensioni della scheda madre",
-        _ => s,
-    }
-}
-
-fn reason_it(reason: &str) -> String {
-    const MAP: &[(&str, &str)] = &[
-        ("PawnIO disabled in settings (driver unloaded)", "disattivato nelle impostazioni (driver scaricato)"),
-        ("PawnIO disabled in settings (driver stays loaded until Windows restarts)", "disattivato nelle impostazioni; il driver resta in memoria fino al riavvio di Windows"),
-        ("PawnIO disabled in settings (driver still in use by another app)", "disattivato nelle impostazioni; il driver è ancora usato da un'altra app"),
-        ("PawnIO disabled in settings", "disattivato nelle impostazioni"),
-        ("PawnIO driver not installed", "driver PawnIO non installato"),
-        ("PawnIO needs administrator rights", "serve il servizio HWAX (diritti di amministratore)"),
-        ("PawnIO driver not running", "driver PawnIO non avviato"),
-    ];
-    MAP.iter().find(|(k, _)| reason.starts_with(k)).map_or_else(|| reason.to_string(), |(_, v)| (*v).to_string())
 }
 
 #[cfg(test)]
@@ -1274,7 +1297,7 @@ mod tests {
         };
         app.set_sensors(["a", "b", "#0", "#1", "#2", "#3"].map(d).to_vec());
         frame(&ctx, &mut app, vec![]);
-        let y = (60..300).step_by(4).map(|y| y as f32).find(|&y| {
+        let y = (90..300).step_by(4).map(|y| y as f32).find(|&y| {
             click(&ctx, &mut app, Pos2::new(150.0, y), PointerButton::Primary);
             !app.collapsed.is_empty()
         });
