@@ -5,6 +5,7 @@ mod memory;
 mod network;
 #[cfg(feature = "nvml")]
 mod nvidia;
+mod nvapi;
 mod pawnio;
 mod pdh;
 mod storage;

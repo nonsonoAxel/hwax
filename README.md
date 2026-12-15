@@ -12,7 +12,7 @@ Ultra-light hardware monitor for Windows 10/11 x64 (hardware from 2016 on): a ba
 
 | Source | Sensors |
 |---|---|
-| Windows (user mode) | CPU load per thread, clocks, RAM, GPU (D3DKMT), storage temperature and throughput, NVMe health (life remaining, available spare, data written), network |
+| Windows (user mode) | CPU load per thread, clocks, RAM, GPU (D3DKMT; NVIDIA board power in watts via NVAPI), storage temperature and throughput, NVMe health (life remaining, available spare, data written), network |
 | PawnIO, AMD Zen 2–5 | Tctl/Tdie, CCD temperatures, package power, per-core effective clock and power |
 | PawnIO, Intel | Package temperature and power, per-core clock and temperature (untested) |
 | PawnIO, Super I/O | Nuvoton NCT6687D (MSI boards): fans, voltages, board temperatures. Nuvoton NCT6791D–NCT6799D and ITE IT86xx/IT87xx (register maps from LibreHardwareMonitor / Linux hwmon, untested on hardware): fans, temperatures, chip-internal voltages; other inputs as raw "Voltage #N" |

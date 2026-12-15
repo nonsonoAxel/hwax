@@ -1,7 +1,7 @@
 {
   "name": "com.hwax.monitor",
   "private": true,
-  "version": "0.3.3",
+  "version": "0.3.4",
   "type": "module",
   "scripts": {
     "build": "rollup -c",
