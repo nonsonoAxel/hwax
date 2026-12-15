@@ -31,8 +31,8 @@ struct IsaLock(HANDLE);
 impl IsaLock {
     fn new() -> Option<Self> {
         let mut sd = std::ptr::null_mut();
-        // Everyone may open it: other monitoring tools must keep working when we create it first.
-        let sddl = super::wide("D:(A;;GA;;;WD)");
+        // Everyone may wait on and release it (other monitoring tools must keep working when we create it first), not change its DACL.
+        let sddl = super::wide("D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x00100001;;;WD)");
         let ok = unsafe { ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.as_ptr(), SDDL_REVISION_1, &mut sd, std::ptr::null_mut()) };
         let sa = SECURITY_ATTRIBUTES { nLength: size_of::<SECURITY_ATTRIBUTES>() as u32, lpSecurityDescriptor: sd, bInheritHandle: 0 };
         let name = super::wide(r"Global\Access_ISABUS.HTP.Method");

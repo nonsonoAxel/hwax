@@ -28,6 +28,8 @@ pub struct SubscriptionManager {
 impl SubscriptionManager {
     /// Replaces the client's subscription; empty `sensors` pauses it.
     pub fn subscribe(&mut self, client: ClientId, sensors: HashSet<SensorId>, interval_ms: u64, now: Instant) {
+        // A resubscribe may not poll sooner than MIN_INTERVAL_MS after the previous one (flooding would bypass the clamp).
+        let next_due = self.clients.get(&client).map_or(now, |c| c.next_due.min(now + Duration::from_millis(hwax_protocol::MIN_INTERVAL_MS)));
         self.remove(client);
         if sensors.is_empty() {
             return;
@@ -35,7 +37,7 @@ impl SubscriptionManager {
         for s in &sensors {
             *self.refcount.entry(s.clone()).or_default() += 1;
         }
-        self.clients.insert(client, ClientSub { sensors, interval_ms: clamp_interval(interval_ms), next_due: now });
+        self.clients.insert(client, ClientSub { sensors, interval_ms: clamp_interval(interval_ms), next_due });
     }
 
     pub fn remove(&mut self, client: ClientId) {

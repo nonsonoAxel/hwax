@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod autostart;
 mod model;
 mod net;
 mod raster;
@@ -123,6 +124,7 @@ struct App {
     /// Last value confirmed by the daemon; switches never show an optimistic value.
     daemon: Option<DaemonSettings>,
     pending_settings: bool,
+    autostart: bool,
     updater: Option<update::Updater>,
     rec: Option<record::Recorder>,
     last_csv: Option<PathBuf>,
@@ -166,6 +168,7 @@ impl App {
             settings_open: false,
             daemon: None,
             pending_settings: false,
+            autostart: autostart::enabled(),
             updater: None,
             rec: None,
             last_csv: None,
@@ -664,6 +667,18 @@ impl App {
                 }
             });
             ui.separator();
+            let mut autostart_flip = false;
+            ui.horizontal(|ui| {
+                autostart_flip = theme::toggle(ui, self.autostart, "", true).clicked();
+                ui.label(RichText::new(t.autostart).font(semibold(13.5)).color(p.text));
+            });
+            ui.label(sub(t.autostart_sub));
+            if autostart_flip {
+                match autostart::set(!self.autostart) {
+                    Ok(()) => self.autostart = !self.autostart,
+                    Err(e) => self.last_error = Some((t.autostart_failed)(&e)),
+                }
+            }
             let mut flip = (false, false, false);
             ui.horizontal(|ui| {
                 flip.0 = theme::toggle(ui, self.prefs.close_to_tray, "", true).clicked();

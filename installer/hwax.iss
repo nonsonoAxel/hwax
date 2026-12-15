@@ -71,7 +71,11 @@ Source: "{#Root}\crates\hwax-daemon\pawnio\README.md"; DestDir: "{app}\licenses"
 [Icons]
 Name: "{autoprograms}\HWAX"; Filename: "{app}\hwax.exe"
 Name: "{autodesktop}\HWAX"; Filename: "{app}\hwax.exe"; Tasks: desktopicon
-Name: "{userstartup}\HWAX"; Filename: "{app}\hwax.exe"; Parameters: "--tray"; Tasks: startup
+
+[Registry]
+; Same value the UI's "Start with Windows" switch writes; removed on uninstall even when set from the UI.
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueName: "HWAX"; ValueType: string; ValueData: """{app}\hwax.exe"" --tray"; Tasks: startup
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueName: "HWAX"; ValueType: none; Flags: uninsdeletevalue
 
 [Run]
 Filename: "{app}\hwax.exe"; Description: "{cm:RunUi}"; Flags: postinstall nowait skipifsilent runasoriginaluser
@@ -84,6 +88,7 @@ Filename: "{app}\hwax-daemon.exe"; Parameters: "--uninstall-service"; Flags: run
 
 [UninstallDelete]
 Type: filesandordirs; Name: "{commonappdata}\HWAX"
+Type: files; Name: "{userstartup}\HWAX.lnk"
 
 [Code]
 { Silent self-update from the UI passes /LAUNCH so HWAX reopens afterwards (the normal postinstall entry is skipped when silent). }
@@ -124,11 +129,13 @@ var
 begin
   if CurStep = ssPostInstall then
   begin
-    { PawnIO first, so the service probe finds the driver. winget verifies the publisher's installer hash. }
+    { PawnIO first, so the service probe finds the driver. winget verifies the publisher's installer hash.
+      It lives in the user-writable %LOCALAPPDATA%: run it unelevated (it asks UAC for the PawnIO installer itself),
+      never with this setup's administrator token. }
     if WizardIsTaskSelected('pawnio') then
     begin
       WizardForm.StatusLabel.Caption := CustomMessage('PawnInstall');
-      if not Exec(ExpandConstant('{localappdata}\Microsoft\WindowsApps\winget.exe'),
+      if not ExecAsOriginalUser(ExpandConstant('{localappdata}\Microsoft\WindowsApps\winget.exe'),
         'install --id namazso.PawnIO --exact --silent --accept-source-agreements --accept-package-agreements',
         '', SW_HIDE, ewWaitUntilTerminated, Code) or (Code <> 0) then
         SuppressibleMsgBox(FmtMessage(CustomMessage('PawnFailed'), [IntToStr(Code)]), mbError, MB_OK, IDOK);

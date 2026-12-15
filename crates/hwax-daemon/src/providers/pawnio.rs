@@ -12,7 +12,9 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use windows_sys::core::HRESULT;
 use windows_sys::Win32::Foundation::{FreeLibrary, HANDLE, HMODULE};
-use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryExW, LOAD_WITH_ALTERED_SEARCH_PATH};
+use windows_sys::Win32::System::LibraryLoader::{
+    GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32,
+};
 use windows_sys::Win32::System::SystemInformation::{GetLogicalProcessorInformationEx, RelationProcessorCore};
 use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadAffinityMask};
 
@@ -113,10 +115,11 @@ impl Lib {
     pub(super) fn load() -> Result<Self> {
         let dir = reg_sz(r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\PawnIO", "InstallLocation")
             .or_else(|| std::env::var("ProgramFiles").ok().map(|p| format!(r"{p}\PawnIO")))
+            .filter(|d| std::path::Path::new(d).is_absolute())
             .ok_or_else(|| anyhow!("PawnIO driver not installed"))?;
         // Absolute path in an admin-only directory: no DLL search-order hijacking.
         let path = wide(&format!(r"{}\PawnIOLib.dll", dir.trim_end_matches('\\')));
-        let dll = unsafe { LoadLibraryExW(path.as_ptr(), std::ptr::null_mut(), LOAD_WITH_ALTERED_SEARCH_PATH) };
+        let dll = unsafe { LoadLibraryExW(path.as_ptr(), std::ptr::null_mut(), LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32) };
         if dll.is_null() {
             bail!("PawnIO driver not installed");
         }

@@ -103,7 +103,8 @@ async fn handle(stream: TcpStream, peer: SocketAddr, hub: &Hub) -> anyhow::Resul
     let cfg = WebSocketConfig::default().max_message_size(Some(MAX_MESSAGE)).max_frame_size(Some(MAX_MESSAGE));
     let mut ui = false;
     let callback = |req: &Request, resp: Response| {
-        ui = is_ui(req);
+        // Browser pages (any Origin) never get UI rights: no settings changes, no bypass of external access.
+        ui = is_ui(req) && req.headers().get("origin").is_none();
         check_handshake(req, resp)
     };
     let ws = tokio::time::timeout(HANDSHAKE_TIMEOUT, tokio_tungstenite::accept_hdr_async_with_config(stream, callback, Some(cfg)))

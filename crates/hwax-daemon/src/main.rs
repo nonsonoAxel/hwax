@@ -40,6 +40,8 @@ struct Args {
 }
 
 fn main() -> ExitCode {
+    // LocalSystem process: dependent and later DLL loads only from System32, never PATH or the working directory.
+    unsafe { windows_sys::Win32::System::LibraryLoader::SetDefaultDllDirectories(windows_sys::Win32::System::LibraryLoader::LOAD_LIBRARY_SEARCH_SYSTEM32) };
     let args = Args::parse();
     if args.dump {
         return dump();

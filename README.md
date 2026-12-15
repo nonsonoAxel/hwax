@@ -66,6 +66,7 @@ From the UI (gear icon):
 - **External access:** allow or block the Stream Deck plugin and other local apps (the UI always works).
 - **PawnIO driver:** on/off.
 - **Close to tray:** the window close button hides HWAX in the notification area.
+- **Start with Windows:** opens HWAX hidden in the notification area when you sign in (the installer offers the same option).
 - **Alert notifications:** right-click a sensor → "Avvisami sopra…" to get a Windows notification when it goes above a value (re-armed after it drops 3 % below, at most one every 5 minutes).
 - **Recording:** "Registra" in the toolbar writes every sensor once per update to `Documents\HWAX\hwax-<date>-<time>.csv` (separator and decimal mark follow the Windows regional settings, so Excel opens it directly), also while the window is hidden.
 - **Value in the tray icon:** show a live number (default: CPU temperature) instead of the logo.

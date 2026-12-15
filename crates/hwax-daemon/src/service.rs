@@ -68,6 +68,7 @@ fn set_state(h: &ServiceStatusHandle, state: ServiceState, exit: u32) {
 
 fn service_main(_: Vec<OsString>) {
     let Some(args) = ARGS.get() else { return };
+    let hardened = crate::settings::harden_data_dir();
     if let Some(f) = open_log() {
         tracing_subscriber::fmt()
             .with_max_level(if args.verbose { Level::DEBUG } else { Level::INFO })
@@ -75,6 +76,9 @@ fn service_main(_: Vec<OsString>) {
             .with_ansi(false)
             .with_writer(Mutex::new(f))
             .init();
+    }
+    if let Err(e) = hardened {
+        error!(error = %e, "data directory ACL not applied");
     }
     let stop = Arc::new(Notify::new());
     let stop_h = stop.clone();

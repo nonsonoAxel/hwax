@@ -130,7 +130,7 @@ fn read_health(h: HANDLE) -> Option<[f64; 3]> {
         return None;
     }
     let off = 8 + u32::from_le_bytes(b[24..28].try_into().ok()?) as usize;
-    parse_health(b.get(off..off + 64)?)
+    parse_health(b[..(ret as usize).min(LEN)].get(off..off.checked_add(64)?)?)
 }
 
 fn parse_health(log: &[u8]) -> Option<[f64; 3]> {

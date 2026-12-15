@@ -70,6 +70,10 @@ fn local_time() -> [u16; 7] {
 }
 
 pub fn csv_field(s: &str, sep: char) -> String {
+    // Device names come from hardware (e.g. a USB drive model string): never let Excel read them as a formula.
+    if s.trim_start().starts_with(['=', '+', '-', '@', '\t', '\r']) {
+        return csv_field(&format!("'{s}"), sep);
+    }
     if s.contains([sep, '"', '\r', '\n']) {
         format!("\"{}\"", s.replace('"', "\"\""))
     } else {
@@ -149,6 +153,8 @@ mod tests {
         assert_eq!(csv_field("a;b", ','), "a;b");
         assert_eq!(csv_field("a;b", ';'), "\"a;b\"");
         assert_eq!(csv_field("l1\nl2", ';'), "\"l1\nl2\"");
+        assert_eq!(csv_field("=HYPERLINK(1)", ','), "'=HYPERLINK(1)");
+        assert_eq!(csv_field("-x;y", ';'), "\"'-x;y\"");
         let cols: Vec<SensorId> = ["a", "b", "c"].map(String::from).to_vec();
         let vals: BTreeMap<SensorId, f64> = [("a".to_string(), 1.5), ("c".to_string(), f64::NAN), ("z".to_string(), 9.0)].into();
         assert_eq!(fmt_row("T", &cols, &vals, ';', ',').as_deref(), Some("T;1,500;;\r\n"));
