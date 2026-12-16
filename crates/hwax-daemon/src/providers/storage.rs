@@ -173,6 +173,16 @@ fn parse_health(log: &[u8]) -> Option<[f64; 3]> {
     Some([f64::from(100u8.saturating_sub(used)), f64::from(spare), units as f64 * 512_000.0 / 1e9])
 }
 
+/// SMART_RCV_DRIVE_DATA needs a read/write handle: opened only for this read and closed right after, so the
+/// LocalSystem service never keeps a writable handle to a physical disk.
+fn read_ata(n: u32) -> Option<[Option<f64>; 4]> {
+    let h = open_disk(n, GENERIC_READ | GENERIC_WRITE)?;
+    let v = read_ata_smart(h, n);
+    // SAFETY: h is a valid handle from open_disk, not used afterwards.
+    unsafe { CloseHandle(h) };
+    v
+}
+
 /// Read ATA SMART data page via SMART_RCV_DRIVE_DATA (requires GENERIC_READ | GENERIC_WRITE).
 fn read_ata_smart(h: HANDLE, drive: u32) -> Option<[Option<f64>; 4]> {
     const IN_LEN: usize = size_of::<SENDCMDINPARAMS>() - 1;
@@ -253,30 +263,13 @@ impl HardwareProvider for Storage {
         let mut models = BTreeMap::new();
         for n in 0..MAX_DISKS {
             // Zero access rights: enough for IOCTL_STORAGE_QUERY_PROPERTY, no admin needed.
-            let Some(mut h) = open_disk(n, 0) else { continue };
+            let Some(h) = open_disk(n, 0) else { continue };
             let (model, is_ata) = read_device_info(h);
             models.insert(n, model.unwrap_or_else(|| format!("Disk {n}")));
             let now = Instant::now();
             let temp = read_temp(h).map(|t| (now, Some(t)));
             let health = (!is_ata).then(|| read_health(h)).flatten().map(|v| (now, Some(v)));
-            // SMART_RCV_DRIVE_DATA requires FILE_READ_ACCESS | FILE_WRITE_ACCESS (admin/LocalSystem).
-            let ata_health = if is_ata {
-                open_disk(n, GENERIC_READ | GENERIC_WRITE).and_then(|h_rw| match read_ata_smart(h_rw, n) {
-                    Some(v) => {
-                        // SAFETY: h is a valid handle from open_disk and is replaced by h_rw.
-                        unsafe { CloseHandle(h) };
-                        h = h_rw;
-                        Some((now, Some(v)))
-                    }
-                    None => {
-                        // SAFETY: h_rw is a valid handle from open_disk and is not retained.
-                        unsafe { CloseHandle(h_rw) };
-                        None
-                    }
-                })
-            } else {
-                None
-            };
+            let ata_health = is_ata.then(|| read_ata(n)).flatten().map(|v| (now, Some(v)));
             if temp.is_none() && health.is_none() && ata_health.is_none() {
                 // SAFETY: h is a valid handle from open_disk and is not retained.
                 unsafe { CloseHandle(h) };
@@ -372,7 +365,7 @@ impl HardwareProvider for Storage {
                 let v = match disk.ata_cache {
                     Some((t, v)) if now.duration_since(t) < HEALTH_MIN_INTERVAL => v,
                     _ => {
-                        let v = read_ata_smart(disk.handle, n);
+                        let v = read_ata(n);
                         disk.ata_cache = Some((now, v));
                         v
                     }

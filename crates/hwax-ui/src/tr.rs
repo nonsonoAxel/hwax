@@ -63,11 +63,12 @@ pub fn tr() -> &'static Tr {
 }
 
 /// Daemon (English) sensor-group names that appear in the fallback banner, in the order of `Tr::hidden`.
-const HIDDEN_KEYS: [&[&str]; 4] = [
+const HIDDEN_KEYS: [&[&str]; 5] = [
     &["CPU Temperatures"],
     &["CPU Package Power"],
     &["CPU Core Clocks & Power", "CPU Core Clocks (MSR)"],
     &["Motherboard Fans & Voltages"],
+    &["RAM Temperatures"],
 ];
 /// Daemon fallback reasons (prefix match, longest first), in the order of `Tr::reasons`.
 const REASON_KEYS: [&str; 7] = [
@@ -107,7 +108,7 @@ pub struct Tr {
     pub connecting_daemon: &'static str,
     pub usermode: &'static str,
     pub hidden_sensors: fn(&str) -> String,
-    pub hidden: [&'static str; 4],
+    pub hidden: [&'static str; 5],
     pub reasons: [&'static str; 7],
     pub update_available: fn(&str) -> String,
     pub dl_pct: fn(u8) -> String,
@@ -221,7 +222,7 @@ pub static IT: Tr = Tr {
     connecting_daemon: "Connessione al daemon HWAX…",
     usermode: "Modalità User-Mode attiva: PawnIO non rilevato.",
     hidden_sensors: |l| format!("Sensori nascosti: {l}."),
-    hidden: ["temperature CPU", "potenza CPU", "frequenze e potenza per core", "ventole e tensioni della scheda madre"],
+    hidden: ["temperature CPU", "potenza CPU", "frequenze e potenza per core", "ventole e tensioni della scheda madre", "temperature della RAM"],
     reasons: [
         "disattivato nelle impostazioni (driver scaricato)",
         "disattivato nelle impostazioni; il driver resta in memoria fino al riavvio di Windows",
@@ -333,7 +334,7 @@ pub static EN: Tr = Tr {
     connecting_daemon: "Connecting to the HWAX daemon…",
     usermode: "User-mode active: PawnIO not detected.",
     hidden_sensors: |l| format!("Hidden sensors: {l}."),
-    hidden: ["CPU temperatures", "CPU power", "per-core clocks and power", "motherboard fans and voltages"],
+    hidden: ["CPU temperatures", "CPU power", "per-core clocks and power", "motherboard fans and voltages", "RAM temperatures"],
     reasons: [
         "disabled in settings (driver unloaded)",
         "disabled in settings; the driver stays loaded until Windows restarts",
