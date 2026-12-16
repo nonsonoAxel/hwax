@@ -36,10 +36,13 @@ jobs:
         run: |
           & .\installer\build.ps1
           if (-not (Test-Path "installer\Output\HWAX-Setup-$env:VERSION.exe")) { exit 1 }
+          Copy-Item installer\build\com.hwax.monitor.streamDeckPlugin installer\Output\ -ErrorAction Stop
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: installer
-          path: installer/Output/HWAX-Setup-${{ env.VERSION }}.exe
+          path: |
+            installer/Output/HWAX-Setup-${{ env.VERSION }}.exe
+            installer/Output/com.hwax.monitor.streamDeckPlugin
           if-no-files-found: error
   publish:
     if: github.ref_type == 'tag'
@@ -60,4 +63,6 @@ jobs:
           [ "$(echo "$exe" | wc -l)" = 1 ] || exit 1
           v=${exe#HWAX-Setup-}; v=${v%.exe}
           [ "v$v" = "$GITHUB_REF_NAME" ] || { echo "asset $exe does not match tag $GITHUB_REF_NAME"; exit 1; }
-          gh release create "$GITHUB_REF_NAME" "$exe" --title "HWAX $v" --generate-notes --verify-tag
+          plugin="HWAX-StreamDeck-$v.streamDeckPlugin"
+          mv com.hwax.monitor.streamDeckPlugin "$plugin"
+          gh release create "$GITHUB_REF_NAME" "$exe" "$plugin" --title "HWAX $v" --generate-notes --verify-tag

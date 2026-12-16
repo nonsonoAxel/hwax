@@ -410,3 +410,55 @@ pub fn widget_button(ui: &mut Ui, active: bool) -> Response {
     p.rect_filled(inner, CornerRadius::same(1), color);
     resp
 }
+
+/// Settings section: small caption, then a bordered card holding `setting_row`s.
+pub fn card(ui: &mut Ui, title: &str, add: impl FnOnce(&mut Ui)) {
+    let pl = pal();
+    ui.add_space(14.0);
+    ui.label(egui::RichText::new(title.to_uppercase()).font(semibold(11.5)).color(pl.text_faint));
+    ui.add_space(6.0);
+    egui::Frame::new()
+        .fill(pl.bg)
+        .stroke(Stroke::new(1.0, pl.line))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(egui::Margin::symmetric(14, 0))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 0.0;
+            add(ui);
+        });
+}
+
+/// Card row: title and wrapped notes (text, color) on the left, `control` (about `w` wide) on the right.
+/// Every row but the first draws a divider above itself.
+pub fn setting_row(
+    ui: &mut Ui,
+    first: bool,
+    title: &str,
+    notes: &[(&str, Color32)],
+    w: f32,
+    control: impl FnOnce(&mut Ui),
+) {
+    let pl = pal();
+    if !first {
+        let r = ui.available_rect_before_wrap();
+        ui.painter().hline(r.x_range(), r.top(), Stroke::new(1.0, pl.line));
+    }
+    ui.add_space(11.0);
+    ui.horizontal(|ui| {
+        let text_w = (ui.available_width() - w - 16.0).max(140.0);
+        ui.vertical(|ui| {
+            ui.set_width(text_w);
+            ui.spacing_mut().item_spacing.y = 3.0;
+            if notes.is_empty() {
+                ui.add_space(4.0);
+            }
+            ui.label(egui::RichText::new(title).font(semibold(13.5)).color(pl.text));
+            for (n, c) in notes {
+                ui.add(egui::Label::new(egui::RichText::new(*n).size(12.0).color(*c)).wrap());
+            }
+        });
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), control);
+    });
+    ui.add_space(11.0);
+}

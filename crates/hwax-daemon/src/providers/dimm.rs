@@ -62,6 +62,7 @@ impl HardwareProvider for Dimm {
     fn probe(&mut self) -> Result<Vec<SensorDescriptor>> {
         let lock = IsaLock::new(SMBUS_MUTEX).ok_or_else(|| anyhow::anyhow!("SMBus mutex unavailable"))?;
         let bus = Smbus(Lib::load()?.open_module(PIIX4_MODULE)?);
+        let dev = super::memory::status_device();
         let mut out = Vec::new();
         {
             let _g = lock.hold().ok_or_else(|| anyhow::anyhow!("SMBus busy"))?;
@@ -75,7 +76,7 @@ impl HardwareProvider for Dimm {
                 if spd5118 && ts_on && bus.temp(addr).is_some() {
                     let id = format!("ram.dimm.{}.temp", addr - 0x50);
                     let name = format!("DIMM {} Temperature", addr - 0x50 + 1);
-                    out.push(desc(id.clone(), "DDR5 Modules", &name, Cat, U::Celsius, 20.0, 95.0));
+                    out.push(desc(id.clone(), &dev, &name, Cat, U::Celsius, 20.0, 95.0));
                     self.hubs.push((id, addr));
                 }
             }

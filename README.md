@@ -37,6 +37,8 @@ Download `HWAX-Setup-<version>.exe` from the Releases page (built by GitHub Acti
 
 ## Stream Deck
 
+The installer can add the plugin for you. It is also published on its own as `HWAX-StreamDeck-<version>.streamDeckPlugin` on the Releases page: double-click it to install it in the Stream Deck app (the HWAX service must be installed and "External access" enabled).
+
 - **Keys:** text, mini bar or mini graph, custom label, accent colour, refresh interval.
 - **Stream Deck+ dials:** the same action on a dial shows the sensor on the touch strip; rotate to change sensor, press or tap to change mode.
 - **Alerts:** optional "warning above" / "critical above" thresholds turn the value amber / red.

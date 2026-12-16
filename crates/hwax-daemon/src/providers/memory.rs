@@ -12,6 +12,15 @@ fn status() -> Option<MEMORYSTATUSEX> {
     (unsafe { GlobalMemoryStatusEx(&mut m) } != 0 && m.ullTotalPhys > 0).then_some(m)
 }
 
+/// Shared group name so DIMM temperatures sit under the same RAM device as load/usage.
+pub(super) fn device(total_gb: f64) -> String {
+    format!("System RAM ({total_gb:.0} GB)")
+}
+
+pub(super) fn status_device() -> String {
+    device(status().map_or(0.0, |m| m.ullTotalPhys as f64 / GIB))
+}
+
 impl HardwareProvider for Memory {
     fn name(&self) -> &'static str {
         "memory"
@@ -19,7 +28,7 @@ impl HardwareProvider for Memory {
 
     fn probe(&mut self) -> Result<Vec<SensorDescriptor>> {
         let total = status().context("GlobalMemoryStatusEx failed")?.ullTotalPhys as f64 / GIB;
-        let dev = format!("System RAM ({total:.0} GB)");
+        let dev = device(total);
         Ok(vec![
             desc("ram.0.load".into(), &dev, "Memory Load", Cat, SensorUnit::Percent, 0.0, 100.0),
             desc("ram.0.used_gb".into(), &dev, "Memory Used", Cat, SensorUnit::Gigabyte, 0.0, total),

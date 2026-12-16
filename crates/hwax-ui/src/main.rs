@@ -866,20 +866,37 @@ impl App {
     /// Modal "Impostazioni": Esc, click outside or × closes it.
     fn settings_modal(&mut self, ctx: &egui::Context) {
         let (p, t) = (theme::pal(), tr());
-        let frame = egui::Frame::popup(&ctx.global_style()).inner_margin(Margin::same(14));
+        let frame = egui::Frame::popup(&ctx.global_style())
+            .fill(p.surface)
+            .corner_radius(CornerRadius::same(12))
+            .inner_margin(Margin { left: 20, right: 20, top: 16, bottom: 20 });
+        let max_h = (ctx.content_rect().height() - 120.0).max(240.0);
         let mut close = false;
         let resp = egui::Modal::new(egui::Id::unique("settings")).frame(frame).show(ctx, |ui| {
-            ui.set_width(430.0);
-            ui.spacing_mut().item_spacing.y = 4.0;
+            ui.set_width(540.0);
             ui.horizontal(|ui| {
-                ui.label(RichText::new(t.settings).font(semibold(16.0)).color(p.text));
+                ui.label(RichText::new(t.settings).font(semibold(18.0)).color(p.text));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| close = theme::close_button(ui).clicked());
             });
-            ui.add_space(4.0);
-            let sub = |t: &str| RichText::new(t).size(12.0).color(p.text_dim);
-            ui.label(RichText::new(t.theme).font(semibold(13.5)).color(p.text));
-            ui.horizontal(|ui| {
-                for choice in ThemeChoice::ALL {
+            egui::ScrollArea::vertical().max_height(max_h).min_scrolled_height(max_h).auto_shrink([false, true]).show(
+                ui,
+                |ui| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    self.settings_body(ui, ctx);
+                },
+            );
+        });
+        if close || resp.should_close() {
+            self.settings_open = false;
+        }
+    }
+
+    fn settings_body(&mut self, ui: &mut Ui, ctx: &egui::Context) {
+        let (p, t) = (theme::pal(), tr());
+        let dim = p.text_dim;
+        theme::card(ui, t.sections[0], |ui| {
+            theme::setting_row(ui, true, t.theme, &[], 260.0, |ui| {
+                for choice in ThemeChoice::ALL.into_iter().rev() {
                     if theme::chip(ui, choice.label(), self.prefs.theme == choice).clicked()
                         && self.prefs.theme != choice
                     {
@@ -890,9 +907,8 @@ impl App {
                     }
                 }
             });
-            ui.label(RichText::new(t.language).font(semibold(13.5)).color(p.text));
-            ui.horizontal(|ui| {
-                for choice in Lang::ALL {
+            theme::setting_row(ui, false, t.language, &[], 200.0, |ui| {
+                for choice in Lang::ALL.into_iter().rev() {
                     if theme::chip(ui, choice.label(), self.prefs.lang == choice).clicked() && self.prefs.lang != choice
                     {
                         if let Err(e) = self.prefs.set_lang(choice) {
@@ -903,49 +919,36 @@ impl App {
                     }
                 }
             });
-            ui.separator();
-            let mut autostart_flip = false;
-            ui.horizontal(|ui| {
+        });
+        // close_to_tray, check_updates, notify_alerts, auto_record
+        let mut flip = [false; 4];
+        let mut autostart_flip = false;
+        theme::card(ui, t.sections[1], |ui| {
+            theme::setting_row(ui, true, t.autostart, &[(t.autostart_sub, dim)], 42.0, |ui| {
                 autostart_flip = theme::toggle(ui, self.autostart, "", true).clicked();
-                ui.label(RichText::new(t.autostart).font(semibold(13.5)).color(p.text));
             });
-            ui.label(sub(t.autostart_sub));
-            if autostart_flip {
-                match autostart::set(!self.autostart) {
-                    Ok(()) => self.autostart = !self.autostart,
-                    Err(e) => self.last_error = Some((t.autostart_failed)(&e)),
-                }
-            }
-            let mut flip = (false, false, false, false);
-            ui.horizontal(|ui| {
-                flip.0 = theme::toggle(ui, self.prefs.close_to_tray, "", true).clicked();
-                ui.label(RichText::new(t.close_to_tray).font(semibold(13.5)).color(p.text));
+            theme::setting_row(ui, false, t.close_to_tray, &[(t.close_to_tray_sub, dim)], 42.0, |ui| {
+                flip[0] = theme::toggle(ui, self.prefs.close_to_tray, "", true).clicked();
             });
-            ui.label(sub(t.close_to_tray_sub));
-            ui.horizontal(|ui| {
-                flip.1 = theme::toggle(ui, self.prefs.check_updates, "", true).clicked();
-                ui.label(RichText::new(t.check_updates).font(semibold(13.5)).color(p.text));
+            theme::setting_row(ui, false, t.check_updates, &[(t.check_updates_sub, dim)], 42.0, |ui| {
+                flip[1] = theme::toggle(ui, self.prefs.check_updates, "", true).clicked();
             });
-            ui.label(sub(t.check_updates_sub));
-            ui.horizontal(|ui| {
-                flip.2 = theme::toggle(ui, self.prefs.notify_alerts, "", true).clicked();
-                ui.label(RichText::new(t.notify_alerts).font(semibold(13.5)).color(p.text));
+        });
+        let mut pick: Option<Option<String>> = None;
+        theme::card(ui, t.sections[2], |ui| {
+            theme::setting_row(ui, true, t.notify_alerts, &[(t.notify_alerts_sub, dim)], 42.0, |ui| {
+                flip[2] = theme::toggle(ui, self.prefs.notify_alerts, "", true).clicked();
             });
-            ui.label(sub(t.notify_alerts_sub));
-            ui.horizontal(|ui| {
-                flip.3 = theme::toggle(ui, self.prefs.auto_record, "", true).clicked();
-                ui.label(RichText::new(t.auto_record).font(semibold(13.5)).color(p.text));
+            theme::setting_row(ui, false, t.auto_record, &[(t.auto_record_sub, dim)], 42.0, |ui| {
+                flip[3] = theme::toggle(ui, self.prefs.auto_record, "", true).clicked();
             });
-            ui.label(sub(t.auto_record_sub));
-            let mut pick: Option<Option<String>> = None;
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(t.tray_value).font(semibold(13.5)).color(p.text));
+            theme::setting_row(ui, false, t.tray_value, &[(t.tray_value_sub, dim)], 220.0, |ui| {
                 let cur = match self.prefs.tray_sensor.as_deref() {
                     None => t.tray_auto.to_owned(),
                     Some("") => t.tray_none.to_owned(),
                     Some(id) => self.index.get(id).map_or_else(|| id.to_owned(), |&i| self.display_name(i).to_owned()),
                 };
-                egui::ComboBox::from_id_salt("tray_sensor").selected_text(cur).width(230.0).show_ui(ui, |ui| {
+                egui::ComboBox::from_id_salt("tray_sensor").selected_text(cur).width(220.0).show_ui(ui, |ui| {
                     egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
                         let sel = self.prefs.tray_sensor.as_deref();
                         for (v, label) in [(None, t.tray_auto), (Some(""), t.tray_none)] {
@@ -954,94 +957,85 @@ impl App {
                             }
                         }
                         for s in &self.sensors {
-                            if ui
-                                .selectable_label(
-                                    sel == Some(s.d.id.as_str()),
-                                    format!("{} — {}", s.d.device, s.d.name),
-                                )
-                                .clicked()
-                            {
+                            let label = format!("{} — {}", s.d.device, s.d.name);
+                            if ui.selectable_label(sel == Some(s.d.id.as_str()), label).clicked() {
                                 pick = Some(Some(s.d.id.clone()));
                             }
                         }
                     });
                 });
             });
-            ui.label(sub(t.tray_value_sub));
-            if let Some(t) = pick {
-                self.prefs.tray_sensor = t;
-                self.refresh_tray();
-                if let Err(e) = self.prefs.save() {
-                    self.last_error = Some(e);
+        });
+        if autostart_flip {
+            // UI tests click through this modal; they must never touch the real HKCU Run key.
+            match if cfg!(test) { Ok(()) } else { autostart::set(!self.autostart) } {
+                Ok(()) => self.autostart = !self.autostart,
+                Err(e) => self.last_error = Some((t.autostart_failed)(&e)),
+            }
+        }
+        if let Some(t) = pick {
+            self.prefs.tray_sensor = t;
+            self.refresh_tray();
+            if let Err(e) = self.prefs.save() {
+                self.last_error = Some(e);
+            }
+        }
+        if flip.contains(&true) {
+            self.prefs.close_to_tray ^= flip[0];
+            self.prefs.check_updates ^= flip[1];
+            self.prefs.notify_alerts ^= flip[2];
+            self.prefs.auto_record ^= flip[3];
+            if flip[1] {
+                self.updater.iter().for_each(|u| u.enable(self.prefs.check_updates));
+            }
+            if flip[3] && !self.prefs.auto_record {
+                if self.auto_rec.is_active() {
+                    self.stop_recording();
+                } else {
+                    self.auto_rec.reset();
                 }
             }
-            if flip != (false, false, false, false) {
-                self.prefs.close_to_tray ^= flip.0;
-                self.prefs.check_updates ^= flip.1;
-                self.prefs.notify_alerts ^= flip.2;
-                self.prefs.auto_record ^= flip.3;
-                if flip.1 {
-                    self.updater.iter().for_each(|u| u.enable(self.prefs.check_updates));
-                }
-                if flip.3 && !self.prefs.auto_record {
-                    if self.auto_rec.is_active() {
-                        self.stop_recording();
-                    } else {
-                        self.auto_rec.reset();
-                    }
-                }
-                if let Err(e) = self.prefs.save() {
-                    self.last_error = Some(e);
-                }
+            if let Err(e) = self.prefs.save() {
+                self.last_error = Some(e);
             }
-            ui.separator();
-            let live = matches!(self.conn, Conn::Connected);
-            let note = if !live {
-                Some(t.daemon_down)
-            } else if self.daemon.is_none() {
-                Some(t.loading)
-            } else {
-                None
-            };
-            let can = note.is_none() && !self.pending_settings;
-            let cur = self.daemon.unwrap_or_default();
-            let mut set = (None, None);
-            ui.horizontal(|ui| {
+        }
+        let live = matches!(self.conn, Conn::Connected);
+        let note = if !live {
+            Some(t.daemon_down)
+        } else if self.daemon.is_none() {
+            Some(t.loading)
+        } else {
+            None
+        };
+        let can = note.is_none() && !self.pending_settings;
+        let cur = self.daemon.unwrap_or_default();
+        let mut set = (None, None);
+        let pawnio_status = match &self.kernel {
+            Some(KernelStatus::Active { driver }) => Some(((t.pawnio_active)(driver), p.ok)),
+            Some(KernelStatus::FallbackUserMode { reason, .. }) => {
+                Some(((t.pawnio_inactive)(&t.reason(reason)), p.warn))
+            }
+            None => None,
+        };
+        theme::card(ui, t.sections[3], |ui| {
+            let mut notes = vec![(t.external_access_sub, dim)];
+            notes.extend(note.map(|n| (n, p.warn)));
+            theme::setting_row(ui, true, t.external_access, &notes, 42.0, |ui| {
                 if theme::toggle(ui, cur.external_access, "", can).clicked() {
                     set.0 = Some(!cur.external_access);
                 }
-                ui.label(RichText::new(t.external_access).font(semibold(13.5)).color(p.text));
             });
-            ui.label(sub(t.external_access_sub));
-            if let Some(n) = note {
-                ui.label(RichText::new(n).size(12.0).color(p.warn));
-            }
-            ui.separator();
-            ui.horizontal(|ui| {
+            let mut notes: Vec<(&str, egui::Color32)> = Vec::with_capacity(2);
+            notes.extend(pawnio_status.as_ref().map(|(s, c)| (s.as_str(), *c)));
+            notes.push((t.pawnio_sub, dim));
+            theme::setting_row(ui, false, t.pawnio, &notes, 42.0, |ui| {
                 if theme::toggle(ui, cur.pawnio_enabled, "", can).clicked() {
                     set.1 = Some(!cur.pawnio_enabled);
                 }
-                ui.label(RichText::new(t.pawnio).font(semibold(13.5)).color(p.text));
             });
-            match &self.kernel {
-                Some(KernelStatus::Active { driver }) => {
-                    ui.label(RichText::new((t.pawnio_active)(driver)).size(12.0).color(p.ok));
-                }
-                Some(KernelStatus::FallbackUserMode { reason, .. }) => {
-                    ui.label(sub(&(t.pawnio_inactive)(&t.reason(reason))));
-                }
-                None => {}
-            }
-            ui.label(sub(t.pawnio_sub));
-            if let Some(n) = note {
-                ui.label(RichText::new(n).size(12.0).color(p.warn));
-            }
-            if set != (None, None) {
-                self.send_settings(set.0, set.1);
-            }
         });
-        if close || resp.should_close() {
-            self.settings_open = false;
+        if set != (None, None) {
+            self.send_settings(set.0, set.1);
         }
     }
 
@@ -1728,12 +1722,13 @@ mod tests {
     use super::*;
     use egui::{Event, PointerButton, Pos2, RawInput};
 
+    thread_local! {
+        static SCREEN: std::cell::Cell<egui::Vec2> = const { std::cell::Cell::new(egui::Vec2::new(980.0, 680.0)) };
+    }
+
     fn frame(ctx: &egui::Context, app: &mut App, events: Vec<Event>) {
-        let input = RawInput {
-            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(980.0, 680.0))),
-            events,
-            ..Default::default()
-        };
+        let input =
+            RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, SCREEN.get())), events, ..Default::default() };
         ctx.run_ui(input, |ui| shell::App::ui(app, ui)).textures_delta.clear();
     }
 
@@ -1789,10 +1784,13 @@ mod tests {
             app.settings_open
         });
         assert!(open, "gear must open the settings modal");
+        // Tall enough that the whole modal fits without scrolling.
+        SCREEN.set(vec2(980.0, 1100.0));
+        frame(&ctx, &mut app, vec![]);
         let msg =
             |sent: &Receiver<ClientMessage>| sent.try_iter().find(|m| matches!(m, ClientMessage::SettingsSet { .. }));
         let hit = |ctx: &egui::Context, app: &mut App, x: f32, from: i32, pred: &dyn Fn(&App) -> bool| {
-            (from..640).step_by(3).find(|&y| {
+            (from..1100).step_by(3).find(|&y| {
                 if !app.settings_open {
                     app.settings_open = true;
                     frame(ctx, app, vec![]);
@@ -1801,14 +1799,14 @@ mod tests {
                 pred(app)
             })
         };
-        let y = hit(&ctx, &mut app, 292.0, 60, &|a| a.pending_settings).expect("external switch");
+        let y = hit(&ctx, &mut app, 720.0, 60, &|a| a.pending_settings).expect("external switch");
         assert_eq!(msg(&sent), Some(ClientMessage::SettingsSet { external_access: Some(false), pawnio_enabled: None }));
         app.on_message(ServerMessage::Settings(DaemonSettings { external_access: false, pawnio_enabled: true }));
         assert!(!app.pending_settings);
-        assert!(hit(&ctx, &mut app, 292.0, y + 60, &|a| a.pending_settings).is_some(), "pawnio switch");
+        assert!(hit(&ctx, &mut app, 720.0, y + 40, &|a| a.pending_settings).is_some(), "pawnio switch");
         assert_eq!(msg(&sent), Some(ClientMessage::SettingsSet { external_access: None, pawnio_enabled: Some(false) }));
         app.on_message(ServerMessage::Settings(DaemonSettings { external_access: false, pawnio_enabled: true }));
-        assert!(hit(&ctx, &mut app, 370.0, 60, &|a| a.prefs.theme == ThemeChoice::Light).is_some(), "chip Chiaro");
+        assert!(hit(&ctx, &mut app, 632.0, 60, &|a| a.prefs.theme == ThemeChoice::Light).is_some(), "chip Chiaro");
         shell::App::logic(&mut app, &ctx, false);
         frame(&ctx, &mut app, vec![]);
         frame(&ctx, &mut app, vec![]);
