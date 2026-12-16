@@ -147,7 +147,15 @@ pub fn set_light(on: bool) {
 pub fn system_light() -> Option<bool> {
     #[link(name = "advapi32")]
     extern "system" {
-        fn RegGetValueW(hkey: isize, sub: *const u16, val: *const u16, flags: u32, ty: *mut u32, data: *mut u32, len: *mut u32) -> i32;
+        fn RegGetValueW(
+            hkey: isize,
+            sub: *const u16,
+            val: *const u16,
+            flags: u32,
+            ty: *mut u32,
+            data: *mut u32,
+            len: *mut u32,
+        ) -> i32;
     }
     const HKCU: isize = 0x8000_0001_u32 as i32 as isize;
     const RRF_RT_REG_DWORD: u32 = 0x10;
@@ -155,7 +163,9 @@ pub fn system_light() -> Option<bool> {
     let (sub, val) = (w("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"), w("AppsUseLightTheme"));
     let (mut data, mut len) = (0u32, 4u32);
     // SAFETY: valid NUL-terminated UTF-16 strings and a 4-byte DWORD out buffer with matching length.
-    let rc = unsafe { RegGetValueW(HKCU, sub.as_ptr(), val.as_ptr(), RRF_RT_REG_DWORD, std::ptr::null_mut(), &mut data, &mut len) };
+    let rc = unsafe {
+        RegGetValueW(HKCU, sub.as_ptr(), val.as_ptr(), RRF_RT_REG_DWORD, std::ptr::null_mut(), &mut data, &mut len)
+    };
     (rc == 0).then_some(data != 0)
 }
 
@@ -256,10 +266,20 @@ pub fn pill(ui: &mut Ui, label: &str, count: usize, selected: bool, color: Color
         (false, false) => (Color32::TRANSPARENT, pl.text_dim, pl.text_faint),
     };
     let p = ui.painter();
-    p.rect(rect, CornerRadius::same(5), fill, Stroke::new(1.0, if selected { color.gamma_multiply(0.7) } else { pl.line }), egui::StrokeKind::Inside);
+    p.rect(
+        rect,
+        CornerRadius::same(5),
+        fill,
+        Stroke::new(1.0, if selected { color.gamma_multiply(0.7) } else { pl.line }),
+        egui::StrokeKind::Inside,
+    );
     let y = rect.center().y;
     p.galley_with_override_text_color(pos2(rect.left() + 12.0, y - text.size().y / 2.0), text.clone(), fg);
-    p.galley_with_override_text_color(pos2(rect.left() + 18.0 + text.size().x, y - num.size().y / 2.0 + 0.5), num, num_fg);
+    p.galley_with_override_text_color(
+        pos2(rect.left() + 18.0 + text.size().x, y - num.size().y / 2.0 + 0.5),
+        num,
+        num_fg,
+    );
     resp
 }
 
@@ -275,7 +295,13 @@ pub fn chip(ui: &mut Ui, label: &str, selected: bool) -> Response {
         (false, false) => (Color32::TRANSPARENT, pl.text_dim),
     };
     let p = ui.painter();
-    p.rect(rect, CornerRadius::same(5), fill, Stroke::new(1.0, if selected { color.gamma_multiply(0.7) } else { pl.line }), egui::StrokeKind::Inside);
+    p.rect(
+        rect,
+        CornerRadius::same(5),
+        fill,
+        Stroke::new(1.0, if selected { color.gamma_multiply(0.7) } else { pl.line }),
+        egui::StrokeKind::Inside,
+    );
     p.galley_with_override_text_color(pos2(rect.left() + 14.0, rect.center().y - text.size().y / 2.0), text, fg);
     resp
 }
@@ -299,9 +325,17 @@ pub fn toggle(ui: &mut Ui, on: bool, label: &str, enabled: bool) -> Response {
     let track = Rect::from_min_size(pos2(rect.left(), rect.center().y - 9.0), vec2(34.0, 18.0));
     let dim = if enabled { 1.0 } else { 0.45 };
     let p = ui.painter();
-    p.rect_filled(track, CornerRadius::same(9), if on { accent(Some(SensorCategory::Cpu)) } else { pl.surface_hi }.gamma_multiply(dim));
+    p.rect_filled(
+        track,
+        CornerRadius::same(9),
+        if on { accent(Some(SensorCategory::Cpu)) } else { pl.surface_hi }.gamma_multiply(dim),
+    );
     let knob_x = if on { track.right() - 9.0 } else { track.left() + 9.0 };
-    p.circle_filled(pos2(knob_x, track.center().y), 6.5, if on { Color32::WHITE } else { pl.text_dim }.gamma_multiply(dim));
+    p.circle_filled(
+        pos2(knob_x, track.center().y),
+        6.5,
+        if on { Color32::WHITE } else { pl.text_dim }.gamma_multiply(dim),
+    );
     let fg = if enabled && (on || resp.hovered()) { pl.text } else { pl.text_dim };
     p.galley_with_override_text_color(pos2(track.right() + 8.0, rect.center().y - text.size().y / 2.0), text, fg);
     resp
@@ -357,5 +391,22 @@ pub fn close_button(ui: &mut Ui) -> Response {
     let (p, c) = (ui.painter(), rect.center());
     p.line_segment([c + vec2(-4.5, -4.5), c + vec2(4.5, 4.5)], Stroke::new(1.6, color));
     p.line_segment([c + vec2(-4.5, 4.5), c + vec2(4.5, -4.5)], Stroke::new(1.6, color));
+    resp
+}
+
+/// Painted mini-widget (picture-in-picture) icon button.
+pub fn widget_button(ui: &mut Ui, active: bool) -> Response {
+    let pl = pal();
+    let (rect, resp) = ui.allocate_exact_size(vec2(28.0, 26.0), Sense::click());
+    let hot = resp.hovered() || active;
+    if hot {
+        ui.painter().rect_filled(rect, CornerRadius::same(5), pl.surface_hi);
+    }
+    let color = if hot { pl.text } else { pl.text_dim };
+    let (p, c) = (ui.painter(), rect.center());
+    let outer = Rect::from_center_size(c, vec2(15.0, 12.0));
+    p.rect_stroke(outer, CornerRadius::same(2), Stroke::new(1.5, color), egui::StrokeKind::Inside);
+    let inner = Rect::from_min_max(outer.right_bottom() - vec2(7.5, 6.0), outer.right_bottom() - vec2(2.0, 2.0));
+    p.rect_filled(inner, CornerRadius::same(1), color);
     resp
 }

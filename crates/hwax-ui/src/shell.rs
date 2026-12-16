@@ -7,10 +7,15 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Instant;
 use winit::application::ApplicationHandler;
-use winit::dpi::LogicalSize;
+use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::event::WindowEvent;
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
-use winit::window::{Window, WindowId};
+use winit::window::{Window, WindowId, WindowLevel};
+
+pub struct CompactSpec {
+    pub size: [f64; 2],
+    pub pos: Option<[i32; 2]>,
+}
 
 pub trait App {
     /// Runs before every frame and also while minimized (no UI pass then).
@@ -19,6 +24,12 @@ pub trait App {
     fn close_to_tray(&self) -> bool;
     /// Polled after `logic`; balloons in the returned state are consumed.
     fn tray(&mut self) -> TrayState;
+    fn compact(&self) -> Option<CompactSpec>;
+    fn on_toggle_widget(&mut self);
+    fn on_widget_moved(&mut self, pos: [i32; 2]);
+    fn take_drag(&mut self) -> bool;
+    fn widget_pos(&self) -> Option<[i32; 2]>;
+    fn flush_prefs(&mut self);
 }
 
 pub struct Options {
@@ -29,11 +40,18 @@ pub struct Options {
     pub start_hidden: bool,
 }
 
-/// Wake-ups for the event loop; `Show`/`Quit` come from the tray.
+/// Wake-ups for the event loop; `Show`/`ToggleWidget`/`Quit` come from the tray.
 pub enum Ev {
     Repaint(Instant),
     Show,
+    ToggleWidget,
     Quit,
+}
+
+struct SavedNormal {
+    pos: Option<PhysicalPosition<i32>>,
+    size: PhysicalSize<u32>,
+    maximized: bool,
 }
 
 struct Gfx {
@@ -53,11 +71,17 @@ struct Shell<A> {
     next: Option<Instant>,
     tray: Option<Tray>,
     hidden: bool,
+    compact: bool,
+    compact_size: Option<[f64; 2]>,
+    saved_normal: Option<SavedNormal>,
 }
 
 pub type Waker = Arc<dyn Fn() + Send + Sync>;
 
-pub fn run<A: App>(opts: Options, make: impl FnOnce(&egui::Context, Waker, Waker) -> A) -> Result<(), winit::error::EventLoopError> {
+pub fn run<A: App>(
+    opts: Options,
+    make: impl FnOnce(&egui::Context, Waker, Waker) -> A,
+) -> Result<(), winit::error::EventLoopError> {
     let event_loop = EventLoop::<Ev>::with_user_event().build()?;
     let proxy = event_loop.create_proxy();
     let ctx = egui::Context::default();
@@ -77,16 +101,64 @@ pub fn run<A: App>(opts: Options, make: impl FnOnce(&egui::Context, Waker, Waker
     let tray = Tray::new(event_loop.create_proxy());
     let hidden = opts.start_hidden && tray.is_some();
     let app = make(&ctx, waker, quit);
-    let mut shell = Shell { opts, ctx, app, gfx: None, raster: Raster::default(), next: Some(Instant::now()), tray, hidden };
+    let mut shell = Shell {
+        opts,
+        ctx,
+        app,
+        gfx: None,
+        raster: Raster::default(),
+        next: Some(Instant::now()),
+        tray,
+        hidden,
+        compact: false,
+        compact_size: None,
+        saved_normal: None,
+    };
     event_loop.run_app(&mut shell)
+}
+
+fn monitor_rects(window: &Window) -> Vec<([i32; 2], [u32; 2])> {
+    window
+        .available_monitors()
+        .map(|m| {
+            let p = m.position();
+            let s = m.size();
+            ([p.x, p.y], [s.width, s.height])
+        })
+        .collect()
+}
+
+fn set_window_alpha(window: &Window, alpha: Option<u8>) {
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetWindowLongPtrW, SetLayeredWindowAttributes, SetWindowLongPtrW, GWL_EXSTYLE, LWA_ALPHA, WS_EX_LAYERED,
+    };
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    let Ok(handle) = window.window_handle() else { return };
+    let RawWindowHandle::Win32(h) = handle.as_raw() else { return };
+    let hwnd = h.hwnd.get() as HWND;
+    // SAFETY: `hwnd` is the live window handle owned by winit.
+    unsafe {
+        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        match alpha {
+            Some(a) => {
+                SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex | WS_EX_LAYERED as isize);
+                SetLayeredWindowAttributes(hwnd, 0, a, LWA_ALPHA);
+            }
+            None => {
+                SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex & !(WS_EX_LAYERED as isize));
+            }
+        }
+    }
 }
 
 impl<A: App> Shell<A> {
     fn minimized(&self) -> bool {
-        self.hidden || self.gfx.as_ref().is_none_or(|g| {
-            let s = g.window.inner_size();
-            g.window.is_minimized().unwrap_or(false) || s.width == 0 || s.height == 0
-        })
+        self.hidden
+            || self.gfx.as_ref().is_none_or(|g| {
+                let s = g.window.inner_size();
+                g.window.is_minimized().unwrap_or(false) || s.width == 0 || s.height == 0
+            })
     }
 
     fn show(&mut self) {
@@ -96,6 +168,82 @@ impl<A: App> Shell<A> {
         g.window.set_minimized(false);
         g.window.focus_window();
         self.next = Some(Instant::now());
+    }
+
+    fn sync_window(&mut self) {
+        let want = self.app.compact();
+        let Some(g) = &self.gfx else { return };
+        match (self.compact, want) {
+            (false, Some(spec)) => {
+                let maximized = g.window.is_maximized();
+                if maximized {
+                    g.window.set_maximized(false);
+                }
+                let size = g.window.inner_size();
+                if size.width > 0 && size.height > 0 {
+                    self.saved_normal = Some(SavedNormal { pos: g.window.outer_position().ok(), size, maximized });
+                }
+                self.compact = true;
+                self.compact_size = Some(spec.size);
+                g.window.set_decorations(false);
+                g.window.set_resizable(false);
+                g.window.set_window_level(WindowLevel::AlwaysOnTop);
+                g.window.set_min_inner_size(Some(LogicalSize::new(160.0, 52.0)));
+                let _ = g.window.request_inner_size(LogicalSize::new(spec.size[0], spec.size[1]));
+                let sf = g.window.scale_factor();
+                let phys = [(spec.size[0] * sf).round() as u32, (spec.size[1] * sf).round() as u32];
+                let mons = monitor_rects(&g.window);
+                let target = spec.pos.unwrap_or_else(|| {
+                    g.window.current_monitor().or_else(|| g.window.primary_monitor()).map_or([24, 24], |m| {
+                        let p = m.position();
+                        let s = m.size();
+                        [p.x + s.width as i32 - phys[0] as i32 - 24, p.y + 24]
+                    })
+                });
+                let clamped = crate::model::clamp_widget_pos(target, phys, &mons);
+                g.window.set_outer_position(PhysicalPosition::new(clamped[0], clamped[1]));
+                if spec.pos != Some(clamped) {
+                    self.app.on_widget_moved(clamped);
+                }
+                set_window_alpha(&g.window, Some(235));
+                if self.hidden {
+                    self.hidden = false;
+                    g.window.set_visible(true);
+                    g.window.set_minimized(false);
+                }
+                self.next = Some(Instant::now());
+            }
+            (true, Some(spec)) => {
+                if self.compact_size != Some(spec.size) {
+                    self.compact_size = Some(spec.size);
+                    let _ = g.window.request_inner_size(LogicalSize::new(spec.size[0], spec.size[1]));
+                    self.next = Some(Instant::now());
+                }
+            }
+            (true, None) => {
+                self.compact = false;
+                self.compact_size = None;
+                self.app.flush_prefs();
+                set_window_alpha(&g.window, None);
+                g.window.set_window_level(WindowLevel::Normal);
+                g.window.set_decorations(true);
+                g.window.set_resizable(true);
+                g.window.set_min_inner_size(Some(LogicalSize::new(self.opts.min_size[0], self.opts.min_size[1])));
+                if let Some(saved) = self.saved_normal.take() {
+                    let _ = g.window.request_inner_size(saved.size);
+                    if let Some(pos) = saved.pos {
+                        g.window.set_outer_position(pos);
+                    }
+                    if saved.maximized {
+                        g.window.set_maximized(true);
+                    }
+                } else {
+                    let _ = g.window.request_inner_size(LogicalSize::new(self.opts.size[0], self.opts.size[1]));
+                }
+                self.next = Some(Instant::now());
+            }
+            (false, None) => {}
+        }
     }
 
     fn frame(&mut self) {
@@ -123,17 +271,23 @@ impl<A: App> Shell<A> {
         let app = &mut self.app;
         let mut out = self.ctx.run_ui(input, |ui| app.ui(ui));
         g.state.handle_platform_output(&g.window, out.platform_output);
+        let drag = self.app.take_drag();
         let prims = self.ctx.tessellate(out.shapes, out.pixels_per_point);
         self.raster.set_textures(&out.textures_delta);
         if g.surface.resize(w, h).is_ok() {
             if let Ok(mut buf) = g.surface.buffer_mut() {
-                let clear = self.ctx.global_style().visuals.panel_fill;
+                let clear =
+                    if self.compact { crate::theme::DARK.bg } else { self.ctx.global_style().visuals.panel_fill };
                 self.raster.render(&mut buf, w.get() as usize, h.get() as usize, &prims, out.pixels_per_point, clear);
                 let _ = buf.present();
             }
         }
         self.raster.free_textures(&out.textures_delta);
         out.textures_delta.clear();
+        if drag {
+            let _ = g.window.drag_window();
+        }
+        self.sync_window();
     }
 }
 
@@ -152,7 +306,8 @@ impl<A: App> ApplicationHandler<Ev> for Shell<A> {
             Ok(w) => Rc::new(w),
             Err(_) => return el.exit(),
         };
-        let surface = softbuffer::Context::new(window.clone()).and_then(|c| softbuffer::Surface::new(&c, window.clone()));
+        let surface =
+            softbuffer::Context::new(window.clone()).and_then(|c| softbuffer::Surface::new(&c, window.clone()));
         let Ok(surface) = surface else { return el.exit() };
         let state = egui_winit::State::new(
             self.ctx.clone(),
@@ -162,6 +317,18 @@ impl<A: App> ApplicationHandler<Ev> for Shell<A> {
             window.theme(),
             None,
         );
+        if let Some(pos) = self.app.widget_pos() {
+            let sf = window.scale_factor();
+            let clamped = crate::model::clamp_widget_pos(
+                pos,
+                [(240.0 * sf).round() as u32, (120.0 * sf).round() as u32],
+                &monitor_rects(&window),
+            );
+            if clamped != pos {
+                self.app.on_widget_moved(clamped);
+                self.app.flush_prefs();
+            }
+        }
         self.gfx = Some(Gfx { window, surface, state, light: None });
         self.next = Some(Instant::now());
     }
@@ -170,12 +337,20 @@ impl<A: App> ApplicationHandler<Ev> for Shell<A> {
         let Some(g) = self.gfx.as_mut() else { return };
         match event {
             WindowEvent::CloseRequested if self.tray.is_some() && self.app.close_to_tray() => {
+                self.app.flush_prefs();
                 g.window.set_visible(false);
                 self.hidden = true;
                 self.next = Some(Instant::now());
                 return;
             }
-            WindowEvent::CloseRequested => return el.exit(),
+            WindowEvent::CloseRequested => {
+                self.app.flush_prefs();
+                return el.exit();
+            }
+            WindowEvent::Moved(pos) if self.compact => {
+                self.app.on_widget_moved([pos.x, pos.y]);
+                return;
+            }
             WindowEvent::RedrawRequested => {
                 self.next = None;
                 return self.frame();
@@ -192,7 +367,18 @@ impl<A: App> ApplicationHandler<Ev> for Shell<A> {
         match ev {
             Ev::Repaint(at) => self.next = Some(self.next.map_or(at, |n| n.min(at))),
             Ev::Show => self.show(),
-            Ev::Quit => el.exit(),
+            Ev::ToggleWidget => {
+                self.app.on_toggle_widget();
+                if self.hidden {
+                    self.show();
+                }
+                self.sync_window();
+                self.next = Some(Instant::now());
+            }
+            Ev::Quit => {
+                self.app.flush_prefs();
+                el.exit();
+            }
         }
     }
 

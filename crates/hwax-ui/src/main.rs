@@ -46,6 +46,7 @@ struct Editing {
 enum LabelAction {
     Start(String, String),
     Set(String, String),
+    ToggleWidget(String),
     Cancel,
 }
 
@@ -141,7 +142,13 @@ struct App {
     alert_state: HashMap<SensorId, AlertState>,
     balloons: Vec<(String, String)>,
     tray_idx: Option<usize>,
+    compact: bool,
+    drag_requested: bool,
+    widget_pos_save_at: Option<Instant>,
 }
+
+const WIDGET_W: f64 = 256.0;
+const WIDGET_ROW_H: f32 = 24.0;
 
 const SYS_THEME_EVERY: Duration = Duration::from_secs(3);
 
@@ -189,7 +196,54 @@ impl App {
             alert_state: HashMap::new(),
             balloons: Vec::new(),
             tray_idx: None,
+            compact: false,
+            drag_requested: false,
+            widget_pos_save_at: None,
         }
+    }
+
+    fn default_widget_indices(&self) -> Vec<usize> {
+        let cpu = ["cpu.0.temp.package", "cpu.0.temp.tctl"].iter().find_map(|id| self.index.get(*id).copied()).or_else(
+            || self.sensors.iter().position(|s| s.d.category == SensorCategory::Cpu && s.d.unit == SensorUnit::Celsius),
+        );
+        let gpu = ["gpu.0.temp.core", "gpu.0.temp.gpu", "gpu.0.temp.edge"]
+            .iter()
+            .find_map(|id| self.index.get(*id).copied())
+            .or_else(|| {
+                self.sensors.iter().position(|s| s.d.category == SensorCategory::Gpu && s.d.unit == SensorUnit::Celsius)
+            });
+        [cpu, gpu].into_iter().flatten().collect()
+    }
+
+    fn widget_indices(&self) -> Vec<usize> {
+        match &self.prefs.widget_sensors {
+            Some(ids) => {
+                ids.iter().filter_map(|id| self.index.get(id).copied()).take(model::MAX_WIDGET_SENSORS).collect()
+            }
+            None => self.default_widget_indices(),
+        }
+    }
+
+    fn toggle_widget_sensor(&mut self, id: &str) {
+        if self.prefs.widget_sensors.is_none() {
+            let defaults = self.default_widget_indices().into_iter().map(|i| self.sensors[i].d.id.clone()).collect();
+            self.prefs.widget_sensors = Some(defaults);
+        }
+        let list = self.prefs.widget_sensors.as_mut().unwrap();
+        if let Some(pos) = list.iter().position(|x| x == id) {
+            list.remove(pos);
+        } else if list.len() < model::MAX_WIDGET_SENSORS {
+            list.push(id.to_owned());
+        }
+        if let Err(e) = self.prefs.save() {
+            self.last_error = Some(e);
+        }
+    }
+
+    fn compact_spec(&self) -> shell::CompactSpec {
+        let rows = self.widget_indices().len().max(1) as f64;
+        let h = 44.0 + rows * (f64::from(WIDGET_ROW_H) + 2.0);
+        shell::CompactSpec { size: [WIDGET_W, h], pos: self.prefs.widget_pos }
     }
 
     fn display_name(&self, i: usize) -> &str {
@@ -600,14 +654,20 @@ impl App {
         view
     }
 
-    /// Visible sensors (none when minimized) plus what background features need: every sensor while recording,
-    /// else the alert sensors (if notifications are on), auto-record GPU load sensors, and the tray-icon sensor.
-    /// Virtual sensors expand to their real components and are never sent to the daemon.
+    /// Visible sensors (widget list in compact mode, none when minimized) plus what background features need:
+    /// every sensor while recording, else the alert sensors (if notifications are on), auto-record GPU load sensors,
+    /// and the tray-icon sensor. Virtual sensors expand to their real components and are never sent to the daemon.
     fn sync_subscription(&mut self, minimized: bool) {
         if !matches!(self.conn, Conn::Connected) || !self.list_ok {
             return;
         }
-        let mut want = if minimized { Vec::new() } else { self.visible.clone() };
+        let mut want = if minimized {
+            Vec::new()
+        } else if self.compact {
+            self.widget_indices()
+        } else {
+            self.visible.clone()
+        };
         let mut extra: Vec<usize> = if self.rec.is_some() {
             (0..self.sensors.len()).collect()
         } else if self.prefs.notify_alerts {
@@ -744,6 +804,10 @@ impl App {
                 .with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if theme::gear_button(ui, self.settings_open).on_hover_text(t.settings).clicked() {
                         self.settings_open = !self.settings_open;
+                    }
+                    if theme::widget_button(ui, self.compact).on_hover_text(t.widget_tip).clicked() {
+                        self.compact = !self.compact;
+                        self.settings_open = false;
                     }
                     let rec_label = match &self.rec {
                         Some(r) => RichText::new(format!("{}  {}", t.rec_stop, hms(r.since.elapsed().as_secs())))
@@ -1044,6 +1108,8 @@ impl App {
         let mut toggle_series: Option<String> = None;
         let (groups, sensors, history, labels, alerts) =
             (&self.groups, &self.sensors, &self.history, &self.labels, &self.prefs.alerts);
+        let widget_set: HashSet<usize> = self.widget_indices().into_iter().collect();
+        let widget_full = widget_set.len() >= model::MAX_WIDGET_SENSORS;
         let mut editing = self.editing.take();
         let mut acts: Vec<LabelAction> = Vec::new();
         tb.header(28.0, |mut h| {
@@ -1189,6 +1255,7 @@ impl App {
                                     acts.push(LabelAction::Start(skey.clone(), label.unwrap_or(&s.d.name).to_owned()));
                                 }
                                 let resp = resp.on_hover_text(name_hint(&s.d.name, Some(&s.d.id), label.is_some()));
+                                let in_widget = widget_set.contains(&i);
                                 resp.context_menu(|ui| {
                                     label_menu(
                                         ui,
@@ -1196,7 +1263,13 @@ impl App {
                                         label.unwrap_or(&s.d.name),
                                         &s.d.name,
                                         label.is_some(),
-                                        Some((&akey, thr)),
+                                        Some(SensorMenu {
+                                            akey: &akey,
+                                            thr,
+                                            id: &s.d.id,
+                                            in_widget,
+                                            full: widget_full,
+                                        }),
                                         &mut acts,
                                     )
                                 });
@@ -1244,6 +1317,7 @@ impl App {
             match a {
                 LabelAction::Start(key, buf) => self.editing = Some(Editing { key, buf, focus: true }),
                 LabelAction::Cancel => self.editing = None,
+                LabelAction::ToggleWidget(id) => self.toggle_widget_sensor(&id),
                 LabelAction::Set(key, v) => {
                     if self.editing.as_ref().is_some_and(|e| e.key == key) {
                         self.editing = None;
@@ -1293,14 +1367,22 @@ fn name_hint(original: &str, id: Option<&str>, renamed: bool) -> String {
     s
 }
 
-/// `alert` = (editor key, current threshold) for sensor rows; devices have none.
+struct SensorMenu<'a> {
+    akey: &'a str,
+    thr: Option<f64>,
+    id: &'a str,
+    in_widget: bool,
+    full: bool,
+}
+
+/// `sensor` is `Some` for sensor rows (alert + widget actions); devices have none.
 fn label_menu(
     ui: &mut Ui,
     key: &str,
     current: &str,
     original: &str,
     renamed: bool,
-    alert: Option<(&str, Option<f64>)>,
+    sensor: Option<SensorMenu<'_>>,
     acts: &mut Vec<LabelAction>,
 ) {
     let t = tr();
@@ -1312,13 +1394,22 @@ fn label_menu(
         acts.push(LabelAction::Set(key.to_owned(), String::new()));
         ui.close();
     }
-    let Some((akey, thr)) = alert else { return };
+    let Some(s) = sensor else { return };
     if ui.button(t.alert_above).clicked() {
-        acts.push(LabelAction::Start(akey.to_owned(), thr.map_or_else(String::new, |t| t.to_string())));
+        acts.push(LabelAction::Start(s.akey.to_owned(), s.thr.map_or_else(String::new, |t| t.to_string())));
         ui.close();
     }
-    if thr.is_some() && ui.button(t.alert_remove).clicked() {
-        acts.push(LabelAction::Set(akey.to_owned(), String::new()));
+    if s.thr.is_some() && ui.button(t.alert_remove).clicked() {
+        acts.push(LabelAction::Set(s.akey.to_owned(), String::new()));
+        ui.close();
+    }
+    let btn = if s.in_widget {
+        ui.button(t.widget_remove)
+    } else {
+        ui.add_enabled(!s.full, egui::Button::new(t.widget_add)).on_disabled_hover_text(t.widget_full)
+    };
+    if btn.clicked() {
+        acts.push(LabelAction::ToggleWidget(s.id.to_owned()));
         ui.close();
     }
 }
@@ -1420,12 +1511,108 @@ fn sparkline(ui: &mut Ui, i: usize, buf: Option<&VecDeque<f64>>, color: Color32)
         .show(ui, |p| p.line(Line::new("", pts).width(1.5).color(color)));
 }
 
+fn dark_value_color(s: &Sensor) -> Color32 {
+    match (s.d.unit, s.stats.cur) {
+        (SensorUnit::Celsius, Some(v)) if v >= s.d.max_expected * 0.95 => theme::DARK.bad,
+        (SensorUnit::Celsius, Some(v)) if v >= s.d.max_expected * 0.85 => theme::DARK.warn,
+        _ => theme::DARK.text,
+    }
+}
+
+impl App {
+    fn widget_ui(&mut self, ui: &mut Ui) {
+        let p = &theme::DARK;
+        let t = tr();
+        let frame =
+            egui::Frame::new().fill(p.bg).stroke(egui::Stroke::new(1.0, p.line)).inner_margin(Margin::symmetric(10, 8));
+        egui::CentralPanel::default().frame(frame).show(ui, |ui| {
+            ui.spacing_mut().item_spacing = vec2(6.0, 2.0);
+            ui.spacing_mut().interact_size.y = 18.0;
+            let mut close_rect = Rect::NOTHING;
+            ui.allocate_ui_with_layout(vec2(ui.available_width(), 20.0), Layout::left_to_right(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 5.0;
+                let dot_col = match self.conn {
+                    Conn::Connected => p.ok,
+                    Conn::Connecting => p.text_faint,
+                    Conn::Retry { .. } => p.bad,
+                };
+                let (dr, _) = ui.allocate_exact_size(vec2(7.0, 14.0), Sense::hover());
+                ui.painter().circle_filled(dr.center(), 3.0, dot_col);
+                ui.label(RichText::new("HWAX").font(semibold(11.0)).color(p.text_dim));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let (rect, resp) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::click());
+                    close_rect = rect;
+                    if resp.hovered() {
+                        ui.painter().rect_filled(rect, CornerRadius::same(4), p.surface_hi);
+                    }
+                    let c = rect.center();
+                    let col = if resp.hovered() { p.text } else { p.text_dim };
+                    ui.painter().line_segment([c + vec2(-3.5, -3.5), c + vec2(3.5, 3.5)], egui::Stroke::new(1.4, col));
+                    ui.painter().line_segment([c + vec2(-3.5, 3.5), c + vec2(3.5, -3.5)], egui::Stroke::new(1.4, col));
+                    if resp.on_hover_text(t.widget_restore).clicked() {
+                        self.compact = false;
+                    }
+                });
+            });
+            ui.add_space(2.0);
+            let ids = self.widget_indices();
+            if ids.is_empty() {
+                let msg = if !matches!(self.conn, Conn::Connected) { t.connecting } else { t.widget_empty };
+                ui.allocate_ui_with_layout(
+                    vec2(ui.available_width(), WIDGET_ROW_H),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        ui.label(RichText::new(msg).size(11.5).color(p.text_dim));
+                    },
+                );
+            } else {
+                for i in ids {
+                    let s = &self.sensors[i];
+                    let name = self.display_name(i);
+                    let cat_col = p.accents[model::category_rank(s.d.category) as usize];
+                    ui.allocate_ui_with_layout(
+                        vec2(ui.available_width(), WIDGET_ROW_H),
+                        Layout::right_to_left(Align::Center),
+                        |ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            if let Some(v) = s.stats.cur {
+                                let (num, u) = model::format_parts(v, s.d.unit);
+                                ui.label(RichText::new(u).size(11.0).color(p.text_faint));
+                                ui.label(RichText::new(num).font(semibold(13.5)).color(dark_value_color(s)));
+                            } else {
+                                ui.label(RichText::new("—").size(13.0).color(p.text_faint));
+                            }
+                            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                let (bar, _) = ui.allocate_exact_size(vec2(3.0, 13.0), Sense::hover());
+                                ui.painter().rect_filled(bar, CornerRadius::same(1), cat_col);
+                                ui.add(egui::Label::new(RichText::new(name).size(12.5).color(p.text_soft)).truncate());
+                            });
+                        },
+                    );
+                }
+            }
+            let over_close = ui.input(|i| i.pointer.latest_pos().is_some_and(|pos| close_rect.contains(pos)));
+            if !over_close {
+                if ui.input(|i| i.pointer.button_double_clicked(egui::PointerButton::Primary)) {
+                    self.compact = false;
+                } else if ui.input(|i| i.pointer.primary_down() && i.pointer.is_decidedly_dragging()) {
+                    self.drag_requested = true;
+                }
+            }
+        });
+    }
+}
+
 impl shell::App for App {
     fn logic(&mut self, ctx: &egui::Context, minimized: bool) {
         self.apply_theme(ctx);
         self.drain();
         if let Some(u) = &mut self.updater {
             u.poll();
+        }
+        if self.widget_pos_save_at.is_some_and(|at| Instant::now() >= at) {
+            self.flush_prefs();
         }
         self.sync_subscription(minimized);
     }
@@ -1438,8 +1625,48 @@ impl shell::App for App {
         self.tray_state()
     }
 
+    fn compact(&self) -> Option<shell::CompactSpec> {
+        self.compact.then(|| self.compact_spec())
+    }
+
+    fn on_toggle_widget(&mut self) {
+        self.compact = !self.compact;
+        self.settings_open = false;
+    }
+
+    fn on_widget_moved(&mut self, pos: [i32; 2]) {
+        if self.prefs.widget_pos != Some(pos) {
+            self.prefs.widget_pos = Some(pos);
+            self.widget_pos_save_at = Some(Instant::now() + Duration::from_millis(500));
+        }
+    }
+
+    fn take_drag(&mut self) -> bool {
+        std::mem::take(&mut self.drag_requested)
+    }
+
+    fn widget_pos(&self) -> Option<[i32; 2]> {
+        self.prefs.widget_pos
+    }
+
+    fn flush_prefs(&mut self) {
+        if self.widget_pos_save_at.take().is_some() {
+            if let Err(e) = self.prefs.save() {
+                self.last_error = Some(e);
+            }
+        }
+    }
+
     fn ui(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
+        if self.compact {
+            self.widget_ui(ui);
+            if matches!(self.conn, Conn::Retry { .. }) {
+                ctx.request_repaint_after(Duration::from_millis(500));
+            }
+            self.sync_subscription(false);
+            return;
+        }
         let view = self.compute_view();
         egui::Panel::top("top").frame(egui::Frame::new().fill(pal().bg)).show(ui, |ui| {
             self.banner(ui);
@@ -1667,6 +1894,59 @@ mod tests {
         let st = app.tray_state();
         assert_eq!((st.balloons.len(), st.icon.is_none()), (1, true));
         assert!(st.balloons[0].0.contains("S b") && st.balloons[0].0.contains("95"));
+    }
+
+    #[test]
+    fn compact_widget_toggle_restore_and_subscription() {
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let mut app = App::new(std::sync::Arc::new(|| {}));
+        let (tx, sent) = std::sync::mpsc::channel();
+        (app.tx, app.rx, app.prefs, app.labels) =
+            (tx, std::sync::mpsc::channel().1, Prefs::default(), model::Labels::default());
+        app.set_sensors(vec![
+            desc("cpu.0.temp.package", SensorCategory::Cpu),
+            desc("gpu.0.temp.core", SensorCategory::Gpu),
+            desc("ram.0.load", SensorCategory::Memory),
+        ]);
+        app.conn = Conn::Connected;
+        frame(&ctx, &mut app, vec![]);
+        // Toolbar widget button (left of gear at x=954 in 980px viewport)
+        let entered = (14..36).step_by(4).any(|y| {
+            click(&ctx, &mut app, Pos2::new(918.0, y as f32), PointerButton::Primary);
+            app.compact
+        });
+        assert!(entered, "widget button must enter compact mode");
+        // Compact mode subscribes only to widget sensors (default CPU + GPU temps)
+        app.sync_subscription(false);
+        let sub = sent
+            .try_iter()
+            .filter_map(|m| if let ClientMessage::Subscribe { sensors, .. } = m { Some(sensors) } else { None })
+            .last();
+        assert_eq!(sub, Some(vec!["cpu.0.temp.package".to_string(), "gpu.0.temp.core".to_string()]));
+
+        // Render compact widget at its actual logical size and click the top-right restore (X) button
+        let spec = app.compact_spec();
+        let wframe = |ctx: &egui::Context, app: &mut App, events: Vec<Event>| {
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(spec.size[0] as f32, spec.size[1] as f32))),
+                events,
+                ..Default::default()
+            };
+            ctx.run_ui(input, |ui| shell::App::ui(app, ui)).textures_delta.clear();
+        };
+        wframe(&ctx, &mut app, vec![]);
+        let close_pos = Pos2::new(spec.size[0] as f32 - 20.0, 19.0);
+        let ev = |pressed| Event::PointerButton {
+            pos: close_pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
+        for events in [vec![Event::PointerMoved(close_pos)], vec![ev(true)], vec![ev(false)], vec![]] {
+            wframe(&ctx, &mut app, events);
+        }
+        assert!(!app.compact, "clicking widget X must restore normal mode");
     }
 
     #[test]

@@ -8,19 +8,22 @@ use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{CreateBitmap, DeleteObject};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Shell::{
-    Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_WARNING, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
+    Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_WARNING, NIM_ADD, NIM_DELETE, NIM_MODIFY,
+    NOTIFYICONDATAW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow,
-    GetCursorPos, GetSystemMetrics, GetWindowLongPtrW, LoadImageW, PostMessageW, RegisterClassW, RegisterWindowMessageW,
-    SetForegroundWindow, SetWindowLongPtrW, TrackPopupMenu, GWLP_USERDATA, HICON, ICONINFO, IMAGE_ICON, LR_DEFAULTCOLOR, MF_STRING,
-    SM_CXSMICON, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WNDCLASSW,
+    AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu,
+    DestroyWindow, GetCursorPos, GetSystemMetrics, GetWindowLongPtrW, LoadImageW, PostMessageW, RegisterClassW,
+    RegisterWindowMessageW, SetForegroundWindow, SetWindowLongPtrW, TrackPopupMenu, GWLP_USERDATA, HICON, ICONINFO,
+    IMAGE_ICON, LR_DEFAULTCOLOR, MF_STRING, SM_CXSMICON, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_LBUTTONUP, WM_NULL,
+    WM_RBUTTONUP, WNDCLASSW,
 };
 use winit::event_loop::EventLoopProxy;
 
 const CALLBACK: u32 = WM_APP + 1;
 const ID_OPEN: i32 = 1;
 const ID_EXIT: i32 = 2;
+const ID_WIDGET: i32 = 3;
 
 pub fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
@@ -170,14 +173,29 @@ impl Tray {
         unsafe {
             let hinst = GetModuleHandleW(null());
             let class = wide("HWAXTray");
-            let wc = WNDCLASSW { lpfnWndProc: Some(wndproc), hInstance: hinst, lpszClassName: class.as_ptr(), ..zeroed() };
+            let wc =
+                WNDCLASSW { lpfnWndProc: Some(wndproc), hInstance: hinst, lpszClassName: class.as_ptr(), ..zeroed() };
             RegisterClassW(&wc);
-            let hwnd = CreateWindowExW(0, class.as_ptr(), class.as_ptr(), 0, 0, 0, 0, 0, null_mut(), null_mut(), hinst, null());
+            let hwnd = CreateWindowExW(
+                0,
+                class.as_ptr(),
+                class.as_ptr(),
+                0,
+                0,
+                0,
+                0,
+                0,
+                null_mut(),
+                null_mut(),
+                hinst,
+                null(),
+            );
             if hwnd.is_null() {
                 return None;
             }
             let px = GetSystemMetrics(SM_CXSMICON);
-            let icon = LoadImageW(hinst, core::ptr::without_provenance::<u16>(1), IMAGE_ICON, px, px, LR_DEFAULTCOLOR) as HICON;
+            let icon = LoadImageW(hinst, core::ptr::without_provenance::<u16>(1), IMAGE_ICON, px, px, LR_DEFAULTCOLOR)
+                as HICON;
             let inner = Box::new(Inner {
                 proxy,
                 logo: icon,
@@ -257,6 +275,7 @@ fn menu(hwnd: HWND) -> Option<Ev> {
     let cmd = unsafe {
         let m = CreatePopupMenu();
         AppendMenuW(m, MF_STRING, ID_OPEN as usize, wide(crate::tr::tr().open_app).as_ptr());
+        AppendMenuW(m, MF_STRING, ID_WIDGET as usize, wide(crate::tr::tr().widget_tray).as_ptr());
         AppendMenuW(m, MF_STRING, ID_EXIT as usize, wide(crate::tr::tr().exit).as_ptr());
         let mut pt = POINT { x: 0, y: 0 };
         GetCursorPos(&mut pt);
@@ -268,11 +287,11 @@ fn menu(hwnd: HWND) -> Option<Ev> {
     };
     match cmd {
         ID_OPEN => Some(Ev::Show),
+        ID_WIDGET => Some(Ev::ToggleWidget),
         ID_EXIT => Some(Ev::Quit),
         _ => None,
     }
 }
-
 
 #[cfg(test)]
 mod tests {
