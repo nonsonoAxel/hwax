@@ -63,8 +63,12 @@ pub fn tr() -> &'static Tr {
 }
 
 /// Daemon (English) sensor-group names that appear in the fallback banner, in the order of `Tr::hidden`.
-const HIDDEN_KEYS: [&[&str]; 4] =
-    [&["CPU Temperatures"], &["CPU Package Power"], &["CPU Core Clocks & Power", "CPU Core Clocks (MSR)"], &["Motherboard Fans & Voltages"]];
+const HIDDEN_KEYS: [&[&str]; 4] = [
+    &["CPU Temperatures"],
+    &["CPU Package Power"],
+    &["CPU Core Clocks & Power", "CPU Core Clocks (MSR)"],
+    &["Motherboard Fans & Voltages"],
+];
 /// Daemon fallback reasons (prefix match, longest first), in the order of `Tr::reasons`.
 const REASON_KEYS: [&str; 7] = [
     "PawnIO disabled in settings (driver unloaded)",
@@ -166,6 +170,13 @@ pub struct Tr {
     pub pawnio_sub: &'static str,
     pub open_app: &'static str,
     pub exit: &'static str,
+    pub widget_tip: &'static str,
+    pub widget_tray: &'static str,
+    pub widget_restore: &'static str,
+    pub widget_add: &'static str,
+    pub widget_remove: &'static str,
+    pub widget_full: &'static str,
+    pub widget_empty: &'static str,
 }
 
 impl Tr {
@@ -276,6 +287,13 @@ pub static IT: Tr = Tr {
     pawnio_sub: "Spegnilo prima di giocare con anti-cheat come FACEIT: HWAX smette subito di usare il driver, ma Windows lo toglie dalla memoria solo al prossimo riavvio. Dopo il riavvio HWAX non lo carica più.",
     open_app: "Apri HWAX",
     exit: "Esci",
+    widget_tip: "Modalità widget (sempre in primo piano)",
+    widget_tray: "Mini widget",
+    widget_restore: "Ripristina finestra",
+    widget_add: "Mostra nel widget",
+    widget_remove: "Rimuovi dal widget",
+    widget_full: "Massimo 6 sensori nel widget",
+    widget_empty: "Clic destro su un sensore per aggiungerlo",
 };
 
 pub static EN: Tr = Tr {
@@ -376,6 +394,13 @@ pub static EN: Tr = Tr {
     pawnio_sub: "Turn it off before playing with anti-cheat software such as FACEIT: HWAX stops using the driver immediately, but Windows only unloads it from memory at the next restart. After the restart HWAX no longer loads it.",
     open_app: "Open HWAX",
     exit: "Exit",
+    widget_tip: "Mini widget mode (always on top)",
+    widget_tray: "Mini widget",
+    widget_restore: "Restore window",
+    widget_add: "Show in widget",
+    widget_remove: "Remove from widget",
+    widget_full: "Maximum 6 sensors in widget",
+    widget_empty: "Right-click a sensor to add it",
 };
 
 #[cfg(test)]
@@ -389,10 +414,25 @@ mod tests {
         }
         assert_eq!(Lang::ALL.map(|l| Lang::from_key(l.key())), Lang::ALL.map(Some));
         for t in [&IT, &EN] {
-            let fixed = [t.automatic, t.all, t.search_hint, t.settings, t.rec_start, t.reset_tip, t.usermode, t.install_tip, t.pawnio_sub, t.open_app, t.exit];
+            let fixed = [
+                t.automatic,
+                t.all,
+                t.search_hint,
+                t.settings,
+                t.rec_start,
+                t.reset_tip,
+                t.usermode,
+                t.install_tip,
+                t.pawnio_sub,
+                t.open_app,
+                t.exit,
+            ];
             let lists = t.columns.iter().chain(&t.hidden).chain(&t.reasons).chain(&t.themes).chain(&fixed);
             assert!(lists.clone().all(|s| !s.is_empty()) && lists.count() > 30);
-            assert!((t.update_available)("9.9.9").contains("9.9.9") && (t.balloon_body)("D", "T", "U").contains(['D', 'T', 'U']));
+            assert!(
+                (t.update_available)("9.9.9").contains("9.9.9")
+                    && (t.balloon_body)("D", "T", "U").contains(['D', 'T', 'U'])
+            );
             assert_eq!(t.reason("PawnIO driver not running"), t.reasons[6]);
             assert_eq!(t.hidden("CPU Core Clocks (MSR)"), t.hidden[2]);
         }

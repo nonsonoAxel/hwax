@@ -124,13 +124,19 @@ impl Labels {
         }
         let Some(path) = &self.path else { return Ok(()) };
         let json = serde_json::to_vec_pretty(&self.map).map_err(|e| e.to_string())?;
-        path.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| std::fs::write(path, json)).map_err(|e| (tr().save_labels)(&e.to_string()))
+        path.parent()
+            .map_or(Ok(()), std::fs::create_dir_all)
+            .and_then(|()| std::fs::write(path, json))
+            .map_err(|e| (tr().save_labels)(&e.to_string()))
     }
 }
 
+pub const MAX_WIDGET_SENSORS: usize = 6;
+
 /// UI preferences in `%APPDATA%\HWAX\ui.json` (`{"theme":"dark"|"light"|"system","close_to_tray":bool,"check_updates":bool,
-/// "notify_alerts":bool,"lang":"auto"|"it"|"en","tray_sensor":"<id>"|"","alerts":{"<id>":threshold}}`); missing/invalid keys → defaults (theme dark, flags on,
-/// `lang` auto, `tray_sensor` absent = automatic CPU temperature, `""` = plain logo, no alerts).
+/// "notify_alerts":bool,"lang":"auto"|"it"|"en","tray_sensor":"<id>"|"","alerts":{"<id>":threshold},"widget_sensors":["<id>"],"widget_pos":[x,y]}`);
+/// missing/invalid keys → defaults (theme dark, flags on, `lang` auto, `tray_sensor` absent = automatic CPU temperature,
+/// `""` = plain logo, no alerts, `widget_sensors` absent = automatic CPU + GPU temperature).
 pub struct Prefs {
     pub theme: ThemeChoice,
     pub close_to_tray: bool,
@@ -139,6 +145,8 @@ pub struct Prefs {
     pub lang: Lang,
     pub tray_sensor: Option<String>,
     pub alerts: BTreeMap<String, f64>,
+    pub widget_sensors: Option<Vec<String>>,
+    pub widget_pos: Option<[i32; 2]>,
     path: Option<PathBuf>,
 }
 
@@ -152,6 +160,8 @@ impl Default for Prefs {
             lang: Lang::default(),
             tray_sensor: None,
             alerts: BTreeMap::new(),
+            widget_sensors: None,
+            widget_pos: None,
             path: None,
         }
     }
@@ -184,6 +194,7 @@ impl Prefs {
             &serde_json::json!({
                 "theme": self.theme.key(), "close_to_tray": self.close_to_tray, "check_updates": self.check_updates,
                 "notify_alerts": self.notify_alerts, "lang": self.lang.key(), "tray_sensor": self.tray_sensor, "alerts": self.alerts,
+                "widget_sensors": self.widget_sensors, "widget_pos": self.widget_pos,
             }),
         )
         .map_err(|e| e.to_string())?;
@@ -206,7 +217,58 @@ fn parse(bytes: &[u8]) -> Prefs {
         .unwrap_or_default();
     let lang = v.get("lang").and_then(|l| Lang::from_key(l.as_str()?)).unwrap_or_default();
     let tray_sensor = v.get("tray_sensor").and_then(serde_json::Value::as_str).map(str::to_owned);
-    Prefs { theme, close_to_tray: flag("close_to_tray"), check_updates: flag("check_updates"), notify_alerts: flag("notify_alerts"), lang, tray_sensor, alerts, path: None }
+    let widget_sensors = v.get("widget_sensors").and_then(serde_json::Value::as_array).map(|arr| {
+        let mut out = Vec::new();
+        for item in arr {
+            if let Some(s) = item.as_str().filter(|s| !s.is_empty()) {
+                if !out.iter().any(|x| x == s) {
+                    out.push(s.to_owned());
+                    if out.len() == MAX_WIDGET_SENSORS {
+                        break;
+                    }
+                }
+            }
+        }
+        out
+    });
+    let widget_pos = v.get("widget_pos").and_then(serde_json::Value::as_array).and_then(|arr| {
+        if arr.len() != 2 {
+            return None;
+        }
+        let x = i32::try_from(arr[0].as_i64()?).ok()?;
+        let y = i32::try_from(arr[1].as_i64()?).ok()?;
+        Some([x, y])
+    });
+    Prefs {
+        theme,
+        close_to_tray: flag("close_to_tray"),
+        check_updates: flag("check_updates"),
+        notify_alerts: flag("notify_alerts"),
+        lang,
+        tray_sensor,
+        alerts,
+        widget_sensors,
+        widget_pos,
+        path: None,
+    }
+}
+
+/// Clamps `pos` so a `size` window stays inside the nearest monitor in `monitors` (`(origin, size)` in physical px).
+pub fn clamp_widget_pos(pos: [i32; 2], size: [u32; 2], monitors: &[([i32; 2], [u32; 2])]) -> [i32; 2] {
+    let mut best: Option<(i64, [i32; 2])> = None;
+    for &([mx, my], [mw, mh]) in monitors {
+        let max_x = mx.saturating_add(mw.saturating_sub(size[0]) as i32);
+        let max_y = my.saturating_add(mh.saturating_sub(size[1]) as i32);
+        let cx = pos[0].clamp(mx, max_x.max(mx));
+        let cy = pos[1].clamp(my, max_y.max(my));
+        let dx = i64::from(cx) - i64::from(pos[0]);
+        let dy = i64::from(cy) - i64::from(pos[1]);
+        let dist = dx * dx + dy * dy;
+        if best.is_none_or(|(d, _)| dist < d) {
+            best = Some((dist, [cx, cy]));
+        }
+    }
+    best.map_or(pos, |(_, p)| p)
 }
 
 pub const ALERT_COOLDOWN: Duration = Duration::from_secs(300);
@@ -367,7 +429,10 @@ mod tests {
             assert_eq!((d.theme, d.close_to_tray, d.check_updates), (ThemeChoice::Dark, true, true));
         }
         let l = parse(br#"{"theme":"light","close_to_tray":false,"notify_alerts":false,"tray_sensor":"","alerts":{"a":90,"b":"x"}}"#);
-        assert_eq!((l.theme, l.close_to_tray, l.check_updates, l.notify_alerts), (ThemeChoice::Light, false, true, false));
+        assert_eq!(
+            (l.theme, l.close_to_tray, l.check_updates, l.notify_alerts),
+            (ThemeChoice::Light, false, true, false)
+        );
         assert_eq!((l.tray_sensor.as_deref(), l.alerts.len(), l.alerts.get("a")), (Some(""), 1, Some(&90.0)));
         assert!(parse(b"{}").tray_sensor.is_none());
     }
@@ -377,12 +442,41 @@ mod tests {
         let t0 = Instant::now();
         let at = |s| t0 + Duration::from_secs(s);
         let mut a = AlertState::default();
-        let r: Vec<bool> = [(80.0, 0), (95.0, 1), (96.0, 2), (91.0, 3), (95.0, 4), (80.0, 5), (95.0, 6), (80.0, 400), (95.0, 401)]
-            .iter()
-            .map(|&(v, s)| a.update(v, 90.0, at(s)))
-            .collect();
+        let r: Vec<bool> =
+            [(80.0, 0), (95.0, 1), (96.0, 2), (91.0, 3), (95.0, 4), (80.0, 5), (95.0, 6), (80.0, 400), (95.0, 401)]
+                .iter()
+                .map(|&(v, s)| a.update(v, 90.0, at(s)))
+                .collect();
         assert_eq!(r, [false, true, false, false, false, false, false, false, true]);
         assert_eq!(parse_threshold(" 87,5 "), Some(87.5));
         assert_eq!((parse_threshold("x"), parse_threshold("inf")), (None, None));
+    }
+
+    #[test]
+    fn widget_prefs_roundtrip_and_clamp() {
+        let dir = std::env::temp_dir().join(format!("hwax-widget-prefs-{}", std::process::id()));
+        let p = Prefs {
+            path: Some(dir.join("ui.json")),
+            widget_sensors: Some(vec!["a".into(), "b".into()]),
+            widget_pos: Some([-120, 40]),
+            ..Prefs::default()
+        };
+        p.save().unwrap();
+        let loaded = parse(&std::fs::read(dir.join("ui.json")).unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(loaded.widget_sensors, Some(vec!["a".to_string(), "b".to_string()]));
+        assert_eq!(loaded.widget_pos, Some([-120, 40]));
+
+        let capped =
+            parse(br#"{"widget_sensors":["s1","s1","",2,"s2","s3","s4","s5","s6","s7"],"widget_pos":[10,20,30]}"#);
+        assert_eq!(capped.widget_sensors.as_ref().map(Vec::len), Some(MAX_WIDGET_SENSORS));
+        assert_eq!(capped.widget_pos, None);
+        let bad = parse(br#"{"widget_sensors":"x","widget_pos":"y"}"#);
+        assert_eq!((bad.widget_sensors, bad.widget_pos), (None, None));
+
+        let mons = [([0, 0], [1920, 1080]), ([1920, 0], [1920, 1080])];
+        assert_eq!(clamp_widget_pos([2000, 100], [240, 100], &mons), [2000, 100]);
+        assert_eq!(clamp_widget_pos([5000, -50], [240, 100], &mons), [3600, 0]);
+        assert_eq!(clamp_widget_pos([-300, 1200], [240, 100], &mons), [0, 980]);
     }
 }
