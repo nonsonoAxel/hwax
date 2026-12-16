@@ -18,7 +18,7 @@ use hwax_protocol::{
     ClientMessage, DaemonSettings, KernelStatus, SensorCategory, SensorDescriptor, SensorId, SensorUnit, ServerMessage,
     DEFAULT_INTERVAL_MS,
 };
-use model::{AlertState, Pill, Prefs, Stats, HISTORY_LEN};
+use model::{AlertState, AutoRecord, AutoRecordAction, Pill, Prefs, Stats, HISTORY_LEN, TOTAL_POWER_ID};
 use net::NetEvent;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
@@ -34,6 +34,8 @@ const SEARCH_W: f32 = 220.0;
 const GROUP_H: f32 = 32.0;
 const SERIES_MIN: usize = 4;
 const MAX_QUERY_CHARS: usize = 64;
+const STATS_MIN_W: f32 = 720.0;
+const STATS_SPARK_MIN_W: f32 = 870.0;
 
 struct Editing {
     key: String,
@@ -76,12 +78,16 @@ struct Sensor {
 enum Item {
     One(usize),
     /// Sensors whose names differ only by `#N` (e.g. per-thread load); collapsed by default.
-    Series { key: String, label: String, sensors: Vec<usize> },
+    Series {
+        key: String,
+        label: String,
+        sensors: Vec<usize>,
+    },
 }
 
 struct Group {
     key: String,
-    cat: SensorCategory,
+    cat: Option<SensorCategory>,
     device: String,
     items: Vec<Item>,
 }
@@ -128,6 +134,10 @@ struct App {
     updater: Option<update::Updater>,
     rec: Option<record::Recorder>,
     last_csv: Option<PathBuf>,
+    auto_rec: AutoRecord,
+    total_power_idx: Option<usize>,
+    power_components: Vec<usize>,
+    gpu_load_sensors: Vec<usize>,
     alert_state: HashMap<SensorId, AlertState>,
     balloons: Vec<(String, String)>,
     tray_idx: Option<usize>,
@@ -172,6 +182,10 @@ impl App {
             updater: None,
             rec: None,
             last_csv: None,
+            auto_rec: AutoRecord::default(),
+            total_power_idx: None,
+            power_components: Vec::new(),
+            gpu_load_sensors: Vec::new(),
             alert_state: HashMap::new(),
             balloons: Vec::new(),
             tray_idx: None,
@@ -205,7 +219,11 @@ impl App {
             None => ["cpu.0.temp.package", "cpu.0.temp.tctl"]
                 .iter()
                 .find_map(|id| self.index.get(*id).copied())
-                .or_else(|| self.sensors.iter().position(|s| s.d.category == SensorCategory::Cpu && s.d.unit == SensorUnit::Celsius)),
+                .or_else(|| {
+                    self.sensors
+                        .iter()
+                        .position(|s| s.d.category == SensorCategory::Cpu && s.d.unit == SensorUnit::Celsius)
+                }),
         };
     }
 
@@ -213,7 +231,11 @@ impl App {
         let icon = self.tray_idx.filter(|_| matches!(self.conn, Conn::Connected)).and_then(|i| {
             let s = &self.sensors[i];
             let n = s.stats.cur?.round().clamp(0.0, 999.0) as u32;
-            Some((n, self.level(i), format!("HWAX — {} {n} {}", self.display_name(i), model::format_parts(0.0, s.d.unit).1)))
+            Some((
+                n,
+                self.level(i),
+                format!("HWAX — {} {n} {}", self.display_name(i), model::format_parts(0.0, s.d.unit).1),
+            ))
         });
         TrayState { icon, balloons: std::mem::take(&mut self.balloons) }
     }
@@ -230,9 +252,11 @@ impl App {
         }
     }
 
-    fn check_alert(&mut self, id: &SensorId, i: usize, v: f64, now: Instant) {
-        let Some(&thr) = self.prefs.alerts.get(id).filter(|_| self.prefs.notify_alerts && v.is_finite()) else { return };
-        if self.alert_state.entry(id.clone()).or_default().update(v, thr, now) {
+    fn check_alert(&mut self, id: &str, i: usize, v: f64, now: Instant) {
+        let Some(&thr) = self.prefs.alerts.get(id).filter(|_| self.prefs.notify_alerts && v.is_finite()) else {
+            return;
+        };
+        if self.alert_state.entry(id.to_owned()).or_default().update(v, thr, now) {
             let s = &self.sensors[i];
             let (n, u) = model::format_parts(v, s.d.unit);
             let (t, _) = model::format_parts(thr, s.d.unit);
@@ -241,7 +265,22 @@ impl App {
         }
     }
 
+    fn start_recording(&mut self) -> bool {
+        match record::Recorder::start(self.sensors.iter().map(|s| &s.d)) {
+            Ok(r) => {
+                self.last_csv = None;
+                self.rec = Some(r);
+                true
+            }
+            Err(e) => {
+                self.last_error = Some(e);
+                false
+            }
+        }
+    }
+
     fn stop_recording(&mut self) {
+        self.auto_rec.reset();
         let Some(r) = self.rec.take() else { return };
         self.last_csv = Some(r.path.clone());
         if let Err(e) = r.finish() {
@@ -253,13 +292,7 @@ impl App {
         if self.rec.is_some() {
             return self.stop_recording();
         }
-        match record::Recorder::start(self.sensors.iter().map(|s| &s.d)) {
-            Ok(r) => {
-                self.last_csv = None;
-                self.rec = Some(r);
-            }
-            Err(e) => self.last_error = Some(e),
-        }
+        self.start_recording();
     }
 
     /// Resolves the theme choice to the palette + egui style; `System` is re-read every few seconds.
@@ -309,23 +342,69 @@ impl App {
                 self.kernel = Some(kernel_status);
             }
             ServerMessage::SensorsListResult { sensors } => self.set_sensors(sensors),
-            ServerMessage::Tick { values, .. } => {
-                if let Some(r) = &mut self.rec {
-                    if let Err(e) = r.row(&values) {
-                        self.last_error = Some((tr().rec_err)(&e.to_string()));
-                        self.stop_recording();
-                    }
-                }
+            ServerMessage::Tick { mut values, .. } => {
                 let now = Instant::now();
-                for (id, v) in values {
-                    let Some(&i) = self.index.get(&id) else { continue };
+                let mut power_tick = false;
+                let mut max_gpu_load: Option<f64> = None;
+                for (id, &v) in &values {
+                    let Some(&i) = self.index.get(id) else { continue };
                     self.sensors[i].stats.push(v);
-                    self.check_alert(&id, i, v, now);
+                    self.check_alert(id, i, v, now);
                     if self.sparkline && self.visible_mask.get(i).copied().unwrap_or(false) {
                         model::push_history(
                             self.history.entry(i).or_insert_with(|| VecDeque::with_capacity(HISTORY_LEN)),
                             v,
                         );
+                    }
+                    if v.is_finite() {
+                        if model::is_total_power_component(id, self.sensors[i].d.unit) {
+                            power_tick = true;
+                        }
+                        if model::is_gpu_core_load(id) {
+                            max_gpu_load = Some(max_gpu_load.map_or(v, |m| m.max(v)));
+                        }
+                    }
+                }
+                let total_power = if power_tick {
+                    self.total_power_idx.and_then(|tp| {
+                        let sum = model::compute_total_power(
+                            self.power_components.iter().map(|&ci| self.sensors[ci].stats.cur),
+                        )?;
+                        self.sensors[tp].stats.push(sum);
+                        self.check_alert(TOTAL_POWER_ID, tp, sum, now);
+                        if self.sparkline && self.visible_mask.get(tp).copied().unwrap_or(false) {
+                            model::push_history(
+                                self.history.entry(tp).or_insert_with(|| VecDeque::with_capacity(HISTORY_LEN)),
+                                sum,
+                            );
+                        }
+                        Some(sum)
+                    })
+                } else {
+                    None
+                };
+                if self.prefs.auto_record {
+                    if self.rec.is_some() && !self.auto_rec.is_active() {
+                        self.auto_rec.reset();
+                    } else {
+                        match self.auto_rec.update(max_gpu_load, now) {
+                            AutoRecordAction::Start => {
+                                if !self.start_recording() {
+                                    self.auto_rec.reset();
+                                }
+                            }
+                            AutoRecordAction::Stop => self.stop_recording(),
+                            AutoRecordAction::None => {}
+                        }
+                    }
+                }
+                if let Some(r) = &mut self.rec {
+                    if let Some(sum) = total_power {
+                        values.insert(TOTAL_POWER_ID.to_owned(), sum);
+                    }
+                    if let Err(e) = r.row(&values) {
+                        self.last_error = Some((tr().rec_err)(&e.to_string()));
+                        self.stop_recording();
                     }
                 }
             }
@@ -350,13 +429,50 @@ impl App {
         });
         self.groups.clear();
         self.index.clear();
-        for (i, d) in list.into_iter().enumerate() {
+        self.total_power_idx = None;
+        self.power_components.clear();
+        self.gpu_load_sensors.clear();
+        let power_max: f64 =
+            list.iter().filter(|d| model::is_total_power_component(&d.id, d.unit)).map(|d| d.max_expected).sum();
+        if list.iter().any(|d| model::is_total_power_component(&d.id, d.unit)) {
+            let t = tr();
+            let d = SensorDescriptor {
+                id: TOTAL_POWER_ID.into(),
+                device: t.system.into(),
+                name: t.total_power.into(),
+                category: SensorCategory::Motherboard,
+                unit: SensorUnit::Watt,
+                min_expected: 0.0,
+                max_expected: power_max.max(100.0),
+            };
+            self.groups.push(Group {
+                key: "Virtual|Power".into(),
+                cat: None,
+                device: t.power.into(),
+                items: vec![Item::One(0)],
+            });
+            self.index.insert(d.id.clone(), 0);
+            let stats = old.remove(&d.id).unwrap_or_default();
+            if let Some(h) = hist.remove(&d.id) {
+                self.history.insert(0, h);
+            }
+            self.sensors.push(Sensor { search: String::new(), d, stats });
+            self.total_power_idx = Some(0);
+        }
+        for d in list {
+            let i = self.sensors.len();
             let key = format!("{:?}|{}", d.category, d.device);
             if self.groups.last().is_none_or(|g| g.key != key) {
-                self.groups.push(Group { key, cat: d.category, device: d.device.clone(), items: Vec::new() });
+                self.groups.push(Group { key, cat: Some(d.category), device: d.device.clone(), items: Vec::new() });
             }
             if let Some(g) = self.groups.last_mut() {
                 g.items.push(Item::One(i));
+            }
+            if model::is_total_power_component(&d.id, d.unit) {
+                self.power_components.push(i);
+            }
+            if model::is_gpu_core_load(&d.id) {
+                self.gpu_load_sensors.push(i);
             }
             self.index.insert(d.id.clone(), i);
             let stats = old.remove(&d.id).unwrap_or_default();
@@ -401,17 +517,35 @@ impl App {
         self.compute_view();
     }
 
+    fn refresh_virtual_labels(&mut self) {
+        let t = tr();
+        if let Some(tp) = self.total_power_idx {
+            self.sensors[tp].d.device = t.system.into();
+            self.sensors[tp].d.name = t.total_power.into();
+        }
+        if let Some(g) = self.groups.iter_mut().find(|g| g.cat.is_none()) {
+            g.device = t.power.into();
+        }
+        self.refresh_search();
+    }
+
     fn refresh_search(&mut self) {
         for s in &mut self.sensors {
-            let dk = device_key(&format!("{:?}|{}", s.d.category, s.d.device));
-            let ls: Vec<&str> = [self.labels.get(&dk), self.labels.get(&sensor_key(&s.d.id))].into_iter().flatten().collect();
+            let gkey = if model::is_virtual_sensor(&s.d.id) {
+                "Virtual|Power".to_owned()
+            } else {
+                format!("{:?}|{}", s.d.category, s.d.device)
+            };
+            let dk = device_key(&gkey);
+            let ls: Vec<&str> =
+                [self.labels.get(&dk), self.labels.get(&sensor_key(&s.d.id))].into_iter().flatten().collect();
             s.search = model::search_key(&s.d, &ls);
         }
     }
 
     fn matches(&self, i: usize, q: &str) -> bool {
         let s = &self.sensors[i];
-        self.pill.matches(s.d.category) && (q.is_empty() || s.search.contains(q))
+        sensor_matches_pill(s, self.pill) && (q.is_empty() || s.search.contains(q))
     }
 
     /// Rows to draw; `visible` (= the subscription) excludes collapsed groups and series.
@@ -467,7 +601,8 @@ impl App {
     }
 
     /// Visible sensors (none when minimized) plus what background features need: every sensor while recording,
-    /// else the alert sensors (if notifications are on) and the tray-icon sensor.
+    /// else the alert sensors (if notifications are on), auto-record GPU load sensors, and the tray-icon sensor.
+    /// Virtual sensors expand to their real components and are never sent to the daemon.
     fn sync_subscription(&mut self, minimized: bool) {
         if !matches!(self.conn, Conn::Connected) || !self.list_ok {
             return;
@@ -480,13 +615,27 @@ impl App {
         } else {
             Vec::new()
         };
+        if self.prefs.auto_record {
+            extra.extend(&self.gpu_load_sensors);
+        }
         extra.extend(self.tray_idx);
         let mut have = vec![false; self.sensors.len()];
         want.iter().for_each(|&i| have[i] = true);
         want.extend(extra.into_iter().filter(|&i| !std::mem::replace(&mut have[i], true)));
-        let same = self.sent.as_ref().is_some_and(|s| {
-            s.len() == want.len() && s.iter().zip(&want).all(|(id, &i)| *id == self.sensors[i].d.id)
-        });
+        if let Some(tp) = self.total_power_idx {
+            if have[tp] {
+                for &ci in &self.power_components {
+                    if !std::mem::replace(&mut have[ci], true) {
+                        want.push(ci);
+                    }
+                }
+            }
+        }
+        want.retain(|&i| !model::is_virtual_sensor(&self.sensors[i].d.id));
+        let same = self
+            .sent
+            .as_ref()
+            .is_some_and(|s| s.len() == want.len() && s.iter().zip(&want).all(|(id, &i)| *id == self.sensors[i].d.id));
         if same {
             return;
         }
@@ -499,25 +648,32 @@ impl App {
 
     fn banner(&self, ui: &mut Ui) {
         let Some(KernelStatus::FallbackUserMode { reason, hidden_sensors }) = &self.kernel else { return };
-        egui::Frame::new()
-            .fill(pal().banner_bg)
-            .inner_margin(Margin::symmetric(14, 7))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    theme::warn_icon(ui, pal().warn);
-                    ui.label(RichText::new(tr().usermode).font(semibold(13.0)).color(pal().banner_title))
-                        .on_hover_text(tr().reason(reason));
-                    ui.label(RichText::new((tr().hidden_sensors)(&hidden_sensors.iter().map(|s| tr().hidden(s)).collect::<Vec<_>>().join(", "))).size(13.0).color(pal().banner_text))
-                        .on_hover_text(tr().reason(reason));
-                });
+        egui::Frame::new().fill(pal().banner_bg).inner_margin(Margin::symmetric(14, 7)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                theme::warn_icon(ui, pal().warn);
+                ui.label(RichText::new(tr().usermode).font(semibold(13.0)).color(pal().banner_title))
+                    .on_hover_text(tr().reason(reason));
+                ui.label(
+                    RichText::new((tr().hidden_sensors)(
+                        &hidden_sensors.iter().map(|s| tr().hidden(s)).collect::<Vec<_>>().join(", "),
+                    ))
+                    .size(13.0)
+                    .color(pal().banner_text),
+                )
+                .on_hover_text(tr().reason(reason));
             });
+        });
     }
 
     fn update_banner(&mut self, ui: &mut Ui) {
         let Some(u) = self.updater.as_mut().filter(|_| self.prefs.check_updates) else { return };
-        let Some((version, url, can_install)) = u.latest.as_ref().map(|r| (r.version.clone(), r.url.clone(), r.asset.is_some())) else { return };
+        let Some((version, url, can_install)) =
+            u.latest.as_ref().map(|r| (r.version.clone(), r.url.clone(), r.asset.is_some()))
+        else {
+            return;
+        };
         let (mut install, t) = (false, tr());
         egui::Frame::new().fill(pal().banner_bg).inner_margin(Margin::symmetric(14, 7)).show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -556,7 +712,12 @@ impl App {
         let q = self.query.trim().to_lowercase();
         let counts: Vec<usize> = Pill::ALL
             .iter()
-            .map(|p| self.sensors.iter().filter(|s| p.matches(s.d.category) && (q.is_empty() || s.search.contains(&q))).count())
+            .map(|&p| {
+                self.sensors
+                    .iter()
+                    .filter(|s| sensor_matches_pill(s, p) && (q.is_empty() || s.search.contains(&q)))
+                    .count()
+            })
             .collect();
         let avail = ui.available_width();
         // One row when everything fits (decided from last frame's widths), else search + controls, then pills.
@@ -570,37 +731,44 @@ impl App {
                 .char_limit(MAX_QUERY_CHARS)
                 .margin(Margin { left: 28, right: 8, top: 5, bottom: 5 });
             let r = ui.add(edit);
-            theme::search_icon(ui, r.rect.left_center() + vec2(14.0, -1.5), if r.has_focus() { pal().text } else { pal().text_faint });
+            theme::search_icon(
+                ui,
+                r.rect.left_center() + vec2(14.0, -1.5),
+                if r.has_focus() { pal().text } else { pal().text_faint },
+            );
             if one_row {
                 ui.add_space(6.0);
                 self.pills_w = self.pills(ui, &counts);
             }
-            self.tool_right = ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if theme::gear_button(ui, self.settings_open).on_hover_text(t.settings).clicked() {
-                    self.settings_open = !self.settings_open;
-                }
-                let rec_label = match &self.rec {
-                    Some(r) => RichText::new(format!("{}  {}", t.rec_stop, hms(r.since.elapsed().as_secs()))).color(pal().bad),
-                    None => RichText::new(t.rec_start),
-                };
-                let can_rec = self.rec.is_some() || (self.list_ok && !self.sensors.is_empty());
-                if ui.add_enabled(can_rec, egui::Button::new(rec_label)).on_hover_text(t.rec_tip).clicked() {
-                    self.toggle_recording();
-                }
-                if let Some(p) = self.last_csv.as_ref().filter(|_| self.rec.is_none()) {
-                    if ui.button(t.open_folder).on_hover_text(p.display().to_string()).clicked() {
-                        update::exec("explorer.exe", Some(&format!("/select,\"{}\"", p.display())));
+            self.tool_right = ui
+                .with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if theme::gear_button(ui, self.settings_open).on_hover_text(t.settings).clicked() {
+                        self.settings_open = !self.settings_open;
                     }
-                }
-                if ui.button(t.reset).on_hover_text(t.reset_tip).clicked() {
-                    self.sensors.iter_mut().for_each(|s| s.stats.reset());
-                }
-                ui.add_space(4.0);
-                if theme::switch(ui, &mut self.sparkline, "Sparkline").changed() && !self.sparkline {
-                    self.history = HashMap::new();
-                }
-                ui.min_rect().width()
-            }).inner;
+                    let rec_label = match &self.rec {
+                        Some(r) => RichText::new(format!("{}  {}", t.rec_stop, hms(r.since.elapsed().as_secs())))
+                            .color(pal().bad),
+                        None => RichText::new(t.rec_start),
+                    };
+                    let can_rec = self.rec.is_some() || (self.list_ok && !self.sensors.is_empty());
+                    if ui.add_enabled(can_rec, egui::Button::new(rec_label)).on_hover_text(t.rec_tip).clicked() {
+                        self.toggle_recording();
+                    }
+                    if let Some(p) = self.last_csv.as_ref().filter(|_| self.rec.is_none()) {
+                        if ui.button(t.open_folder).on_hover_text(p.display().to_string()).clicked() {
+                            update::exec("explorer.exe", Some(&format!("/select,\"{}\"", p.display())));
+                        }
+                    }
+                    if ui.button(t.reset).on_hover_text(t.reset_tip).clicked() {
+                        self.sensors.iter_mut().for_each(|s| s.stats.reset());
+                    }
+                    ui.add_space(4.0);
+                    if theme::switch(ui, &mut self.sparkline, "Sparkline").changed() && !self.sparkline {
+                        self.history = HashMap::new();
+                    }
+                    ui.min_rect().width()
+                })
+                .inner;
         });
         if !one_row {
             ui.add_space(6.0);
@@ -634,20 +802,23 @@ impl App {
     /// Modal "Impostazioni": Esc, click outside or × closes it.
     fn settings_modal(&mut self, ctx: &egui::Context) {
         let (p, t) = (theme::pal(), tr());
-        let frame = egui::Frame::popup(&ctx.global_style()).inner_margin(Margin::same(16));
+        let frame = egui::Frame::popup(&ctx.global_style()).inner_margin(Margin::same(14));
         let mut close = false;
         let resp = egui::Modal::new(egui::Id::unique("settings")).frame(frame).show(ctx, |ui| {
             ui.set_width(430.0);
+            ui.spacing_mut().item_spacing.y = 4.0;
             ui.horizontal(|ui| {
                 ui.label(RichText::new(t.settings).font(semibold(16.0)).color(p.text));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| close = theme::close_button(ui).clicked());
             });
-            ui.add_space(8.0);
+            ui.add_space(4.0);
             let sub = |t: &str| RichText::new(t).size(12.0).color(p.text_dim);
             ui.label(RichText::new(t.theme).font(semibold(13.5)).color(p.text));
             ui.horizontal(|ui| {
                 for choice in ThemeChoice::ALL {
-                    if theme::chip(ui, choice.label(), self.prefs.theme == choice).clicked() && self.prefs.theme != choice {
+                    if theme::chip(ui, choice.label(), self.prefs.theme == choice).clicked()
+                        && self.prefs.theme != choice
+                    {
                         if let Err(e) = self.prefs.set_theme(choice) {
                             self.last_error = Some(e);
                         }
@@ -658,10 +829,12 @@ impl App {
             ui.label(RichText::new(t.language).font(semibold(13.5)).color(p.text));
             ui.horizontal(|ui| {
                 for choice in Lang::ALL {
-                    if theme::chip(ui, choice.label(), self.prefs.lang == choice).clicked() && self.prefs.lang != choice {
+                    if theme::chip(ui, choice.label(), self.prefs.lang == choice).clicked() && self.prefs.lang != choice
+                    {
                         if let Err(e) = self.prefs.set_lang(choice) {
                             self.last_error = Some(e);
                         }
+                        self.refresh_virtual_labels();
                         ctx.request_repaint();
                     }
                 }
@@ -679,7 +852,7 @@ impl App {
                     Err(e) => self.last_error = Some((t.autostart_failed)(&e)),
                 }
             }
-            let mut flip = (false, false, false);
+            let mut flip = (false, false, false, false);
             ui.horizontal(|ui| {
                 flip.0 = theme::toggle(ui, self.prefs.close_to_tray, "", true).clicked();
                 ui.label(RichText::new(t.close_to_tray).font(semibold(13.5)).color(p.text));
@@ -695,6 +868,11 @@ impl App {
                 ui.label(RichText::new(t.notify_alerts).font(semibold(13.5)).color(p.text));
             });
             ui.label(sub(t.notify_alerts_sub));
+            ui.horizontal(|ui| {
+                flip.3 = theme::toggle(ui, self.prefs.auto_record, "", true).clicked();
+                ui.label(RichText::new(t.auto_record).font(semibold(13.5)).color(p.text));
+            });
+            ui.label(sub(t.auto_record_sub));
             let mut pick: Option<Option<String>> = None;
             ui.horizontal(|ui| {
                 ui.label(RichText::new(t.tray_value).font(semibold(13.5)).color(p.text));
@@ -712,7 +890,13 @@ impl App {
                             }
                         }
                         for s in &self.sensors {
-                            if ui.selectable_label(sel == Some(s.d.id.as_str()), format!("{} — {}", s.d.device, s.d.name)).clicked() {
+                            if ui
+                                .selectable_label(
+                                    sel == Some(s.d.id.as_str()),
+                                    format!("{} — {}", s.d.device, s.d.name),
+                                )
+                                .clicked()
+                            {
                                 pick = Some(Some(s.d.id.clone()));
                             }
                         }
@@ -727,12 +911,20 @@ impl App {
                     self.last_error = Some(e);
                 }
             }
-            if flip != (false, false, false) {
+            if flip != (false, false, false, false) {
                 self.prefs.close_to_tray ^= flip.0;
                 self.prefs.check_updates ^= flip.1;
                 self.prefs.notify_alerts ^= flip.2;
+                self.prefs.auto_record ^= flip.3;
                 if flip.1 {
                     self.updater.iter().for_each(|u| u.enable(self.prefs.check_updates));
+                }
+                if flip.3 && !self.prefs.auto_record {
+                    if self.auto_rec.is_active() {
+                        self.stop_recording();
+                    } else {
+                        self.auto_rec.reset();
+                    }
                 }
                 if let Err(e) = self.prefs.save() {
                     self.last_error = Some(e);
@@ -740,7 +932,13 @@ impl App {
             }
             ui.separator();
             let live = matches!(self.conn, Conn::Connected);
-            let note = if !live { Some(t.daemon_down) } else if self.daemon.is_none() { Some(t.loading) } else { None };
+            let note = if !live {
+                Some(t.daemon_down)
+            } else if self.daemon.is_none() {
+                Some(t.loading)
+            } else {
+                None
+            };
             let can = note.is_none() && !self.pending_settings;
             let cur = self.daemon.unwrap_or_default();
             let mut set = (None, None);
@@ -807,8 +1005,7 @@ impl App {
                 ui.label(small(format!("· daemon v{v}")));
             }
             let subscribed = self.sent.as_ref().map_or(0, Vec::len);
-            ui.label(small((t.sensors_read)(self.sensors.len(), subscribed)))
-                .on_hover_text(t.read_tip);
+            ui.label(small((t.sensors_read)(self.sensors.len(), subscribed))).on_hover_text(t.read_tip);
             if let Some(e) = &self.last_error {
                 ui.label(RichText::new(e).size(12.0).color(pal().bad));
             }
@@ -817,37 +1014,56 @@ impl App {
 
     fn table(&mut self, ui: &mut Ui, view: &[Row]) {
         let (spark, tx) = (self.sparkline, tr());
+        let show_stats = ui.available_width() >= if spark { STATS_SPARK_MIN_W } else { STATS_MIN_W };
         let mut tb = TableBuilder::new(ui)
+            .id_salt(("sensors", show_stats, spark))
             .striped(false)
             .resizable(true)
             .sense(Sense::click())
             .cell_layout(Layout::left_to_right(Align::Center))
             .column(Column::remainder().at_least(140.0).clip(true).resizable(false))
-            .columns(Column::initial(108.0).at_least(84.0), 4);
+            .columns(Column::initial(108.0).at_least(84.0), if show_stats { 4 } else { 1 });
         if spark {
             tb = tb.column(Column::initial(150.0).at_least(80.0));
         }
         // Name column takes the leftover width (shrinks with the window); value columns keep their resized widths.
         tb = tb.column(Column::exact(0.0).resizable(false));
-        let ncols = if spark { 6 } else { 5 };
+        let mut hdrs: Vec<(&'static str, bool)> = Vec::with_capacity(6);
+        hdrs.push((tx.columns[0], false));
+        hdrs.push((tx.columns[1], true));
+        if show_stats {
+            hdrs.push((tx.columns[2], true));
+            hdrs.push((tx.columns[3], true));
+            hdrs.push((tx.columns[4], true));
+        }
+        if spark {
+            hdrs.push((tx.columns[5], false));
+        }
+        let ncols = hdrs.len();
         let mut toggle_group: Option<String> = None;
         let mut toggle_series: Option<String> = None;
-        let (groups, sensors, history, labels, alerts) = (&self.groups, &self.sensors, &self.history, &self.labels, &self.prefs.alerts);
+        let (groups, sensors, history, labels, alerts) =
+            (&self.groups, &self.sensors, &self.history, &self.labels, &self.prefs.alerts);
         let mut editing = self.editing.take();
         let mut acts: Vec<LabelAction> = Vec::new();
         tb.header(28.0, |mut h| {
-            for (k, t) in tx.columns.into_iter().take(ncols).enumerate() {
+            for &(t, is_val) in &hdrs {
                 h.col(|ui| {
                     let text = RichText::new(t).size(11.0).color(pal().text_faint);
-                    if k == 0 || k == 5 {
+                    if !is_val {
                         ui.add_space(12.0);
                         ui.label(text);
                     } else {
-                        ui.scope_builder(egui::UiBuilder::new().max_rect(val_block(ui.max_rect())).layout(Layout::right_to_left(Align::Center)), |ui| {
-                            ui.spacing_mut().item_spacing.x = 4.0;
-                            ui.add_space(UNIT_W);
-                            ui.label(text);
-                        });
+                        ui.scope_builder(
+                            egui::UiBuilder::new()
+                                .max_rect(val_block(ui.max_rect()))
+                                .layout(Layout::right_to_left(Align::Center)),
+                            |ui| {
+                                ui.spacing_mut().item_spacing.x = 4.0;
+                                ui.add_space(UNIT_W);
+                                ui.label(text);
+                            },
+                        );
                     }
                 });
             }
@@ -859,7 +1075,8 @@ impl App {
                 match *row {
                     Row::Group { g, n, open } => {
                         let grp = &groups[g];
-                        let color = accent(Some(grp.cat));
+                        let color = accent(grp.cat);
+                        let badge = grp.cat.map_or(tx.system, model::category_label);
                         let dkey = device_key(&grp.key);
                         let label = labels.get(&dkey);
                         let is_edit = editing.as_ref().is_some_and(|e| e.key == dkey);
@@ -872,15 +1089,23 @@ impl App {
                                     if k > 0 {
                                         return;
                                     }
-                                    ui.painter().rect_filled(Rect::from_min_size(rect.min + vec2(4.0, 6.0), vec2(3.0, rect.height() - 12.0)), 2.0, color);
+                                    ui.painter().rect_filled(
+                                        Rect::from_min_size(rect.min + vec2(4.0, 6.0), vec2(3.0, rect.height() - 12.0)),
+                                        2.0,
+                                        color,
+                                    );
                                     ui.add_space(12.0);
                                     collapse_icon(ui, open);
-                                    ui.label(RichText::new(model::category_label(grp.cat).to_uppercase()).font(semibold(11.5)).color(color));
+                                    ui.label(RichText::new(badge.to_uppercase()).font(semibold(11.5)).color(color));
                                     if let Some(ed) = editing.as_mut().filter(|_| is_edit) {
                                         label_editor(ui, ed, "", &mut acts);
                                         return;
                                     }
-                                    ui.label(RichText::new(label.unwrap_or(&grp.device)).font(semibold(13.5)).color(pal().text));
+                                    ui.label(
+                                        RichText::new(label.unwrap_or(&grp.device))
+                                            .font(semibold(13.5))
+                                            .color(pal().text),
+                                    );
                                     ui.label(RichText::new(n.to_string()).size(11.5).color(pal().text_faint));
                                 });
                                 // Cells sense clicks via `TableBuilder::sense`; `Response::interact` here would
@@ -893,7 +1118,17 @@ impl App {
                                     if k == 0 {
                                         resp = resp.on_hover_text(name_hint(&grp.device, None, label.is_some()));
                                     }
-                                    resp.context_menu(|ui| label_menu(ui, &dkey, label.unwrap_or(&grp.device), &grp.device, label.is_some(), None, &mut acts));
+                                    resp.context_menu(|ui| {
+                                        label_menu(
+                                            ui,
+                                            &dkey,
+                                            label.unwrap_or(&grp.device),
+                                            &grp.device,
+                                            label.is_some(),
+                                            None,
+                                            &mut acts,
+                                        )
+                                    });
                                 }
                             }
                         });
@@ -932,7 +1167,11 @@ impl App {
                                 paint_stripe(ui, stripe);
                                 ui.add_space(if depth == 0 { 30.0 } else { 50.0 });
                                 if let Some(ed) = editing.as_mut().filter(|_| is_edit) {
-                                    let hint = if ed.key == akey { (tx.alert_hint)(model::format_parts(0.0, s.d.unit).1) } else { String::new() };
+                                    let hint = if ed.key == akey {
+                                        (tx.alert_hint)(model::format_parts(0.0, s.d.unit).1)
+                                    } else {
+                                        String::new()
+                                    };
                                     label_editor(ui, ed, &hint, &mut acts);
                                     return;
                                 }
@@ -941,7 +1180,8 @@ impl App {
                                 if let Some(t) = thr {
                                     let (n, u) = model::format_parts(t, s.d.unit);
                                     theme::dot(ui, pal().warn);
-                                    ui.label(RichText::new((tx.alert_chip)(&n, u)).size(11.5).color(pal().text_faint)).on_hover_text(tx.alert_tip);
+                                    ui.label(RichText::new((tx.alert_chip)(&n, u)).size(11.5).color(pal().text_faint))
+                                        .on_hover_text(tx.alert_tip);
                                 }
                             });
                             if !is_edit {
@@ -949,27 +1189,48 @@ impl App {
                                     acts.push(LabelAction::Start(skey.clone(), label.unwrap_or(&s.d.name).to_owned()));
                                 }
                                 let resp = resp.on_hover_text(name_hint(&s.d.name, Some(&s.d.id), label.is_some()));
-                                resp.context_menu(|ui| label_menu(ui, &skey, label.unwrap_or(&s.d.name), &s.d.name, label.is_some(), Some((&akey, thr)), &mut acts));
+                                resp.context_menu(|ui| {
+                                    label_menu(
+                                        ui,
+                                        &skey,
+                                        label.unwrap_or(&s.d.name),
+                                        &s.d.name,
+                                        label.is_some(),
+                                        Some((&akey, thr)),
+                                        &mut acts,
+                                    )
+                                });
                             }
                             r.col(|ui| {
                                 paint_stripe(ui, stripe);
                                 if s.d.unit == SensorUnit::Percent {
                                     if let Some(v) = s.stats.cur {
-                                        level_bar(ui, (v - s.d.min_expected) / (s.d.max_expected - s.d.min_expected), accent(Some(s.d.category)));
+                                        level_bar(
+                                            ui,
+                                            (v - s.d.min_expected) / (s.d.max_expected - s.d.min_expected),
+                                            accent(Some(s.d.category)),
+                                        );
                                     }
                                 }
                                 value_cell(ui, s.stats.cur, s.d.unit, true, value_color(s));
                             });
-                            for v in [s.stats.min(), s.stats.max(), s.stats.avg()] {
-                                r.col(|ui| {
-                                    paint_stripe(ui, stripe);
-                                    value_cell(ui, v, s.d.unit, false, pal().text_dim);
-                                });
+                            if show_stats {
+                                for v in [s.stats.min(), s.stats.max(), s.stats.avg()] {
+                                    r.col(|ui| {
+                                        paint_stripe(ui, stripe);
+                                        value_cell(ui, v, s.d.unit, false, pal().text_dim);
+                                    });
+                                }
                             }
                             if spark {
+                                let color = if model::is_virtual_sensor(&s.d.id) {
+                                    accent(None)
+                                } else {
+                                    accent(Some(s.d.category))
+                                };
                                 r.col(|ui| {
                                     paint_stripe(ui, stripe);
-                                    sparkline(ui, i, history.get(&i), accent(Some(s.d.category)));
+                                    sparkline(ui, i, history.get(&i), color);
                                 });
                             }
                             r.col(|ui| paint_stripe(ui, stripe));
@@ -1014,6 +1275,14 @@ impl App {
 const UNIT_W: f32 = 34.0;
 const VAL_W: f32 = 104.0;
 
+fn sensor_matches_pill(s: &Sensor, p: Pill) -> bool {
+    if model::is_virtual_sensor(&s.d.id) {
+        p == Pill::All
+    } else {
+        p.matches(s.d.category)
+    }
+}
+
 fn name_hint(original: &str, id: Option<&str>, renamed: bool) -> String {
     let t = tr();
     let mut s = if renamed { (t.original_name)(original) } else { original.to_owned() };
@@ -1025,7 +1294,15 @@ fn name_hint(original: &str, id: Option<&str>, renamed: bool) -> String {
 }
 
 /// `alert` = (editor key, current threshold) for sensor rows; devices have none.
-fn label_menu(ui: &mut Ui, key: &str, current: &str, original: &str, renamed: bool, alert: Option<(&str, Option<f64>)>, acts: &mut Vec<LabelAction>) {
+fn label_menu(
+    ui: &mut Ui,
+    key: &str,
+    current: &str,
+    original: &str,
+    renamed: bool,
+    alert: Option<(&str, Option<f64>)>,
+    acts: &mut Vec<LabelAction>,
+) {
     let t = tr();
     if ui.button(t.rename).clicked() {
         acts.push(LabelAction::Start(key.to_owned(), current.to_owned()));
@@ -1060,7 +1337,11 @@ fn label_editor(ui: &mut Ui, ed: &mut Editing, hint: &str, acts: &mut Vec<LabelA
         ed.focus = false;
     }
     if r.lost_focus() {
-        acts.push(if ui.input(|i| i.key_pressed(egui::Key::Escape)) { LabelAction::Cancel } else { LabelAction::Set(ed.key.clone(), ed.buf.clone()) });
+        acts.push(if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            LabelAction::Cancel
+        } else {
+            LabelAction::Set(ed.key.clone(), ed.buf.clone())
+        });
     }
 }
 
@@ -1163,25 +1444,31 @@ impl shell::App for App {
         egui::Panel::top("top").frame(egui::Frame::new().fill(pal().bg)).show(ui, |ui| {
             self.banner(ui);
             self.update_banner(ui);
-            egui::Frame::new().inner_margin(Margin { left: 12, right: 12, top: 10, bottom: 10 }).show(ui, |ui| self.toolbar(ui));
+            egui::Frame::new()
+                .inner_margin(Margin { left: 12, right: 12, top: 10, bottom: 10 })
+                .show(ui, |ui| self.toolbar(ui));
         });
         egui::Panel::bottom("status")
             .frame(egui::Frame::new().fill(pal().bg).inner_margin(Margin::symmetric(12, 5)))
             .show(ui, |ui| self.status_bar(ui));
-        egui::CentralPanel::default().frame(egui::Frame::new().fill(pal().bg).inner_margin(Margin::symmetric(8, 0))).show(ui, |ui| {
-            if self.sensors.is_empty() {
-                ui.centered_and_justified(|ui| {
-                    ui.label(RichText::new(if matches!(self.conn, Conn::Connected) {
-                        tr().waiting_list
-                    } else {
-                        tr().connecting_daemon
-                    })
-                    .color(pal().text_dim));
-                });
-            } else {
-                self.table(ui, &view);
-            }
-        });
+        egui::CentralPanel::default()
+            .frame(egui::Frame::new().fill(pal().bg).inner_margin(Margin::symmetric(8, 0)))
+            .show(ui, |ui| {
+                if self.sensors.is_empty() {
+                    ui.centered_and_justified(|ui| {
+                        ui.label(
+                            RichText::new(if matches!(self.conn, Conn::Connected) {
+                                tr().waiting_list
+                            } else {
+                                tr().connecting_daemon
+                            })
+                            .color(pal().text_dim),
+                        );
+                    });
+                } else {
+                    self.table(ui, &view);
+                }
+            });
         if self.settings_open {
             self.settings_modal(&ctx);
         }
@@ -1215,7 +1502,11 @@ mod tests {
     use egui::{Event, PointerButton, Pos2, RawInput};
 
     fn frame(ctx: &egui::Context, app: &mut App, events: Vec<Event>) {
-        let input = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(980.0, 680.0))), events, ..Default::default() };
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(980.0, 680.0))),
+            events,
+            ..Default::default()
+        };
         ctx.run_ui(input, |ui| shell::App::ui(app, ui)).textures_delta.clear();
     }
 
@@ -1244,11 +1535,15 @@ mod tests {
         theme::install(&ctx);
         let mut app = App::new(std::sync::Arc::new(|| {}));
         let (tx, sent) = std::sync::mpsc::channel();
-        (app.tx, app.rx, app.prefs, app.labels) = (tx, std::sync::mpsc::channel().1, Prefs::default(), model::Labels::default());
+        (app.tx, app.rx, app.prefs, app.labels) =
+            (tx, std::sync::mpsc::channel().1, Prefs::default(), model::Labels::default());
         app.sparkline = true;
         app.set_sensors(["a", "b", "c"].map(|i| desc(i, SensorCategory::Cpu)).to_vec());
         for v in [40.0, 50.0] {
-            app.on_message(ServerMessage::Tick { ts_ms: 0, values: [("a".to_string(), v), ("b".to_string(), v)].into() });
+            app.on_message(ServerMessage::Tick {
+                ts_ms: 0,
+                values: [("a".to_string(), v), ("b".to_string(), v)].into(),
+            });
         }
         app.sent = Some(vec![]);
         app.set_sensors(["c", "a", "d"].map(|i| desc(i, SensorCategory::Cpu)).to_vec());
@@ -1267,7 +1562,8 @@ mod tests {
             app.settings_open
         });
         assert!(open, "gear must open the settings modal");
-        let msg = |sent: &Receiver<ClientMessage>| sent.try_iter().find(|m| matches!(m, ClientMessage::SettingsSet { .. }));
+        let msg =
+            |sent: &Receiver<ClientMessage>| sent.try_iter().find(|m| matches!(m, ClientMessage::SettingsSet { .. }));
         let hit = |ctx: &egui::Context, app: &mut App, x: f32, from: i32, pred: &dyn Fn(&App) -> bool| {
             (from..640).step_by(3).find(|&y| {
                 if !app.settings_open {
@@ -1290,7 +1586,13 @@ mod tests {
         frame(&ctx, &mut app, vec![]);
         frame(&ctx, &mut app, vec![]);
         assert!(theme::is_light() && ctx.global_style().visuals.panel_fill == theme::LIGHT.bg);
-        let esc = Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() };
+        let esc = Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Default::default(),
+        };
         frame(&ctx, &mut app, vec![esc]);
         assert!(!app.settings_open, "Esc closes the modal");
     }
@@ -1345,11 +1647,14 @@ mod tests {
     fn hidden_window_keeps_alert_and_tray_sensors_subscribed() {
         let mut app = App::new(std::sync::Arc::new(|| {}));
         let (tx, sent) = std::sync::mpsc::channel();
-        (app.tx, app.rx, app.prefs, app.labels) = (tx, std::sync::mpsc::channel().1, Prefs::default(), model::Labels::default());
+        (app.tx, app.rx, app.prefs, app.labels) =
+            (tx, std::sync::mpsc::channel().1, Prefs::default(), model::Labels::default());
         app.set_sensors(["a", "b", "c"].map(|i| desc(i, SensorCategory::Gpu)).to_vec());
         app.conn = Conn::Connected;
         let last = |sent: &Receiver<ClientMessage>| {
-            sent.try_iter().filter_map(|m| if let ClientMessage::Subscribe { sensors, .. } = m { Some(sensors) } else { None }).last()
+            sent.try_iter()
+                .filter_map(|m| if let ClientMessage::Subscribe { sensors, .. } = m { Some(sensors) } else { None })
+                .last()
         };
         app.sync_subscription(true);
         assert_eq!(last(&sent), Some(vec![]));
@@ -1362,5 +1667,61 @@ mod tests {
         let st = app.tray_state();
         assert_eq!((st.balloons.len(), st.icon.is_none()), (1, true));
         assert!(st.balloons[0].0.contains("S b") && st.balloons[0].0.contains("95"));
+    }
+
+    #[test]
+    fn total_power_virtual_sensor_and_auto_record_subscription() {
+        let mut app = App::new(std::sync::Arc::new(|| {}));
+        let (tx, sent) = std::sync::mpsc::channel();
+        (app.tx, app.rx, app.prefs, app.labels) =
+            (tx, std::sync::mpsc::channel().1, Prefs::default(), model::Labels::default());
+        let mk = |id: &str, cat: SensorCategory, unit: SensorUnit| SensorDescriptor {
+            id: id.into(),
+            device: "Dev".into(),
+            name: id.into(),
+            category: cat,
+            unit,
+            min_expected: 0.0,
+            max_expected: 300.0,
+        };
+        app.set_sensors(vec![
+            mk("cpu.0.power.package", SensorCategory::Cpu, SensorUnit::Watt),
+            mk("gpu.0.power", SensorCategory::Gpu, SensorUnit::Watt),
+            mk("gpu.0.load.core", SensorCategory::Gpu, SensorUnit::Percent),
+        ]);
+        app.conn = Conn::Connected;
+        assert_eq!(app.total_power_idx, Some(0));
+        let last = |sent: &Receiver<ClientMessage>| {
+            sent.try_iter()
+                .filter_map(|m| if let ClientMessage::Subscribe { sensors, .. } = m { Some(sensors) } else { None })
+                .last()
+        };
+        // Visible: virtual sensor is never sent in Subscribe, its real components are.
+        app.sync_subscription(false);
+        let sub = last(&sent).expect("subscribe");
+        assert!(!sub.iter().any(|id| id == TOTAL_POWER_ID));
+        assert!(sub.contains(&"cpu.0.power.package".to_string()) && sub.contains(&"gpu.0.power".to_string()));
+        // Minimized with tray = ui.total_power and auto_record = true: subscribes to power components + gpu load, never ui.total_power.
+        app.prefs.tray_sensor = Some(TOTAL_POWER_ID.into());
+        app.prefs.auto_record = true;
+        app.refresh_tray();
+        app.sync_subscription(true);
+        let sub = last(&sent).expect("subscribe hidden");
+        assert!(!sub.iter().any(|id| id == TOTAL_POWER_ID));
+        assert!(sub.contains(&"cpu.0.power.package".to_string()));
+        assert!(sub.contains(&"gpu.0.power".to_string()));
+        assert!(sub.contains(&"gpu.0.load.core".to_string()));
+        // Tick updates virtual total power stats and tray state.
+        app.on_message(ServerMessage::Tick {
+            ts_ms: 0,
+            values: [("cpu.0.power.package".to_string(), 65.0), ("gpu.0.power".to_string(), 210.0)].into(),
+        });
+        let tp = &app.sensors[0];
+        assert_eq!(
+            (tp.stats.cur, tp.stats.min(), tp.stats.max(), tp.stats.avg()),
+            (Some(275.0), Some(275.0), Some(275.0), Some(275.0))
+        );
+        let st = app.tray_state();
+        assert_eq!(st.icon.as_ref().map(|(n, _, _)| *n), Some(275));
     }
 }

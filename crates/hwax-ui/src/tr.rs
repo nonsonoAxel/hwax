@@ -63,8 +63,12 @@ pub fn tr() -> &'static Tr {
 }
 
 /// Daemon (English) sensor-group names that appear in the fallback banner, in the order of `Tr::hidden`.
-const HIDDEN_KEYS: [&[&str]; 4] =
-    [&["CPU Temperatures"], &["CPU Package Power"], &["CPU Core Clocks & Power", "CPU Core Clocks (MSR)"], &["Motherboard Fans & Voltages"]];
+const HIDDEN_KEYS: [&[&str]; 4] = [
+    &["CPU Temperatures"],
+    &["CPU Package Power"],
+    &["CPU Core Clocks & Power", "CPU Core Clocks (MSR)"],
+    &["Motherboard Fans & Voltages"],
+];
 /// Daemon fallback reasons (prefix match, longest first), in the order of `Tr::reasons`.
 const REASON_KEYS: [&str; 7] = [
     "PawnIO disabled in settings (driver unloaded)",
@@ -79,6 +83,9 @@ const REASON_KEYS: [&str; 7] = [
 pub struct Tr {
     pub automatic: &'static str,
     pub all: &'static str,
+    pub system: &'static str,
+    pub power: &'static str,
+    pub total_power: &'static str,
     pub network: &'static str,
     pub motherboard: &'static str,
     pub search_hint: &'static str,
@@ -150,6 +157,8 @@ pub struct Tr {
     pub check_updates_sub: &'static str,
     pub notify_alerts: &'static str,
     pub notify_alerts_sub: &'static str,
+    pub auto_record: &'static str,
+    pub auto_record_sub: &'static str,
     pub autostart: &'static str,
     pub autostart_sub: &'static str,
     pub tray_value: &'static str,
@@ -181,6 +190,9 @@ impl Tr {
 pub static IT: Tr = Tr {
     automatic: "Automatica",
     all: "Tutti",
+    system: "Sistema",
+    power: "Potenza",
+    total_power: "Potenza totale (stimata)",
     network: "Rete",
     motherboard: "Scheda madre",
     search_hint: "Cerca sensore…",
@@ -260,6 +272,8 @@ pub static IT: Tr = Tr {
     check_updates_sub: "Cerca nuove versioni su GitHub all'avvio e ogni 24 ore. Non scarica né installa nulla da solo.",
     notify_alerts: "Notifiche avvisi",
     notify_alerts_sub: "Mostra una notifica di Windows quando un sensore supera la soglia impostata (clic destro su un sensore → Avvisami sopra…).",
+    auto_record: "Registra automaticamente le sessioni di gioco",
+    auto_record_sub: "Avvia il CSV con GPU ≥ 70% per 60 s e lo ferma sotto 30% per 120 s. Non ferma mai registrazioni manuali.",
     autostart: "Avvia con Windows",
     autostart_sub: "Apre HWAX nascosto vicino all'orologio quando accedi a Windows.",
     tray_value: "Valore nell'icona",
@@ -281,6 +295,9 @@ pub static IT: Tr = Tr {
 pub static EN: Tr = Tr {
     automatic: "Automatic",
     all: "All",
+    system: "System",
+    power: "Power",
+    total_power: "Total Power (estimated)",
     network: "Network",
     motherboard: "Motherboard",
     search_hint: "Search sensors…",
@@ -360,6 +377,8 @@ pub static EN: Tr = Tr {
     check_updates_sub: "Looks for new versions on GitHub at startup and every 24 hours. Never downloads or installs anything on its own.",
     notify_alerts: "Alert notifications",
     notify_alerts_sub: "Shows a Windows notification when a sensor exceeds its threshold (right-click a sensor → Alert above…).",
+    auto_record: "Record gaming sessions automatically",
+    auto_record_sub: "Starts CSV at GPU ≥ 70% for 60 s and stops below 30% for 120 s. Never stops manual recordings.",
     autostart: "Start with Windows",
     autostart_sub: "Opens HWAX hidden next to the clock when you sign in to Windows.",
     tray_value: "Value in the icon",
@@ -389,10 +408,30 @@ mod tests {
         }
         assert_eq!(Lang::ALL.map(|l| Lang::from_key(l.key())), Lang::ALL.map(Some));
         for t in [&IT, &EN] {
-            let fixed = [t.automatic, t.all, t.search_hint, t.settings, t.rec_start, t.reset_tip, t.usermode, t.install_tip, t.pawnio_sub, t.open_app, t.exit];
+            let fixed = [
+                t.automatic,
+                t.all,
+                t.system,
+                t.power,
+                t.total_power,
+                t.search_hint,
+                t.settings,
+                t.rec_start,
+                t.reset_tip,
+                t.auto_record,
+                t.auto_record_sub,
+                t.usermode,
+                t.install_tip,
+                t.pawnio_sub,
+                t.open_app,
+                t.exit,
+            ];
             let lists = t.columns.iter().chain(&t.hidden).chain(&t.reasons).chain(&t.themes).chain(&fixed);
             assert!(lists.clone().all(|s| !s.is_empty()) && lists.count() > 30);
-            assert!((t.update_available)("9.9.9").contains("9.9.9") && (t.balloon_body)("D", "T", "U").contains(['D', 'T', 'U']));
+            assert!(
+                (t.update_available)("9.9.9").contains("9.9.9")
+                    && (t.balloon_body)("D", "T", "U").contains(['D', 'T', 'U'])
+            );
             assert_eq!(t.reason("PawnIO driver not running"), t.reasons[6]);
             assert_eq!(t.hidden("CPU Core Clocks (MSR)"), t.hidden[2]);
         }

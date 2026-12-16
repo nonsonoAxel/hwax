@@ -132,13 +132,14 @@ impl Labels {
 }
 
 /// UI preferences in `%APPDATA%\HWAX\ui.json` (`{"theme":"dark"|"light"|"system","close_to_tray":bool,"check_updates":bool,
-/// "notify_alerts":bool,"lang":"auto"|"it"|"en","tray_sensor":"<id>"|"","alerts":{"<id>":threshold}}`); missing/invalid keys → defaults (theme dark, flags on,
-/// `lang` auto, `tray_sensor` absent = automatic CPU temperature, `""` = plain logo, no alerts).
+/// "notify_alerts":bool,"auto_record":bool,"lang":"auto"|"it"|"en","tray_sensor":"<id>"|"","alerts":{"<id>":threshold}}`); missing/invalid keys → defaults (theme dark, flags on
+/// except `auto_record` off, `lang` auto, `tray_sensor` absent = automatic CPU temperature, `""` = plain logo, no alerts).
 pub struct Prefs {
     pub theme: ThemeChoice,
     pub close_to_tray: bool,
     pub check_updates: bool,
     pub notify_alerts: bool,
+    pub auto_record: bool,
     pub lang: Lang,
     pub tray_sensor: Option<String>,
     pub alerts: BTreeMap<String, f64>,
@@ -152,6 +153,7 @@ impl Default for Prefs {
             close_to_tray: true,
             check_updates: true,
             notify_alerts: true,
+            auto_record: false,
             lang: Lang::default(),
             tray_sensor: None,
             alerts: BTreeMap::new(),
@@ -183,12 +185,11 @@ impl Prefs {
     pub fn save(&self) -> Result<(), String> {
         let Some(path) = &self.path else { return Ok(()) };
         let tmp = path.with_extension("json.tmp");
-        let json = serde_json::to_vec_pretty(
-            &serde_json::json!({
-                "theme": self.theme.key(), "close_to_tray": self.close_to_tray, "check_updates": self.check_updates,
-                "notify_alerts": self.notify_alerts, "lang": self.lang.key(), "tray_sensor": self.tray_sensor, "alerts": self.alerts,
-            }),
-        )
+        let json = serde_json::to_vec_pretty(&serde_json::json!({
+            "theme": self.theme.key(), "close_to_tray": self.close_to_tray, "check_updates": self.check_updates,
+            "notify_alerts": self.notify_alerts, "auto_record": self.auto_record, "lang": self.lang.key(),
+            "tray_sensor": self.tray_sensor, "alerts": self.alerts,
+        }))
         .map_err(|e| e.to_string())?;
         path.parent()
             .map_or(Ok(()), std::fs::create_dir_all)
@@ -200,7 +201,7 @@ impl Prefs {
 
 fn parse(bytes: &[u8]) -> Prefs {
     let v = serde_json::from_slice::<serde_json::Value>(bytes).unwrap_or_default();
-    let flag = |k| v.get(k).and_then(serde_json::Value::as_bool).unwrap_or(true);
+    let flag = |k, def| v.get(k).and_then(serde_json::Value::as_bool).unwrap_or(def);
     let theme = v.get("theme").and_then(|t| ThemeChoice::from_key(t.as_str()?)).unwrap_or_default();
     let alerts = v
         .get("alerts")
@@ -211,9 +212,10 @@ fn parse(bytes: &[u8]) -> Prefs {
     let tray_sensor = v.get("tray_sensor").and_then(serde_json::Value::as_str).map(str::to_owned);
     Prefs {
         theme,
-        close_to_tray: flag("close_to_tray"),
-        check_updates: flag("check_updates"),
-        notify_alerts: flag("notify_alerts"),
+        close_to_tray: flag("close_to_tray", true),
+        check_updates: flag("check_updates", true),
+        notify_alerts: flag("notify_alerts", true),
+        auto_record: flag("auto_record", false),
         lang,
         tray_sensor,
         alerts,
@@ -334,6 +336,106 @@ pub fn push_history(buf: &mut VecDeque<f64>, v: f64) {
     buf.push_back(v);
 }
 
+/// Virtual sensor id for estimated total power (never sent to the daemon).
+pub const TOTAL_POWER_ID: &str = "ui.total_power";
+
+pub fn is_virtual_sensor(id: &str) -> bool {
+    id.starts_with("ui.")
+}
+
+/// True for CPU package power (`cpu.0.power.package`) and GPU board power (`gpu.{i}.power`) in Watts.
+pub fn is_total_power_component(id: &str, unit: SensorUnit) -> bool {
+    if unit != SensorUnit::Watt {
+        return false;
+    }
+    if id == "cpu.0.power.package" {
+        return true;
+    }
+    id.strip_prefix("gpu.")
+        .and_then(|s| s.strip_suffix(".power"))
+        .is_some_and(|i| !i.is_empty() && i.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Sums finite component power readings; `None` if no component has a finite reading yet.
+pub fn compute_total_power(values: impl IntoIterator<Item = Option<f64>>) -> Option<f64> {
+    let (mut sum, mut any) = (0.0, false);
+    for v in values.into_iter().flatten() {
+        if v.is_finite() {
+            sum += v;
+            any = true;
+        }
+    }
+    any.then_some(sum)
+}
+
+/// True for GPU core load sensors (`gpu.{i}.load.core`).
+pub fn is_gpu_core_load(id: &str) -> bool {
+    id.strip_prefix("gpu.")
+        .and_then(|s| s.strip_suffix(".load.core"))
+        .is_some_and(|i| !i.is_empty() && i.bytes().all(|b| b.is_ascii_digit()))
+}
+
+pub const AUTO_REC_START_PCT: f64 = 70.0;
+pub const AUTO_REC_STOP_PCT: f64 = 30.0;
+pub const AUTO_REC_START_DUR: Duration = Duration::from_secs(60);
+pub const AUTO_REC_STOP_DUR: Duration = Duration::from_secs(120);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AutoRecordAction {
+    None,
+    Start,
+    Stop,
+}
+
+/// Hysteresis state machine for automatic gaming-session CSV recording:
+/// starts when max GPU core load stays >= 70% for 60 s, stops when it stays < 30% for 120 s.
+#[derive(Debug, Default)]
+pub struct AutoRecord {
+    active: bool,
+    high_since: Option<Instant>,
+    low_since: Option<Instant>,
+}
+
+impl AutoRecord {
+    pub fn is_active(&self) -> bool {
+        self.active
+    }
+
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    pub fn update(&mut self, max_gpu_load: Option<f64>, now: Instant) -> AutoRecordAction {
+        let Some(load) = max_gpu_load.filter(|v| v.is_finite()) else { return AutoRecordAction::None };
+        if !self.active {
+            self.low_since = None;
+            if load >= AUTO_REC_START_PCT {
+                let since = *self.high_since.get_or_insert(now);
+                if now.duration_since(since) >= AUTO_REC_START_DUR {
+                    self.active = true;
+                    self.high_since = None;
+                    return AutoRecordAction::Start;
+                }
+            } else {
+                self.high_since = None;
+            }
+        } else {
+            self.high_since = None;
+            if load < AUTO_REC_STOP_PCT {
+                let since = *self.low_since.get_or_insert(now);
+                if now.duration_since(since) >= AUTO_REC_STOP_DUR {
+                    self.active = false;
+                    self.low_since = None;
+                    return AutoRecordAction::Stop;
+                }
+            } else {
+                self.low_since = None;
+            }
+        }
+        AutoRecordAction::None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -376,14 +478,17 @@ mod tests {
         assert_eq!(parse(&std::fs::read(dir.join("ui.json")).unwrap()).theme, ThemeChoice::System);
         assert!(!dir.join("ui.json.tmp").exists());
         let _ = std::fs::remove_dir_all(&dir);
-        for bad in [&b""[..], b"{", b"[]", br#"{"theme":"neon"}"#, br#"{"theme":3}"#] {
+        for bad in [&b""[..], b"{", b"[]", br#"{"theme":"neon"}"#, br#"{"theme":3,"auto_record":"yes"}"#] {
             let d = parse(bad);
-            assert_eq!((d.theme, d.close_to_tray, d.check_updates), (ThemeChoice::Dark, true, true));
+            assert_eq!(
+                (d.theme, d.close_to_tray, d.check_updates, d.auto_record),
+                (ThemeChoice::Dark, true, true, false)
+            );
         }
-        let l = parse(br#"{"theme":"light","close_to_tray":false,"notify_alerts":false,"tray_sensor":"","alerts":{"a":90,"b":"x"}}"#);
+        let l = parse(br#"{"theme":"light","close_to_tray":false,"notify_alerts":false,"auto_record":true,"tray_sensor":"","alerts":{"a":90,"b":"x"}}"#);
         assert_eq!(
-            (l.theme, l.close_to_tray, l.check_updates, l.notify_alerts),
-            (ThemeChoice::Light, false, true, false)
+            (l.theme, l.close_to_tray, l.check_updates, l.notify_alerts, l.auto_record),
+            (ThemeChoice::Light, false, true, false, true)
         );
         assert_eq!((l.tray_sensor.as_deref(), l.alerts.len(), l.alerts.get("a")), (Some(""), 1, Some(&90.0)));
         assert!(parse(b"{}").tray_sensor.is_none());
@@ -402,5 +507,50 @@ mod tests {
         assert_eq!(r, [false, true, false, false, false, false, false, false, true]);
         assert_eq!(parse_threshold(" 87,5 "), Some(87.5));
         assert_eq!((parse_threshold("x"), parse_threshold("inf")), (None, None));
+    }
+
+    #[test]
+    fn total_power_components_and_sum() {
+        assert!(is_virtual_sensor(TOTAL_POWER_ID));
+        assert!(!is_virtual_sensor("cpu.0.power.package"));
+        assert!(is_total_power_component("cpu.0.power.package", SensorUnit::Watt));
+        assert!(is_total_power_component("gpu.0.power", SensorUnit::Watt));
+        assert!(is_total_power_component("gpu.12.power", SensorUnit::Watt));
+        assert!(!is_total_power_component("cpu.0.power.package", SensorUnit::Celsius));
+        assert!(!is_total_power_component("gpu.0.power.limit", SensorUnit::Watt));
+        assert!(!is_total_power_component("gpu.x.power", SensorUnit::Watt));
+        assert_eq!(compute_total_power([None, Some(f64::NAN), Some(f64::INFINITY)]), None);
+        assert_eq!(compute_total_power([Some(65.5), Some(210.25), None]), Some(275.75));
+        assert_eq!(compute_total_power([Some(42.0), Some(f64::NAN)]), Some(42.0));
+    }
+
+    #[test]
+    fn auto_record_hysteresis() {
+        assert!(is_gpu_core_load("gpu.0.load.core") && is_gpu_core_load("gpu.1.load.core"));
+        assert!(!is_gpu_core_load("gpu.0.load.memory") && !is_gpu_core_load("gpu.x.load.core"));
+        let t0 = Instant::now();
+        let at = |s| t0 + Duration::from_secs(s);
+        let mut ar = AutoRecord::default();
+        // High for 59 s then dips below 70%: must not start.
+        assert_eq!(ar.update(Some(75.0), at(0)), AutoRecordAction::None);
+        assert_eq!(ar.update(Some(80.0), at(59)), AutoRecordAction::None);
+        assert_eq!(ar.update(Some(69.9), at(60)), AutoRecordAction::None);
+        assert!(!ar.is_active());
+        // High for 60 s continuously -> Start.
+        assert_eq!(ar.update(Some(70.0), at(61)), AutoRecordAction::None);
+        assert_eq!(ar.update(Some(f64::NAN), at(90)), AutoRecordAction::None);
+        assert_eq!(ar.update(Some(90.0), at(120)), AutoRecordAction::None);
+        assert_eq!(ar.update(Some(90.0), at(121)), AutoRecordAction::Start);
+        assert!(ar.is_active());
+        // Deadband [30, 70) and short dips < 30% must not stop.
+        assert_eq!(ar.update(Some(45.0), at(200)), AutoRecordAction::None);
+        assert_eq!(ar.update(Some(20.0), at(201)), AutoRecordAction::None);
+        assert_eq!(ar.update(Some(25.0), at(320)), AutoRecordAction::None);
+        assert_eq!(ar.update(Some(30.0), at(321)), AutoRecordAction::None);
+        // Below 30% for 120 s continuously -> Stop.
+        assert_eq!(ar.update(Some(10.0), at(322)), AutoRecordAction::None);
+        assert_eq!(ar.update(Some(10.0), at(441)), AutoRecordAction::None);
+        assert_eq!(ar.update(Some(10.0), at(442)), AutoRecordAction::Stop);
+        assert!(!ar.is_active());
     }
 }
