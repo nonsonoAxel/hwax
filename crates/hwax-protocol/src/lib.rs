@@ -42,6 +42,8 @@ pub enum SensorUnit {
     Gigabyte,
     Kbps,
     Mbps,
+    Hour,
+    Count,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -161,7 +163,10 @@ mod tests {
         assert_eq!(to_value(&m), json!({"op":"settings","external_access":false,"pawnio_enabled":true}));
         let c: ClientMessage = serde_json::from_str(r#"{"op":"settings.set","pawnio_enabled":false}"#).unwrap();
         assert_eq!(c, ClientMessage::SettingsSet { external_access: None, pawnio_enabled: Some(false) });
-        assert_eq!(serde_json::from_str::<ClientMessage>(r#"{"op":"settings.get"}"#).unwrap(), ClientMessage::SettingsGet);
+        assert_eq!(
+            serde_json::from_str::<ClientMessage>(r#"{"op":"settings.get"}"#).unwrap(),
+            ClientMessage::SettingsGet
+        );
         assert_eq!(serde_json::from_str::<DaemonSettings>("{}").unwrap(), DaemonSettings::default());
         assert_eq!(serde_json::to_value(ErrorCode::AccessDisabled).unwrap(), json!("ACCESS_DISABLED"));
     }

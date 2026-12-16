@@ -19,6 +19,8 @@ test("formatValue", () => {
   assert.equal(formatValue(300, "Kbps"), "300 KB/s");
   assert.equal(formatValue(2048, "Kbps"), "2.0 MB/s");
   assert.equal(formatValue(3.14, "Mbps"), "3.1 MB/s");
+  assert.equal(formatValue(1234.4, "Hour"), "1234 h");
+  assert.equal(formatValue(5, "Count"), "5");
   assert.equal(formatValue(undefined, "Percent"), "—");
 });
 
