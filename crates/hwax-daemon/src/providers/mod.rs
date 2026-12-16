@@ -1,4 +1,5 @@
 mod cpu;
+mod dimm;
 #[cfg(not(feature = "nvml"))]
 mod gpu;
 mod memory;
@@ -15,7 +16,7 @@ use crate::provider::HardwareProvider;
 pub use pawnio::{kernel_status, set_disabled as pawnio_disabled};
 
 /// Providers that need the PawnIO driver (removed together when the user disables it).
-pub const PAWNIO_PROVIDERS: [&str; 2] = [pawnio::NAME, superio::NAME];
+pub const PAWNIO_PROVIDERS: [&str; 3] = [pawnio::NAME, superio::NAME, dimm::NAME];
 use hwax_protocol::{SensorCategory, SensorDescriptor, SensorUnit};
 
 pub const MIB: f64 = 1024.0 * 1024.0;
@@ -25,6 +26,7 @@ pub fn pawnio(name: &str) -> Option<Box<dyn HardwareProvider>> {
     match name {
         pawnio::NAME => Some(Box::<pawnio::PawnCpu>::default()),
         superio::NAME => Some(Box::<superio::SuperIo>::default()),
+        dimm::NAME => Some(Box::<dimm::Dimm>::default()),
         _ => None,
     }
 }

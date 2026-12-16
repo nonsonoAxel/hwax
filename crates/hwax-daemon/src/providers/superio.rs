@@ -25,24 +25,27 @@ const EC_DATA: u64 = 6;
 const EC_PAGE_FREE: u64 = 0xFF;
 const NUVOTON_VENDOR: u16 = 0x5CA3;
 
-/// Mutex shared by HWiNFO, LibreHardwareMonitor, etc. to serialise Super I/O access.
-struct IsaLock(HANDLE);
+/// Named mutexes shared by HWiNFO, LibreHardwareMonitor, etc. to serialise Super I/O (ISA) and SMBus access.
+pub(super) struct IsaLock(HANDLE);
+
+pub(super) const ISA_MUTEX: &str = r"Global\Access_ISABUS.HTP.Method";
+pub(super) const SMBUS_MUTEX: &str = r"Global\Access_SMBUS.HTP.Method";
 
 impl IsaLock {
-    fn new() -> Option<Self> {
+    pub(super) fn new(name: &str) -> Option<Self> {
         let mut sd = std::ptr::null_mut();
         // Everyone may wait on and release it (other monitoring tools must keep working when we create it first), not change its DACL.
         let sddl = super::wide("D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x00100001;;;WD)");
         let ok = unsafe { ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.as_ptr(), SDDL_REVISION_1, &mut sd, std::ptr::null_mut()) };
         let sa = SECURITY_ATTRIBUTES { nLength: size_of::<SECURITY_ATTRIBUTES>() as u32, lpSecurityDescriptor: sd, bInheritHandle: 0 };
-        let name = super::wide(r"Global\Access_ISABUS.HTP.Method");
+        let name = super::wide(name);
         let h = unsafe { CreateMutexW(if ok != 0 { &sa } else { std::ptr::null() }, 0, name.as_ptr()) };
         if ok != 0 {
             unsafe { LocalFree(sd) };
         }
         (!h.is_null()).then_some(IsaLock(h))
     }
-    fn hold(&self) -> Option<IsaGuard<'_>> {
+    pub(super) fn hold(&self) -> Option<IsaGuard<'_>> {
         matches!(unsafe { WaitForSingleObject(self.0, 100) }, WAIT_OBJECT_0 | WAIT_ABANDONED).then_some(IsaGuard(self))
     }
 }
@@ -53,7 +56,7 @@ impl Drop for IsaLock {
     }
 }
 
-struct IsaGuard<'a>(&'a IsaLock);
+pub(super) struct IsaGuard<'a>(&'a IsaLock);
 
 impl Drop for IsaGuard<'_> {
     fn drop(&mut self) {
@@ -486,7 +489,7 @@ impl HardwareProvider for SuperIo {
     }
 
     fn probe(&mut self) -> Result<Vec<SensorDescriptor>> {
-        let lock = IsaLock::new().ok_or_else(|| anyhow::anyhow!("ISA bus mutex unavailable"))?;
+        let lock = IsaLock::new(ISA_MUTEX).ok_or_else(|| anyhow::anyhow!("ISA bus mutex unavailable"))?;
         let lpc = Lpc::new(Lib::load()?.open_module(LPC_MODULE)?);
         let board = super::reg_sz(r"HARDWARE\DESCRIPTION\System\BIOS", "BaseBoardProduct").unwrap_or_else(|| "Motherboard".into());
         let (chips, out, regs) = {

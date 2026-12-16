@@ -41,7 +41,7 @@ const INTEL_THERM_STATUS: u64 = 0x19C;
 const CORE_PREFIX: &str = "cpu.0.core";
 
 fn fallback(reason: String) -> KernelStatus {
-    let hidden = ["CPU Temperatures", "CPU Package Power", "CPU Core Clocks & Power", "Motherboard Fans & Voltages"];
+    let hidden = ["CPU Temperatures", "CPU Package Power", "CPU Core Clocks & Power", "Motherboard Fans & Voltages", "RAM Temperatures"];
     KernelStatus::FallbackUserMode { reason, hidden_sensors: hidden.map(String::from).to_vec() }
 }
 
