@@ -1,7 +1,7 @@
 //! Vendor-agnostic GPU sensors via the WDDM kernel thunks (D3DKMT*, gdi32): the same source as Task Manager.
 //! ~0 MB vs ~21 MB private for NVML, which maps the whole NVIDIA user-mode driver and never releases it.
-//! NVIDIA board power in watts comes from NVAPI (see nvapi.rs), matched to the adapter by PCI bus.
-use super::nvapi::BoardPower;
+//! NVIDIA board power and thermal sensors come from NVAPI (see nvapi.rs), matched to the adapter by PCI bus.
+use super::nvapi::NvGpu;
 use super::{desc, from_wide, MIB};
 use crate::provider::{HardwareProvider, Readings};
 use anyhow::Result;
@@ -23,7 +23,7 @@ struct Gpu {
     core_node: Option<u32>,
     vram_segs: Vec<u32>,
     last_busy: Option<(Instant, Vec<i64>)>,
-    power: Option<BoardPower>,
+    nv: Option<NvGpu>,
 }
 
 #[derive(Default)]
@@ -85,14 +85,12 @@ fn busy_times(g: &Gpu) -> Vec<i64> {
 }
 
 fn vram(g: &Gpu) -> (f64, f64) {
-    g.vram_segs.iter().fold((0.0, 0.0), |(used, total), &s| {
-        match stats(g.luid, D3DKMT_QUERYSTATISTICS_SEGMENT, s) {
-            Some(r) => {
-                let si = unsafe { r.SegmentInformation };
-                (used + si.BytesResident as f64 / MIB, total + si.CommitLimit as f64 / MIB)
-            }
-            None => (used, total),
+    g.vram_segs.iter().fold((0.0, 0.0), |(used, total), &s| match stats(g.luid, D3DKMT_QUERYSTATISTICS_SEGMENT, s) {
+        Some(r) => {
+            let si = unsafe { r.SegmentInformation };
+            (used + si.BytesResident as f64 / MIB, total + si.CommitLimit as f64 / MIB)
         }
+        None => (used, total),
     })
 }
 
@@ -114,7 +112,7 @@ impl HardwareProvider for GpuKmt {
         list.truncate((e.NumAdapters as usize).min(list.len()));
         let mut out = Vec::new();
         let mut seen_bus = Vec::new();
-        let mut boards = BoardPower::probe();
+        let mut nv_gpus = NvGpu::probe();
         for a in list {
             let mut ty = 0u32;
             let mut addr: D3DKMT_ADAPTERADDRESS = unsafe { zeroed() };
@@ -136,14 +134,24 @@ impl HardwareProvider for GpuKmt {
             let info = stats(a.AdapterLuid, D3DKMT_QUERYSTATISTICS_ADAPTER, 0)
                 .map(|r| unsafe { r.AdapterInformation })
                 .map_or((0, 0), |ai| (ai.NodeCount, ai.NbSegments));
-            let mut g = Gpu { h: a.hAdapter, luid: a.AdapterLuid, nodes: info.0, core_node: None, vram_segs: Vec::new(), last_busy: None, power: None };
-            g.power = boards.iter().position(|b| b.bus == addr.BusNumber).map(|k| boards.swap_remove(k));
+            let mut g = Gpu {
+                h: a.hAdapter,
+                luid: a.AdapterLuid,
+                nodes: info.0,
+                core_node: None,
+                vram_segs: Vec::new(),
+                last_busy: None,
+                nv: None,
+            };
+            g.nv = nv_gpus.iter().position(|b| b.bus == addr.BusNumber).map(|k| nv_gpus.swap_remove(k));
             g.vram_segs = (0..info.1)
                 .filter(|&s| {
-                    stats(g.luid, D3DKMT_QUERYSTATISTICS_SEGMENT, s).is_some_and(|r| unsafe { r.SegmentInformation.Aperture } == 0)
+                    stats(g.luid, D3DKMT_QUERYSTATISTICS_SEGMENT, s)
+                        .is_some_and(|r| unsafe { r.SegmentInformation.Aperture } == 0)
                 })
                 .collect();
-            let core = (0..g.nodes).filter_map(|n| node_perf(g.h, n).map(|p| (n, p.MaxFrequency))).max_by_key(|&(_, f)| f);
+            let core =
+                (0..g.nodes).filter_map(|n| node_perf(g.h, n).map(|p| (n, p.MaxFrequency))).max_by_key(|&(_, f)| f);
             g.core_node = core.filter(|&(_, f)| f > 0).map(|(n, _)| n);
 
             let i = self.gpus.len();
@@ -151,10 +159,20 @@ impl HardwareProvider for GpuKmt {
                 .into_iter()
                 .find(|s| !s.is_empty())
                 .unwrap_or_else(|| format!("GPU {i}"));
-            let mut add = |m: &str, n: &str, u: U, min: f64, max: f64| out.push(desc(format!("gpu.{i}.{m}"), &dev, n, Cat, u, min, max));
+            let mut add = |m: &str, n: &str, u: U, min: f64, max: f64| {
+                out.push(desc(format!("gpu.{i}.{m}"), &dev, n, Cat, u, min, max))
+            };
             if pd.Temperature > 0 || caps.TemperatureMax > 0 {
                 let max = if caps.TemperatureMax > 0 { caps.TemperatureMax as f64 / 10.0 } else { 95.0 };
                 add("temp.core", "GPU Core Temperature", U::Celsius, 20.0, max);
+            }
+            if let Some(nv) = &g.nv {
+                if nv.has_hotspot() {
+                    add("temp.hotspot", "GPU Hot Spot Temperature", U::Celsius, 20.0, 110.0);
+                }
+                if nv.has_memory_temp() {
+                    add("temp.memory", "GPU Memory Junction Temperature", U::Celsius, 20.0, 110.0);
+                }
             }
             if g.nodes > 0 {
                 add("load.core", "GPU Core Load", U::Percent, 0.0, 100.0);
@@ -171,8 +189,8 @@ impl HardwareProvider for GpuKmt {
                 let max = pd.MaxMemoryFrequency.max(pd.MemoryFrequency) as f64 / 1e6;
                 add("clock.memory", "GPU Memory Clock", U::Mhz, 0.0, max);
             }
-            if let Some(p) = &g.power {
-                add("power", "GPU Power", U::Watt, 0.0, p.limit_w);
+            if let Some(limit_w) = g.nv.as_ref().and_then(NvGpu::power_limit_w) {
+                add("power", "GPU Power", U::Watt, 0.0, limit_w);
             }
             if pd.Power > 0 {
                 add("power.percent", "GPU Power (% TDP)", U::Percent, 0.0, 100.0);
@@ -203,13 +221,18 @@ impl HardwareProvider for GpuKmt {
                 g.last_busy = None;
             }
             let mut mem = None;
+            let mut thermals = None;
             for m in metrics {
                 let v = match m {
                     "temp.core" => pd.map(|p| p.Temperature as f64 / 10.0),
+                    "temp.hotspot" | "temp.memory" => {
+                        let t = *thermals.get_or_insert_with(|| g.nv.as_mut().and_then(NvGpu::read_thermals));
+                        t.and_then(|t| if m == "temp.hotspot" { t.hotspot } else { t.memory })
+                    }
                     "clock.memory" => pd.map(|p| p.MemoryFrequency as f64 / 1e6),
                     "power.percent" => pd.map(|p| p.Power as f64 / 10.0),
                     "fan.0.rpm" => pd.map(|p| p.FanRPM as f64),
-                    "power" => g.power.as_mut().and_then(BoardPower::read),
+                    "power" => g.nv.as_mut().and_then(NvGpu::read_power),
                     "clock.core" => g.core_node.and_then(|n| node_perf(g.h, n)).map(|p| p.Frequency as f64 / 1e6),
                     "vram.used_mb" | "vram.total_mb" => {
                         let (used, total) = *mem.get_or_insert_with(|| vram(g));
@@ -221,7 +244,12 @@ impl HardwareProvider for GpuKmt {
                         let load = g.last_busy.as_ref().and_then(|(t0, b0)| {
                             let wall = now.0.duration_since(*t0).as_nanos() as f64 / 100.0;
                             (wall > 0.0).then(|| {
-                                now.1.iter().zip(b0).map(|(b, a)| (b - a).max(0) as f64 / wall * 100.0).fold(0.0, f64::max).min(100.0)
+                                now.1
+                                    .iter()
+                                    .zip(b0)
+                                    .map(|(b, a)| (b - a).max(0) as f64 / wall * 100.0)
+                                    .fold(0.0, f64::max)
+                                    .min(100.0)
                             })
                         });
                         g.last_busy = Some(now);
