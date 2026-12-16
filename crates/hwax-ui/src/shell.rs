@@ -347,7 +347,7 @@ impl<A: App> ApplicationHandler<Ev> for Shell<A> {
                 self.app.flush_prefs();
                 return el.exit();
             }
-            WindowEvent::Moved(pos) if self.compact => {
+            WindowEvent::Moved(pos) if self.compact && !self.hidden && !g.window.is_minimized().unwrap_or(false) => {
                 self.app.on_widget_moved([pos.x, pos.y]);
                 return;
             }

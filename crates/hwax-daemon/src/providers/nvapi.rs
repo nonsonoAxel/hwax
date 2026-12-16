@@ -33,6 +33,23 @@ const THERMAL_VER: u32 = (2 << 16) | (THERMAL_BUF_SIZE as u32);
 const THERMAL_TEMPS_OFF: usize = 4 + 4 + 8 * 4;
 const THERMAL_TEMP_COUNT: usize = 32;
 
+/// Byte buffer with the alignment of the NVAPI structs it stands for (they hold u32/i32 fields).
+#[repr(C, align(8))]
+struct Aligned<const N: usize>([u8; N]);
+
+impl<const N: usize> std::ops::Deref for Aligned<N> {
+    type Target = [u8; N];
+    fn deref(&self) -> &[u8; N] {
+        &self.0
+    }
+}
+
+impl<const N: usize> std::ops::DerefMut for Aligned<N> {
+    fn deref_mut(&mut self) -> &mut [u8; N] {
+        &mut self.0
+    }
+}
+
 fn field(b: &[u8], off: usize) -> Option<i32> {
     Some(i32::from_le_bytes(b.get(off..off + 4)?.try_into().ok()?))
 }
@@ -71,7 +88,7 @@ struct ThermalPart {
     mask: u32,
     hotspot_idx: Option<usize>,
     memory_idx: Option<usize>,
-    buf: [u8; THERMAL_BUF_SIZE],
+    buf: Aligned<THERMAL_BUF_SIZE>,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -144,11 +161,11 @@ impl NvGpu {
 
     unsafe fn query_arch(gpu: *mut c_void, get_arch: BufFn) -> Option<u32> {
         for ver in [ARCH_VER_2, ARCH_VER_1] {
-            let mut buf = [0u8; ARCH_BUF_SIZE];
+            let mut buf = Aligned([0u8; ARCH_BUF_SIZE]);
             buf[..4].copy_from_slice(&ver.to_le_bytes());
             // SAFETY: buf is 16 bytes matching NV_GPU_ARCH_INFO_V1/V2.
             if unsafe { get_arch(gpu, buf.as_mut_ptr()) } == 0 {
-                return field(&buf, 4).map(|v| v as u32);
+                return field(&buf[..], 4).map(|v| v as u32);
             }
         }
         None
@@ -185,7 +202,7 @@ impl NvGpu {
 
     unsafe fn probe_thermals(gpu: *mut c_void, get: BufFn, arch_id: Option<u32>) -> Option<ThermalPart> {
         let mut mask = 0u32;
-        let mut buf = [0u8; THERMAL_BUF_SIZE];
+        let mut buf = Aligned([0u8; THERMAL_BUF_SIZE]);
         for bit in 0..32u32 {
             buf.fill(0);
             buf[..4].copy_from_slice(&THERMAL_VER.to_le_bytes());
@@ -257,8 +274,8 @@ impl ThermalPart {
             return None;
         }
         Some(GpuThermals {
-            hotspot: self.hotspot_idx.and_then(|i| temp_at(&self.buf, i)),
-            memory: self.memory_idx.and_then(|i| temp_at(&self.buf, i)),
+            hotspot: self.hotspot_idx.and_then(|i| temp_at(&self.buf[..], i)),
+            memory: self.memory_idx.and_then(|i| temp_at(&self.buf[..], i)),
         })
     }
 }
@@ -328,7 +345,7 @@ mod tests {
             );
             if let Some(th) = &p.thermals {
                 let slots: Vec<(usize, f64)> =
-                    (0..THERMAL_TEMP_COUNT).filter_map(|i| temp_at(&th.buf, i).map(|c| (i, c))).collect();
+                    (0..THERMAL_TEMP_COUNT).filter_map(|i| temp_at(&th.buf[..], i).map(|c| (i, c))).collect();
                 println!("  plausible slots: {slots:?}");
             }
         }

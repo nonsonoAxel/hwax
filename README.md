@@ -12,10 +12,11 @@ Ultra-light hardware monitor for Windows 10/11 x64 (hardware from 2016 on): a ba
 
 | Source | Sensors |
 |---|---|
-| Windows (user mode) | CPU load per thread, clocks, RAM, GPU (D3DKMT; NVIDIA board power in watts via NVAPI), storage temperature and throughput, NVMe health (life remaining, available spare, data written), network |
+| Windows (user mode) | CPU load per thread, clocks, RAM, GPU (D3DKMT; NVIDIA board power, memory junction and hot spot temperature via NVAPI where the GPU exposes them), storage temperature and throughput, NVMe health (life remaining, available spare, data written), SATA SMART (power-on hours, reallocated, pending and uncorrectable sectors; service only), network |
 | PawnIO, AMD Zen 2–5 | Tctl/Tdie, CCD temperatures, package power, per-core effective clock and power |
 | PawnIO, Intel | Package temperature and power, per-core clock and temperature (untested) |
 | PawnIO, Super I/O | Nuvoton NCT6687D (MSI boards): fans, voltages, board temperatures. Nuvoton NCT6791D–NCT6799D and ITE IT86xx/IT87xx (register maps from LibreHardwareMonitor / Linux hwmon, untested on hardware): fans, temperatures, chip-internal voltages; other inputs as raw "Voltage #N" |
+| PawnIO, AMD FCH SMBus | DDR5 module temperatures (SPD5118 hub sensor), strictly read-only |
 
 `hwax-daemon.exe --dump` (as administrator for PawnIO sensors) prints every sensor with its current value.
 
@@ -70,6 +71,10 @@ From the UI (gear icon):
 - **Alert notifications:** right-click a sensor → "Avvisami sopra…" to get a Windows notification when it goes above a value (re-armed after it drops 3 % below, at most one every 5 minutes).
 - **Recording:** "Registra" in the toolbar writes every sensor once per update to `Documents\HWAX\hwax-<date>-<time>.csv` (separator and decimal mark follow the Windows regional settings, so Excel opens it directly), also while the window is hidden.
 - **Value in the tray icon:** show a live number (default: CPU temperature) instead of the logo.
+- **Min / Max / Avg:** every sensor keeps its minimum, maximum and average since HWAX started; "Reset" clears them. Hidden in narrow windows.
+- **Total power (estimated):** CPU package power plus GPU board power, usable in the tray icon and recordings.
+- **Mini widget:** the toolbar or tray button turns the window into a small always-on-top panel with up to 6 sensors (right-click a sensor → "Show in widget"); drag it anywhere, double-click or × to go back.
+- **Record gaming sessions automatically** (off by default): starts a recording when GPU load stays at 70 % or more for 60 s, stops it after 120 s below 30 %. Manual recordings are never stopped.
 - **Check for updates:** once a day the UI asks GitHub (`api.github.com`) for the latest release; nothing else is sent. This is the only network request HWAX makes. "Installa" downloads the installer from the GitHub release, checks its SHA-256 against the digest GitHub publishes and runs it (UAC prompt), then HWAX reopens.
 
 ## License

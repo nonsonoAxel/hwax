@@ -258,14 +258,14 @@ fn parse(bytes: &[u8]) -> Prefs {
 
 /// Clamps `pos` so a `size` window stays inside the nearest monitor in `monitors` (`(origin, size)` in physical px).
 pub fn clamp_widget_pos(pos: [i32; 2], size: [u32; 2], monitors: &[([i32; 2], [u32; 2])]) -> [i32; 2] {
-    let mut best: Option<(i64, [i32; 2])> = None;
+    let mut best: Option<(i128, [i32; 2])> = None;
     for &([mx, my], [mw, mh]) in monitors {
         let max_x = mx.saturating_add(mw.saturating_sub(size[0]) as i32);
         let max_y = my.saturating_add(mh.saturating_sub(size[1]) as i32);
         let cx = pos[0].clamp(mx, max_x.max(mx));
         let cy = pos[1].clamp(my, max_y.max(my));
-        let dx = i64::from(cx) - i64::from(pos[0]);
-        let dy = i64::from(cy) - i64::from(pos[1]);
+        let dx = i128::from(cx) - i128::from(pos[0]);
+        let dy = i128::from(cy) - i128::from(pos[1]);
         let dist = dx * dx + dy * dy;
         if best.is_none_or(|(d, _)| dist < d) {
             best = Some((dist, [cx, cy]));
@@ -631,5 +631,6 @@ mod tests {
         assert_eq!(clamp_widget_pos([2000, 100], [240, 100], &mons), [2000, 100]);
         assert_eq!(clamp_widget_pos([5000, -50], [240, 100], &mons), [3600, 0]);
         assert_eq!(clamp_widget_pos([-300, 1200], [240, 100], &mons), [0, 980]);
+        assert_eq!(clamp_widget_pos([i32::MIN, i32::MIN], [240, 100], &mons), [0, 0]);
     }
 }

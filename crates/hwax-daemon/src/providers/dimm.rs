@@ -95,6 +95,10 @@ impl HardwareProvider for Dimm {
             return out;
         }
         let Some(_g) = lock.hold() else { return out };
+        // Another tool may have switched the SMBus mux since probe: never read 0x50..=0x57 on another port.
+        if bus.port() != Some(0) {
+            return out;
+        }
         out.extend(want.into_iter().filter_map(|(id, a)| bus.temp(*a).map(|t| (id.clone(), t))));
         out
     }
