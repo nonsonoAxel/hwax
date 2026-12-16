@@ -124,7 +124,10 @@ impl Labels {
         }
         let Some(path) = &self.path else { return Ok(()) };
         let json = serde_json::to_vec_pretty(&self.map).map_err(|e| e.to_string())?;
-        path.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| std::fs::write(path, json)).map_err(|e| (tr().save_labels)(&e.to_string()))
+        path.parent()
+            .map_or(Ok(()), std::fs::create_dir_all)
+            .and_then(|()| std::fs::write(path, json))
+            .map_err(|e| (tr().save_labels)(&e.to_string()))
     }
 }
 
@@ -206,7 +209,16 @@ fn parse(bytes: &[u8]) -> Prefs {
         .unwrap_or_default();
     let lang = v.get("lang").and_then(|l| Lang::from_key(l.as_str()?)).unwrap_or_default();
     let tray_sensor = v.get("tray_sensor").and_then(serde_json::Value::as_str).map(str::to_owned);
-    Prefs { theme, close_to_tray: flag("close_to_tray"), check_updates: flag("check_updates"), notify_alerts: flag("notify_alerts"), lang, tray_sensor, alerts, path: None }
+    Prefs {
+        theme,
+        close_to_tray: flag("close_to_tray"),
+        check_updates: flag("check_updates"),
+        notify_alerts: flag("notify_alerts"),
+        lang,
+        tray_sensor,
+        alerts,
+        path: None,
+    }
 }
 
 pub const ALERT_COOLDOWN: Duration = Duration::from_secs(300);
@@ -256,6 +268,8 @@ pub fn format_parts(v: f64, unit: SensorUnit) -> (String, &'static str) {
         SensorUnit::Gigabyte => (format!("{v:.2}"), "GB"),
         SensorUnit::Kbps => (format!("{v:.1}"), "KB/s"),
         SensorUnit::Mbps => (format!("{v:.2}"), "MB/s"),
+        SensorUnit::Hour => (format!("{v:.0}"), "h"),
+        SensorUnit::Count => (format!("{v:.0}"), ""),
     }
 }
 
@@ -367,7 +381,10 @@ mod tests {
             assert_eq!((d.theme, d.close_to_tray, d.check_updates), (ThemeChoice::Dark, true, true));
         }
         let l = parse(br#"{"theme":"light","close_to_tray":false,"notify_alerts":false,"tray_sensor":"","alerts":{"a":90,"b":"x"}}"#);
-        assert_eq!((l.theme, l.close_to_tray, l.check_updates, l.notify_alerts), (ThemeChoice::Light, false, true, false));
+        assert_eq!(
+            (l.theme, l.close_to_tray, l.check_updates, l.notify_alerts),
+            (ThemeChoice::Light, false, true, false)
+        );
         assert_eq!((l.tray_sensor.as_deref(), l.alerts.len(), l.alerts.get("a")), (Some(""), 1, Some(&90.0)));
         assert!(parse(b"{}").tray_sensor.is_none());
     }
@@ -377,10 +394,11 @@ mod tests {
         let t0 = Instant::now();
         let at = |s| t0 + Duration::from_secs(s);
         let mut a = AlertState::default();
-        let r: Vec<bool> = [(80.0, 0), (95.0, 1), (96.0, 2), (91.0, 3), (95.0, 4), (80.0, 5), (95.0, 6), (80.0, 400), (95.0, 401)]
-            .iter()
-            .map(|&(v, s)| a.update(v, 90.0, at(s)))
-            .collect();
+        let r: Vec<bool> =
+            [(80.0, 0), (95.0, 1), (96.0, 2), (91.0, 3), (95.0, 4), (80.0, 5), (95.0, 6), (80.0, 400), (95.0, 401)]
+                .iter()
+                .map(|&(v, s)| a.update(v, 90.0, at(s)))
+                .collect();
         assert_eq!(r, [false, true, false, false, false, false, false, false, true]);
         assert_eq!(parse_threshold(" 87,5 "), Some(87.5));
         assert_eq!((parse_threshold("x"), parse_threshold("inf")), (None, None));

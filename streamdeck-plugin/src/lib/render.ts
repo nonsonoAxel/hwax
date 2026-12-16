@@ -50,6 +50,8 @@ export const formatParts = (v: number | undefined, unit: Unit | undefined): [str
     case "Gigabyte": return [v.toFixed(1), " GB"];
     case "Kbps": return v >= 1024 ? [(v / 1024).toFixed(1), " MB/s"] : [v.toFixed(0), " KB/s"];
     case "Mbps": return [Math.abs(v) < 100 ? v.toFixed(1) : v.toFixed(0), " MB/s"];
+    case "Hour": return [v.toFixed(0), " h"];
+    case "Count": return [v.toFixed(0), ""];
     default: return [String(Math.round(v * 100) / 100), ""];
   }
 };

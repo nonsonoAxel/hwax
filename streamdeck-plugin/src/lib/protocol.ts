@@ -1,5 +1,5 @@
 export type Category = "Cpu" | "Gpu" | "Memory" | "Storage" | "Network" | "Motherboard";
-export type Unit = "Percent" | "Celsius" | "Mhz" | "Watt" | "Volt" | "Rpm" | "Megabyte" | "Gigabyte" | "Kbps" | "Mbps";
+export type Unit = "Percent" | "Celsius" | "Mhz" | "Watt" | "Volt" | "Rpm" | "Megabyte" | "Gigabyte" | "Kbps" | "Mbps" | "Hour" | "Count";
 export type Sensor = {
   id: string;
   device: string;

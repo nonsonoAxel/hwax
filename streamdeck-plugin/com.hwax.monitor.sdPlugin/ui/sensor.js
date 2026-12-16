@@ -4,7 +4,7 @@ const send = (o) => ws && ws.readyState === 1 && ws.send(JSON.stringify(o));
 const ask = () => send({ event: "sendToPlugin", context: uuid, payload: { event: "getSensors" } });
 const save = () => send({ event: "setSettings", context: uuid, payload: st });
 const cur = () => sensors.find((s) => s.id === st.sensorId);
-const UNITS = { Celsius: "°C", Percent: "%", Mhz: "MHz", Watt: "W", Volt: "V", Rpm: "RPM", Megabyte: "MB", Gigabyte: "GB", Kbps: "KB/s", Mbps: "MB/s" };
+const UNITS = { Celsius: "°C", Percent: "%", Mhz: "MHz", Watt: "W", Volt: "V", Rpm: "RPM", Megabyte: "MB", Gigabyte: "GB", Kbps: "KB/s", Mbps: "MB/s", Hour: "h", Count: "" };
 
 function fill() {
   const sel = $("sensor");
