@@ -1,4 +1,4 @@
-export type Category = "Cpu" | "Gpu" | "Memory" | "Storage" | "Network" | "Motherboard";
+export type Category = "Cpu" | "Gpu" | "Memory" | "Storage" | "Network" | "Motherboard" | "Battery";
 export type Unit = "Percent" | "Celsius" | "Mhz" | "Watt" | "Volt" | "Rpm" | "Megabyte" | "Gigabyte" | "Kbps" | "Mbps" | "Hour" | "Count";
 export type Sensor = {
   id: string;
@@ -9,7 +9,7 @@ export type Sensor = {
   min_expected: number;
   max_expected: number;
 };
-export const CATEGORY_ORDER: Category[] = ["Cpu", "Gpu", "Memory", "Storage", "Network", "Motherboard"];
+export const CATEGORY_ORDER: Category[] = ["Cpu", "Gpu", "Memory", "Storage", "Network", "Motherboard", "Battery"];
 export const CATEGORY_COLOR: Record<Category, string> = {
   Cpu: "#4FA3FF",
   Gpu: "#7BD88F",
@@ -17,6 +17,7 @@ export const CATEGORY_COLOR: Record<Category, string> = {
   Storage: "#FFB86C",
   Network: "#5FD7D7",
   Motherboard: "#F07178",
+  Battery: "#34D399",
 };
 export const DEFAULT_ACCENT = "#4FA3FF";
 export const MIN_INTERVAL = 250;

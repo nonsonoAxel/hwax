@@ -63,8 +63,8 @@ pub struct Palette {
     pub sel_bg: Color32,
     pub sel_stroke: Color32,
     pub resize: Color32,
-    /// Cpu, Gpu, Memory, Storage, Network, Motherboard.
-    pub accents: [Color32; 6],
+    /// Cpu, Gpu, Memory, Storage, Network, Motherboard, Battery.
+    pub accents: [Color32; 7],
 }
 
 const fn rgb(c: u32) -> Color32 {
@@ -98,7 +98,7 @@ pub const DARK: Palette = Palette {
     sel_bg: rgb(0x1d4ed8),
     sel_stroke: rgb(0x93c5fd),
     resize: rgb(0x1f232a),
-    accents: [rgb(0x60a5fa), rgb(0x4ade80), rgb(0xc084fc), rgb(0xfbbf24), rgb(0x22d3ee), rgb(0xf87171)],
+    accents: [rgb(0x60a5fa), rgb(0x4ade80), rgb(0xc084fc), rgb(0xfbbf24), rgb(0x22d3ee), rgb(0xf87171), rgb(0x34d399)],
 };
 
 pub const LIGHT: Palette = Palette {
@@ -128,7 +128,7 @@ pub const LIGHT: Palette = Palette {
     sel_bg: rgb(0xbfdbfe),
     sel_stroke: rgb(0x1d4ed8),
     resize: rgb(0xe1e4ea),
-    accents: [rgb(0x2563eb), rgb(0x16a34a), rgb(0x9333ea), rgb(0xb45309), rgb(0x0891b2), rgb(0xdc2626)],
+    accents: [rgb(0x2563eb), rgb(0x16a34a), rgb(0x9333ea), rgb(0xb45309), rgb(0x0891b2), rgb(0xdc2626), rgb(0x059669)],
 };
 
 thread_local! {
@@ -213,6 +213,7 @@ pub fn accent(c: Option<SensorCategory>) -> Color32 {
         Some(SensorCategory::Storage) => p.accents[3],
         Some(SensorCategory::Network) => p.accents[4],
         Some(SensorCategory::Motherboard) => p.accents[5],
+        Some(SensorCategory::Battery) => p.accents[6],
     }
 }
 

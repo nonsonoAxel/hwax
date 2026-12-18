@@ -27,6 +27,7 @@ pub enum SensorCategory {
     Storage,
     Network,
     Motherboard,
+    Battery,
 }
 
 /// `Kbps` / `Mbps` are kilobytes/s and megabytes/s (binary, 1024-based).
@@ -99,6 +100,9 @@ fn default_interval() -> u64 {
 pub enum ClientMessage {
     #[serde(rename = "sensors.list")]
     SensorsList,
+    /// UI only: re-probe hardware sensors.
+    #[serde(rename = "sensors.refresh")]
+    SensorsRefresh,
     #[serde(rename = "subscribe")]
     Subscribe {
         #[serde(default = "default_interval")]
@@ -239,5 +243,18 @@ mod tests {
         assert_eq!(serde_json::to_value(SensorCategory::Memory).unwrap(), json!("Memory"));
         assert_eq!(clamp_interval(10), MIN_INTERVAL_MS);
         assert_eq!(clamp_interval(60_000), MAX_INTERVAL_MS);
+    }
+
+    #[test]
+    fn battery_and_refresh_roundtrip() {
+        let cat = SensorCategory::Battery;
+        let v = serde_json::to_value(cat).unwrap();
+        assert_eq!(v, json!("Battery"));
+        assert_eq!(serde_json::from_value::<SensorCategory>(v).unwrap(), cat);
+
+        let msg = ClientMessage::SensorsRefresh;
+        let v = serde_json::to_value(&msg).unwrap();
+        assert_eq!(v, json!({"op":"sensors.refresh"}));
+        assert_eq!(serde_json::from_value::<ClientMessage>(v).unwrap(), msg);
     }
 }

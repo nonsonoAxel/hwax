@@ -66,6 +66,7 @@ pub fn category_rank(c: SensorCategory) -> u8 {
         SensorCategory::Storage => 3,
         SensorCategory::Network => 4,
         SensorCategory::Motherboard => 5,
+        SensorCategory::Battery => 6,
     }
 }
 
@@ -77,6 +78,7 @@ pub fn category_label(c: SensorCategory) -> &'static str {
         SensorCategory::Storage => "Storage",
         SensorCategory::Network => tr().network,
         SensorCategory::Motherboard => tr().motherboard,
+        SensorCategory::Battery => tr().battery,
     }
 }
 

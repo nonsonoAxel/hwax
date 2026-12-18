@@ -87,6 +87,7 @@ fn is_ui(req: &Request) -> bool {
 fn handle_text(hub: &Hub, id: ClientId, ui: bool, text: &str) -> Option<ServerMessage> {
     match serde_json::from_str::<ClientMessage>(text) {
         Ok(ClientMessage::SensorsList) => Some(hub.sensors_list()),
+        Ok(ClientMessage::SensorsRefresh) => None,
         Ok(ClientMessage::Subscribe { interval_ms, sensors }) => hub.subscribe(id, sensors, interval_ms),
         Ok(ClientMessage::SettingsGet) => Some(ServerMessage::Settings(hub.settings())),
         // Not a security boundary (any local process can claim to be the UI): keeps external tools from flipping settings by accident.
