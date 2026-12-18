@@ -27,6 +27,9 @@ const E_ACCESSDENIED: HRESULT = 0x8007_0005_u32 as i32;
 const TCTL_ID: &str = "cpu.0.temp.tctl";
 const PKG_TEMP_ID: &str = "cpu.0.temp.package";
 const PKG_POWER_ID: &str = "cpu.0.power.package";
+const THROTTLE_THERMAL_ID: &str = "cpu.0.throttle.thermal";
+const THROTTLE_POWER_ID: &str = "cpu.0.throttle.power";
+const AMD_THROTTLE_TEMP_C: f64 = 95.0;
 const SMN_THM_TCON_CUR_TMP: u64 = 0x0005_9800;
 const AMD_PWR_UNIT: u64 = 0xC001_0299;
 const AMD_PKG_ENERGY: u64 = 0xC001_029B;
@@ -266,6 +269,19 @@ fn amd_ccd(raw: u32) -> Option<f64> {
     (raw & 0x800 != 0 && t > 0.0 && t < 125.0).then_some(t)
 }
 
+/// IA32_PACKAGE_THERM_STATUS (0x1B1): bit 0 = thermal throttling, bit 10 = power limitation.
+fn intel_throttle_thermal(r: u64) -> f64 {
+    if r & 0x01 != 0 { 1.0 } else { 0.0 }
+}
+
+fn intel_throttle_power(r: u64) -> f64 {
+    if r & (1 << 10) != 0 { 1.0 } else { 0.0 }
+}
+
+fn amd_throttle_thermal(tctl_c: f64) -> f64 {
+    if tctl_c >= AMD_THROTTLE_TEMP_C { 1.0 } else { 0.0 }
+}
+
 struct Energy {
     msr: u64,
     unit_j: f64,
@@ -373,8 +389,13 @@ impl PawnCpu {
         }
         match self.vendor? {
             Vendor::Amd { .. } if id == TCTL_ID => m.smn(SMN_THM_TCON_CUR_TMP).map(|r| amd_tctl(r, self.tctl_offset)),
+            Vendor::Amd { .. } if id == THROTTLE_THERMAL_ID => {
+                m.smn(SMN_THM_TCON_CUR_TMP).map(|r| amd_throttle_thermal(amd_tctl(r, self.tctl_offset)))
+            }
             Vendor::Amd { .. } => self.ccd.iter().find(|(c, _)| c == id).and_then(|&(_, a)| amd_ccd(m.smn(a)?)),
             Vendor::Intel if id == PKG_TEMP_ID => m.msr(INTEL_PKG_THERM).map(|r| self.tj_max - ((r >> 16) & 0x7F) as f64),
+            Vendor::Intel if id == THROTTLE_THERMAL_ID => m.msr(INTEL_PKG_THERM).map(intel_throttle_thermal),
+            Vendor::Intel if id == THROTTLE_POWER_ID => m.msr(INTEL_PKG_THERM).map(intel_throttle_power),
             Vendor::Intel => None,
         }
     }
@@ -448,6 +469,7 @@ impl PawnCpu {
                 self.tctl_offset = tctl_offset(&device);
                 if m.smn(SMN_THM_TCON_CUR_TMP).is_some_and(|r| (1.0..125.0).contains(&amd_tctl(r, self.tctl_offset))) {
                     out.push(desc(TCTL_ID.into(), &device, "CPU Temperature (Tctl/Tdie)", Cat, SensorUnit::Celsius, 20.0, 95.0));
+                    out.push(desc(THROTTLE_THERMAL_ID.into(), &device, "CPU Thermal Throttling", Cat, SensorUnit::Count, 0.0, 1.0));
                 }
                 // Zen 4 (19h model 60h+) and Zen 5 moved the CCD sensors.
                 let base: u64 = if family >= 0x1A || (family == 0x19 && model >= 0x60) { 0x0005_9B08 } else { 0x0005_9954 };
@@ -463,8 +485,12 @@ impl PawnCpu {
             }
             Vendor::Intel => {
                 self.tj_max = m.msr(INTEL_TEMP_TARGET).map_or(100.0, |r| ((r >> 16) & 0xFF) as f64);
-                if self.tj_max > 0.0 && m.msr(INTEL_PKG_THERM).is_some() {
-                    out.push(desc(PKG_TEMP_ID.into(), &device, "CPU Package Temperature", Cat, SensorUnit::Celsius, 20.0, self.tj_max));
+                if m.msr(INTEL_PKG_THERM).is_some() {
+                    if self.tj_max > 0.0 {
+                        out.push(desc(PKG_TEMP_ID.into(), &device, "CPU Package Temperature", Cat, SensorUnit::Celsius, 20.0, self.tj_max));
+                    }
+                    out.push(desc(THROTTLE_THERMAL_ID.into(), &device, "CPU Thermal Throttling", Cat, SensorUnit::Count, 0.0, 1.0));
+                    out.push(desc(THROTTLE_POWER_ID.into(), &device, "CPU Power Throttling", Cat, SensorUnit::Count, 0.0, 1.0));
                 }
                 self.power = Energy::new(&m, INTEL_RAPL_UNIT, INTEL_PKG_ENERGY);
             }
@@ -515,5 +541,22 @@ mod tests {
         assert_eq!(amd_ccd(0x800 | ((50 + 49) * 8)), Some(50.0));
         assert_eq!(amd_ccd((50 + 49) * 8), None);
         assert_eq!(amd_ccd(0x800), None);
+    }
+
+    #[test]
+    fn throttle_decoding() {
+        assert_eq!(intel_throttle_thermal(0), 0.0);
+        assert_eq!(intel_throttle_thermal(0x01), 1.0);
+        assert_eq!(intel_throttle_thermal(1 << 10), 0.0);
+        assert_eq!(intel_throttle_thermal((1 << 10) | 0x01), 1.0);
+
+        assert_eq!(intel_throttle_power(0), 0.0);
+        assert_eq!(intel_throttle_power(0x01), 0.0);
+        assert_eq!(intel_throttle_power(1 << 10), 1.0);
+        assert_eq!(intel_throttle_power((1 << 10) | 0x01), 1.0);
+
+        assert_eq!(amd_throttle_thermal(94.9), 0.0);
+        assert_eq!(amd_throttle_thermal(95.0), 1.0);
+        assert_eq!(amd_throttle_thermal(100.0), 1.0);
     }
 }
