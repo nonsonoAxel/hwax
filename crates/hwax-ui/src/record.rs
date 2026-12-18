@@ -29,7 +29,7 @@ pub struct Recorder {
     pub path: PathBuf,
 }
 
-fn documents() -> Option<PathBuf> {
+pub fn documents() -> Option<PathBuf> {
     let mut p: *mut u16 = null_mut();
     // SAFETY: on success `p` is a NUL-terminated wide string owned by us until `CoTaskMemFree`.
     unsafe {
@@ -59,7 +59,7 @@ fn locale_char(kind: u32, default: char) -> char {
     char::decode_utf16(buf).next().and_then(Result::ok).filter(|c| *c != '\0').unwrap_or(default)
 }
 
-fn local_time() -> [u16; 7] {
+pub fn local_time() -> [u16; 7] {
     // SAFETY: plain-old-data struct, all-zero is valid and `GetLocalTime` fills it.
     let t = unsafe {
         let mut t = zeroed();

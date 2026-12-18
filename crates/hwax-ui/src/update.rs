@@ -105,7 +105,10 @@ impl Updater {
             match m {
                 Msg::Release(r) => self.latest = Some(r),
                 Msg::Progress(p) => self.install = Install::Busy(Some(p)),
-                Msg::Failed(e) => self.install = Install::Failed(e),
+                Msg::Failed(e) => {
+                    crate::diag::write("ERROR", &format!("update install: {e}"));
+                    self.install = Install::Failed(e);
+                }
             }
         }
     }

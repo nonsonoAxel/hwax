@@ -41,17 +41,31 @@ pub fn dispatch(args: Args) -> anyhow::Result<bool> {
 
 define_windows_service!(ffi_service_main, service_main);
 
-fn log_path() -> PathBuf {
-    crate::settings::data_dir().join("hwax-daemon.log")
+/// `<install dir>\logs\service`, next to the UI's `logs\hwax-ui.log`, so "Export log" in the UI finds both.
+fn log_dir() -> PathBuf {
+    std::env::current_exe()
+        .ok()
+        .and_then(|e| Some(e.parent()?.join("logs").join("service")))
+        .unwrap_or_else(crate::settings::data_dir)
 }
 
-fn open_log() -> Option<File> {
-    let path = log_path();
-    fs::create_dir_all(path.parent()?).ok()?;
+/// Falls back to the (already hardened) data dir when the install-dir log folder cannot be locked down.
+fn open_log() -> (Option<File>, Option<std::io::Error>) {
+    let data = crate::settings::data_dir();
+    let (dir, err) = match crate::settings::harden_dir(&log_dir()) {
+        Ok(()) => {
+            for f in ["hwax-daemon.log", "hwax-daemon.log.old"] {
+                let _ = fs::remove_file(data.join(f));
+            }
+            (log_dir(), None)
+        }
+        Err(e) => (data, Some(e)),
+    };
+    let path = dir.join("hwax-daemon.log");
     if fs::metadata(&path).is_ok_and(|m| m.len() > LOG_MAX) {
         let _ = fs::rename(&path, path.with_extension("log.old"));
     }
-    OpenOptions::new().create(true).append(true).open(path).ok()
+    (OpenOptions::new().create(true).append(true).open(path).ok(), err)
 }
 
 fn set_state(h: &ServiceStatusHandle, state: ServiceState, exit: u32) {
@@ -69,7 +83,8 @@ fn set_state(h: &ServiceStatusHandle, state: ServiceState, exit: u32) {
 fn service_main(_: Vec<OsString>) {
     let Some(args) = ARGS.get() else { return };
     let hardened = crate::settings::harden_data_dir();
-    if let Some(f) = open_log() {
+    let (log, log_err) = open_log();
+    if let Some(f) = log {
         tracing_subscriber::fmt()
             .with_max_level(if args.verbose { Level::DEBUG } else { Level::INFO })
             .with_target(false)
@@ -79,6 +94,9 @@ fn service_main(_: Vec<OsString>) {
     }
     if let Err(e) = hardened {
         error!(error = %e, "data directory ACL not applied");
+    }
+    if let Some(e) = log_err {
+        error!(error = %e, "install-dir log folder not usable, logging to the data directory");
     }
     let stop = Arc::new(Notify::new());
     let stop_h = stop.clone();

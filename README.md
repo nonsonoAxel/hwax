@@ -59,7 +59,7 @@ powershell -ExecutionPolicy Bypass -File installer\build.ps1   # -> installer\Ou
 
 Set `HWAX_SIGN_THUMBPRINT` to the thumbprint of a code-signing certificate to have `build.ps1` sign the executables and the installer.
 
-Service management (administrator): `hwax-daemon.exe --install-service` / `--uninstall-service`. Logs and settings live in `%ProgramData%\HWAX`.
+Service management (administrator): `hwax-daemon.exe --install-service` / `--uninstall-service`. Settings live in `%ProgramData%\HWAX`; logs in the `logs` folder of the install directory (`logs\service\hwax-daemon.log`, `logs\hwax-ui.log`).
 
 ## Settings
 
@@ -77,6 +77,7 @@ From the UI (gear icon):
 - **Total power (estimated):** CPU package power plus GPU board power, usable in the tray icon and recordings.
 - **Mini widget:** the toolbar or tray button turns the window into a small always-on-top panel with up to 6 sensors (right-click a sensor → "Show in widget"); drag it anywhere, double-click or × to go back.
 - **Record gaming sessions automatically** (off by default): starts a recording when GPU load stays at 70 % or more for 60 s, stops it after 120 s below 30 %. Manual recordings are never stopped.
+- **Diagnostics → Export log:** bundles the service and UI logs into `Documents\HWAX\hwax-log-<date>-<time>.txt` and shows it in Explorer, ready to attach to a bug report.
 - **Check for updates:** once a day the UI asks GitHub (`api.github.com`) for the latest release; nothing else is sent. This is the only network request HWAX makes. "Installa" downloads the installer from the GitHub release, checks its SHA-256 against the digest GitHub publishes and runs it (UAC prompt), then HWAX reopens.
 
 ## License

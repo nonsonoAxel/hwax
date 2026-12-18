@@ -61,6 +61,10 @@ Name: "desktopicon"; Description: "{cm:TaskDesktop}"; Flags: unchecked
 Name: "startup"; Description: "{cm:TaskStartup}"; Flags: unchecked
 Name: "pawnio"; Description: "{cm:TaskPawnIO}"; Flags: unchecked; Check: CanInstallPawnIO
 
+[Dirs]
+; The UI runs as the user and writes logs\hwax-ui.log; the service hardens its own logs\service subfolder.
+Name: "{app}\logs"; Permissions: users-modify
+
 [Files]
 Source: "{#Rel}\hwax-daemon.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#Rel}\hwax.exe"; DestDir: "{app}"; Flags: ignoreversion
@@ -88,6 +92,7 @@ Filename: "{app}\hwax-daemon.exe"; Parameters: "--uninstall-service"; Flags: run
 
 [UninstallDelete]
 Type: filesandordirs; Name: "{commonappdata}\HWAX"
+Type: filesandordirs; Name: "{app}\logs"
 Type: files; Name: "{userstartup}\HWAX.lnk"
 
 [Code]

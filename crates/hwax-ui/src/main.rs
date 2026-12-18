@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod autostart;
+mod diag;
 mod model;
 mod net;
 mod raster;
@@ -106,6 +107,7 @@ struct App {
     version: Option<String>,
     kernel: Option<KernelStatus>,
     last_error: Option<String>,
+    logged_error: Option<String>,
     list_ok: bool,
     sensors: Vec<Sensor>,
     index: HashMap<SensorId, usize>,
@@ -162,6 +164,7 @@ impl App {
             version: None,
             kernel: None,
             last_error: None,
+            logged_error: None,
             list_ok: false,
             sensors: Vec::new(),
             index: HashMap::new(),
@@ -375,11 +378,15 @@ impl App {
         while let Ok(ev) = self.rx.try_recv() {
             match ev {
                 NetEvent::Connected => {
+                    diag::write("INFO", "connected to the service");
                     self.conn = Conn::Connected;
                     self.list_ok = false;
                     self.sent = None;
                 }
                 NetEvent::Disconnected { retry_in, error } => {
+                    if !matches!(&self.conn, Conn::Retry { error: e, .. } if *e == error) {
+                        diag::write("WARN", &format!("service connection: {error}"));
+                    }
                     self.conn = Conn::Retry { at: Instant::now() + retry_in, error };
                     self.sent = None;
                     self.pending_settings = false;
@@ -1037,6 +1044,21 @@ impl App {
         if set != (None, None) {
             self.send_settings(set.0, set.1);
         }
+        let mut export = false;
+        theme::card(ui, t.sections[4], |ui| {
+            let hint = diag::dir().map(|d| d.display().to_string()).unwrap_or_default();
+            theme::setting_row(ui, true, t.log_export, &[(t.log_export_sub, dim), (&hint, dim)], 120.0, |ui| {
+                export = ui.button(t.log_export_btn).clicked();
+            });
+        });
+        if export && !cfg!(test) {
+            match diag::export() {
+                Ok(p) => {
+                    update::exec("explorer.exe", Some(&format!("/select,\"{}\"", p.display())));
+                }
+                Err(e) => self.last_error = Some((t.log_export_failed)(&e)),
+            }
+        }
     }
 
     fn status_bar(&self, ui: &mut Ui) {
@@ -1609,6 +1631,12 @@ impl shell::App for App {
             self.flush_prefs();
         }
         self.sync_subscription(minimized);
+        if self.logged_error != self.last_error {
+            if let Some(e) = &self.last_error {
+                diag::write("ERROR", e);
+            }
+            self.logged_error.clone_from(&self.last_error);
+        }
     }
 
     fn close_to_tray(&self) -> bool {
@@ -1705,6 +1733,7 @@ impl shell::App for App {
 }
 
 fn main() -> Result<(), winit::error::EventLoopError> {
+    diag::init();
     let start_hidden = std::env::args().any(|a| a == "--tray");
     let opts = shell::Options { title: "HWAX", size: [1120.0, 680.0], min_size: [640.0, 360.0], start_hidden };
     shell::run(opts, |ctx, wake, quit| {

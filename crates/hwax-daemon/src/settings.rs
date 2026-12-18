@@ -48,6 +48,10 @@ pub fn harden_data_dir() -> std::io::Result<()> {
     harden(&data_dir(), DIR_SDDL)
 }
 
+pub fn harden_dir(dir: &Path) -> std::io::Result<()> {
+    harden(dir, DIR_SDDL)
+}
+
 fn is_link(m: &fs::Metadata) -> bool {
     m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
 }
