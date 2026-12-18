@@ -52,6 +52,26 @@ impl SubscriptionManager {
         }
     }
 
+    /// Drops sensors missing from `known`, updating refcounts and removing clients left empty.
+    pub fn retain_known(&mut self, known: &HashSet<SensorId>) {
+        let refcount = &mut self.refcount;
+        self.clients.retain(|_, sub| {
+            sub.sensors.retain(|s| {
+                let keep = known.contains(s);
+                if !keep {
+                    if let Some(n) = refcount.get_mut(s) {
+                        *n -= 1;
+                        if *n == 0 {
+                            refcount.remove(s);
+                        }
+                    }
+                }
+                keep
+            });
+            !sub.sensors.is_empty()
+        });
+    }
+
     pub fn active_sensors(&self) -> HashSet<SensorId> {
         self.refcount.keys().cloned().collect()
     }
@@ -78,6 +98,7 @@ impl SubscriptionManager {
 }
 
 const OUT_QUEUE: usize = 16;
+pub const REFRESH_COOLDOWN: Duration = Duration::from_secs(3);
 
 struct Client {
     tx: mpsc::Sender<ServerMessage>,
@@ -96,6 +117,9 @@ struct HubState {
     settings: DaemonSettings,
     /// Pending PawnIO on/off, applied by the poller thread (it owns the providers).
     pawnio_request: Option<bool>,
+    /// Pending hardware re-probe, applied by the poller thread.
+    refresh_requested: bool,
+    last_refresh: Option<Instant>,
     shutdown: bool,
 }
 
@@ -119,6 +143,8 @@ impl Hub {
                 sinks: HashMap::new(),
                 settings,
                 pawnio_request: None,
+                refresh_requested: false,
+                last_refresh: None,
                 shutdown: false,
             }),
             wake: Condvar::new(),
@@ -147,6 +173,24 @@ impl Hub {
         st.subs.remove(id);
         st.sinks.remove(&id);
         self.wake.notify_all();
+    }
+
+    /// Queues a hardware re-probe on the poller thread unless one is pending or on cooldown.
+    pub fn request_refresh(&self) -> bool {
+        let mut st = self.lock();
+        let now = Instant::now();
+        if st.refresh_requested || st.last_refresh.is_some_and(|t| now.duration_since(t) < REFRESH_COOLDOWN) {
+            return false;
+        }
+        st.refresh_requested = true;
+        st.last_refresh = Some(now);
+        self.wake.notify_all();
+        true
+    }
+
+    #[cfg(test)]
+    pub(crate) fn refresh_requested(&self) -> bool {
+        self.lock().refresh_requested
     }
 
     pub fn shutdown(&self) {
@@ -251,6 +295,24 @@ fn apply_pawnio(hub: &Hub, registry: &mut Registry, enable: bool) {
     hub.set_catalog(registry.descriptors().to_vec(), kernel);
 }
 
+/// Runs on the poller thread.
+fn refresh_hardware(hub: &Hub, registry: &mut Registry, pawnio_enabled: bool) {
+    // Release old provider handles (PDH/disk/NVAPI/PawnIO/ADLX/IGCL) before re-probing.
+    *registry = Registry::probe_all(Vec::new());
+    *registry = Registry::probe_all(providers::all(pawnio_enabled));
+    if !pawnio_enabled {
+        providers::pawnio_disabled();
+    }
+    let kernel = providers::kernel_status();
+    let known: HashSet<SensorId> = registry.descriptors().iter().map(|d| d.id.clone()).collect();
+    {
+        let mut st = hub.lock();
+        st.subs.retain_known(&known);
+    }
+    info!(?kernel, sensors = registry.descriptors().len(), "hardware refreshed");
+    hub.set_catalog(registry.descriptors().to_vec(), kernel);
+}
+
 fn now_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
 }
@@ -267,6 +329,14 @@ pub fn run_poller(hub: &Hub, mut registry: Registry) {
                 if let Some(enable) = st.pawnio_request.take() {
                     drop(st);
                     apply_pawnio(hub, &mut registry, enable);
+                    st = hub.lock();
+                    continue;
+                }
+                if st.refresh_requested {
+                    st.refresh_requested = false;
+                    let pawnio_enabled = st.settings.pawnio_enabled;
+                    drop(st);
+                    refresh_hardware(hub, &mut registry, pawnio_enabled);
                     st = hub.lock();
                     continue;
                 }
@@ -372,5 +442,38 @@ mod tests {
         assert!(m.next_deadline().is_none());
         reg.poll(&m.take_due(t0 + Duration::from_secs(60)).1);
         assert_eq!((pa.get(), pb.get()), (1, 0));
+    }
+
+    #[test]
+    fn request_refresh_rate_limits() {
+        let hub = Hub::new(Vec::new(), KernelStatus::Active { driver: "pawnio".into() }, DaemonSettings::default());
+        assert!(hub.request_refresh());
+        assert!(hub.refresh_requested());
+        assert!(!hub.request_refresh());
+    }
+
+    #[test]
+    fn retain_known_prunes_vanished_sensors() {
+        let mut m = SubscriptionManager::default();
+        let t0 = Instant::now();
+        m.subscribe(1, set(&["a", "b"]), 1000, t0);
+        m.subscribe(2, set(&["b", "c"]), 1000, t0);
+        m.subscribe(3, set(&["c"]), 500, t0);
+
+        m.retain_known(&set(&["a", "b"]));
+        assert_eq!(m.active_sensors(), set(&["a", "b"]));
+        assert_eq!(m.refcount.get("a"), Some(&1));
+        assert_eq!(m.refcount.get("b"), Some(&2));
+        assert!(!m.refcount.contains_key("c"));
+        assert!(!m.clients.contains_key(&3));
+        assert_eq!(m.clients[&1].sensors, set(&["a", "b"]));
+        assert_eq!(m.clients[&2].sensors, set(&["b"]));
+        assert_eq!(m.next_deadline(), Some(t0));
+
+        m.retain_known(&set(&[]));
+        assert!(m.active_sensors().is_empty());
+        assert!(m.refcount.is_empty());
+        assert!(m.clients.is_empty());
+        assert!(m.next_deadline().is_none());
     }
 }

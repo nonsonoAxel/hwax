@@ -87,7 +87,14 @@ fn is_ui(req: &Request) -> bool {
 fn handle_text(hub: &Hub, id: ClientId, ui: bool, text: &str) -> Option<ServerMessage> {
     match serde_json::from_str::<ClientMessage>(text) {
         Ok(ClientMessage::SensorsList) => Some(hub.sensors_list()),
-        Ok(ClientMessage::SensorsRefresh) => None,
+        Ok(ClientMessage::SensorsRefresh) if !ui => Some(ServerMessage::Error {
+            code: ErrorCode::Forbidden,
+            message: "Hardware refresh can only be requested from the HWAX UI".into(),
+        }),
+        Ok(ClientMessage::SensorsRefresh) => {
+            hub.request_refresh();
+            None
+        }
         Ok(ClientMessage::Subscribe { interval_ms, sensors }) => hub.subscribe(id, sensors, interval_ms),
         Ok(ClientMessage::SettingsGet) => Some(ServerMessage::Settings(hub.settings())),
         // Not a security boundary (any local process can claim to be the UI): keeps external tools from flipping settings by accident.
@@ -179,7 +186,9 @@ async fn handle(stream: TcpStream, peer: SocketAddr, hub: &Hub) -> anyhow::Resul
 
 #[cfg(test)]
 mod tests {
-    use super::origin_allowed;
+    use super::{handle_text, origin_allowed};
+    use crate::subscription::Hub;
+    use hwax_protocol::{DaemonSettings, ErrorCode, KernelStatus, ServerMessage};
 
     #[test]
     fn origin_policy() {
@@ -197,5 +206,18 @@ mod tests {
         ] {
             assert!(!origin_allowed(bad), "{bad}");
         }
+    }
+
+    #[test]
+    fn sensors_refresh_ui_only() {
+        let hub = Hub::new(Vec::new(), KernelStatus::Active { driver: "pawnio".into() }, DaemonSettings::default());
+        let msg = r#"{"op":"sensors.refresh"}"#;
+
+        let err = handle_text(&hub, 1, false, msg);
+        assert!(matches!(err, Some(ServerMessage::Error { code: ErrorCode::Forbidden, .. })));
+        assert!(!hub.refresh_requested());
+
+        assert_eq!(handle_text(&hub, 2, true, msg), None);
+        assert!(hub.refresh_requested());
     }
 }
