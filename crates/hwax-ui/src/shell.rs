@@ -15,6 +15,7 @@ use winit::window::{Window, WindowId, WindowLevel};
 pub struct CompactSpec {
     pub size: [f64; 2],
     pub pos: Option<[i32; 2]>,
+    pub alpha: u8,
 }
 
 pub trait App {
@@ -73,6 +74,7 @@ struct Shell<A> {
     hidden: bool,
     compact: bool,
     compact_size: Option<[f64; 2]>,
+    compact_alpha: Option<u8>,
     saved_normal: Option<SavedNormal>,
 }
 
@@ -112,6 +114,7 @@ pub fn run<A: App>(
         hidden,
         compact: false,
         compact_size: None,
+        compact_alpha: None,
         saved_normal: None,
     };
     event_loop.run_app(&mut shell)
@@ -205,7 +208,9 @@ impl<A: App> Shell<A> {
                 if spec.pos != Some(clamped) {
                     self.app.on_widget_moved(clamped);
                 }
-                set_window_alpha(&g.window, Some(235));
+                let a = spec.alpha.clamp(140, 255);
+                self.compact_alpha = Some(a);
+                set_window_alpha(&g.window, Some(a));
                 if self.hidden {
                     self.hidden = false;
                     g.window.set_visible(true);
@@ -219,10 +224,16 @@ impl<A: App> Shell<A> {
                     let _ = g.window.request_inner_size(LogicalSize::new(spec.size[0], spec.size[1]));
                     self.next = Some(Instant::now());
                 }
+                let a = spec.alpha.clamp(140, 255);
+                if self.compact_alpha != Some(a) {
+                    self.compact_alpha = Some(a);
+                    set_window_alpha(&g.window, Some(a));
+                }
             }
             (true, None) => {
                 self.compact = false;
                 self.compact_size = None;
+                self.compact_alpha = None;
                 self.app.flush_prefs();
                 set_window_alpha(&g.window, None);
                 g.window.set_window_level(WindowLevel::Normal);
