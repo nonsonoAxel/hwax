@@ -1,7 +1,7 @@
 use crate::theme::ThemeChoice;
 use crate::tr::{tr, Lang};
 use hwax_protocol::{SensorCategory, SensorDescriptor, SensorUnit};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -10,50 +10,58 @@ pub const HISTORY_LEN: usize = 60;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Pill {
     All,
+    Fav,
     Cpu,
     Gpu,
     Ram,
     Storage,
     Net,
     Mb,
+    Battery,
 }
 
 impl Pill {
-    pub const ALL: [Pill; 7] = [Pill::All, Pill::Cpu, Pill::Gpu, Pill::Ram, Pill::Storage, Pill::Net, Pill::Mb];
+    pub const ALL: [Pill; 9] =
+        [Pill::All, Pill::Fav, Pill::Cpu, Pill::Gpu, Pill::Ram, Pill::Storage, Pill::Net, Pill::Mb, Pill::Battery];
 
     pub fn label(self) -> &'static str {
         match self {
             Pill::All => tr().all,
+            Pill::Fav => tr().fav,
             Pill::Cpu => "CPU",
             Pill::Gpu => "GPU",
             Pill::Ram => "RAM",
             Pill::Storage => "Storage",
             Pill::Net => tr().network,
             Pill::Mb => tr().motherboard,
+            Pill::Battery => tr().battery,
         }
     }
 
     pub fn category(self) -> Option<SensorCategory> {
         match self {
-            Pill::All => None,
+            Pill::All | Pill::Fav => None,
             Pill::Cpu => Some(SensorCategory::Cpu),
             Pill::Gpu => Some(SensorCategory::Gpu),
             Pill::Ram => Some(SensorCategory::Memory),
             Pill::Storage => Some(SensorCategory::Storage),
             Pill::Net => Some(SensorCategory::Network),
             Pill::Mb => Some(SensorCategory::Motherboard),
+            Pill::Battery => Some(SensorCategory::Battery),
         }
     }
 
     pub fn matches(self, c: SensorCategory) -> bool {
         match self {
             Pill::All => true,
+            Pill::Fav => false,
             Pill::Cpu => c == SensorCategory::Cpu,
             Pill::Gpu => c == SensorCategory::Gpu,
             Pill::Ram => c == SensorCategory::Memory,
             Pill::Storage => c == SensorCategory::Storage,
             Pill::Net => c == SensorCategory::Network,
             Pill::Mb => c == SensorCategory::Motherboard,
+            Pill::Battery => c == SensorCategory::Battery,
         }
     }
 }
@@ -134,12 +142,35 @@ impl Labels {
 }
 
 pub const MAX_WIDGET_SENSORS: usize = 6;
+pub const MAX_FAVORITES: usize = 64;
+pub const MAX_HIDDEN: usize = 512;
+pub const MAX_COLLAPSED: usize = 128;
+pub const DEFAULT_WIDGET_ALPHA: u8 = 235;
+pub const CHART_HISTORY_LEN: usize = 300;
+pub const MAX_CHART_SENSORS: usize = 4;
+
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct AlertThreshold {
+    pub warn: Option<f64>,
+    pub crit: Option<f64>,
+}
+
+impl AlertThreshold {
+    pub fn is_empty(self) -> bool {
+        self.warn.is_none() && self.crit.is_none()
+    }
+
+    pub fn sanitized(self) -> Option<Self> {
+        let s = AlertThreshold { warn: self.warn.filter(|v| v.is_finite()), crit: self.crit.filter(|v| v.is_finite()) };
+        (!s.is_empty()).then_some(s)
+    }
+}
 
 /// UI preferences in `%APPDATA%\HWAX\ui.json` (`{"theme":"dark"|"light"|"system","close_to_tray":bool,"check_updates":bool,
-/// "notify_alerts":bool,"auto_record":bool,"lang":"auto"|"it"|"en","tray_sensor":"<id>"|"","alerts":{"<id>":threshold},
-/// "widget_sensors":["<id>"],"widget_pos":[x,y]}`); missing/invalid keys → defaults (theme dark, flags on except `auto_record` off,
-/// `lang` auto, `tray_sensor` absent = automatic CPU temperature, `""` = plain logo, no alerts,
-/// `widget_sensors` absent = automatic CPU + GPU temperature).
+/// "notify_alerts":bool,"auto_record":bool,"lang":"auto"|"it"|"en","tray_sensor":"<id>"|"",
+/// "alerts":{"<id>":{"warn":f64,"crit":f64} | threshold},"favorites":["<id>"],"hidden":["<id>"],
+/// "collapsed_groups":["<key>"],"interval_ms":u64,"widget_sensors":["<id>"],"widget_pos":[x,y],
+/// "widget_alpha":u8,"widget_horizontal":bool}`).
 pub struct Prefs {
     pub theme: ThemeChoice,
     pub close_to_tray: bool,
@@ -148,9 +179,15 @@ pub struct Prefs {
     pub auto_record: bool,
     pub lang: Lang,
     pub tray_sensor: Option<String>,
-    pub alerts: BTreeMap<String, f64>,
+    pub alerts: BTreeMap<String, AlertThreshold>,
+    pub favorites: BTreeSet<String>,
+    pub hidden: BTreeSet<String>,
+    pub collapsed_groups: BTreeSet<String>,
+    pub interval_ms: u64,
     pub widget_sensors: Option<Vec<String>>,
     pub widget_pos: Option<[i32; 2]>,
+    pub widget_alpha: u8,
+    pub widget_horizontal: bool,
     path: Option<PathBuf>,
 }
 
@@ -165,8 +202,14 @@ impl Default for Prefs {
             lang: Lang::default(),
             tray_sensor: None,
             alerts: BTreeMap::new(),
+            favorites: BTreeSet::new(),
+            hidden: BTreeSet::new(),
+            collapsed_groups: BTreeSet::new(),
+            interval_ms: hwax_protocol::DEFAULT_INTERVAL_MS,
             widget_sensors: None,
             widget_pos: None,
+            widget_alpha: DEFAULT_WIDGET_ALPHA,
+            widget_horizontal: false,
             path: None,
         }
     }
@@ -195,11 +238,31 @@ impl Prefs {
     pub fn save(&self) -> Result<(), String> {
         let Some(path) = &self.path else { return Ok(()) };
         let tmp = path.with_extension("json.tmp");
+        let mut alerts_obj = serde_json::Map::new();
+        for (k, t) in &self.alerts {
+            if let Some(s) = t.sanitized() {
+                let mut entry = serde_json::Map::new();
+                if let Some(w) = s.warn {
+                    entry.insert("warn".into(), serde_json::json!(w));
+                }
+                if let Some(c) = s.crit {
+                    entry.insert("crit".into(), serde_json::json!(c));
+                }
+                alerts_obj.insert(k.clone(), serde_json::Value::Object(entry));
+            }
+        }
+        let favorites: Vec<&str> = self.favorites.iter().take(MAX_FAVORITES).map(String::as_str).collect();
+        let hidden: Vec<&str> = self.hidden.iter().take(MAX_HIDDEN).map(String::as_str).collect();
+        let collapsed: Vec<&str> = self.collapsed_groups.iter().take(MAX_COLLAPSED).map(String::as_str).collect();
         let json = serde_json::to_vec_pretty(&serde_json::json!({
             "theme": self.theme.key(), "close_to_tray": self.close_to_tray, "check_updates": self.check_updates,
             "notify_alerts": self.notify_alerts, "auto_record": self.auto_record, "lang": self.lang.key(),
-            "tray_sensor": self.tray_sensor, "alerts": self.alerts,
+            "tray_sensor": self.tray_sensor, "alerts": alerts_obj,
+            "favorites": favorites, "hidden": hidden, "collapsed_groups": collapsed,
+            "interval_ms": hwax_protocol::clamp_interval(self.interval_ms),
             "widget_sensors": self.widget_sensors, "widget_pos": self.widget_pos,
+            "widget_alpha": self.widget_alpha.clamp(140, 255),
+            "widget_horizontal": self.widget_horizontal,
         }))
         .map_err(|e| e.to_string())?;
         path.parent()
@@ -210,6 +273,31 @@ impl Prefs {
     }
 }
 
+fn parse_set(v: &serde_json::Value, key: &str, cap: usize) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    if let Some(arr) = v.get(key).and_then(serde_json::Value::as_array) {
+        for item in arr {
+            if let Some(s) = item.as_str().filter(|s| !s.is_empty()) {
+                if out.len() >= cap {
+                    break;
+                }
+                out.insert(s.to_owned());
+            }
+        }
+    }
+    out
+}
+
+fn parse_alert(val: &serde_json::Value) -> Option<AlertThreshold> {
+    if let Some(n) = val.as_f64() {
+        return n.is_finite().then_some(AlertThreshold { warn: Some(n), crit: None });
+    }
+    let obj = val.as_object()?;
+    let warn = obj.get("warn").and_then(serde_json::Value::as_f64);
+    let crit = obj.get("crit").and_then(serde_json::Value::as_f64);
+    AlertThreshold { warn, crit }.sanitized()
+}
+
 fn parse(bytes: &[u8]) -> Prefs {
     let v = serde_json::from_slice::<serde_json::Value>(bytes).unwrap_or_default();
     let flag = |k, def| v.get(k).and_then(serde_json::Value::as_bool).unwrap_or(def);
@@ -217,10 +305,18 @@ fn parse(bytes: &[u8]) -> Prefs {
     let alerts = v
         .get("alerts")
         .and_then(serde_json::Value::as_object)
-        .map(|m| m.iter().filter_map(|(k, t)| Some((k.clone(), t.as_f64().filter(|t| t.is_finite())?))).collect())
+        .map(|m| m.iter().filter_map(|(k, t)| Some((k.clone(), parse_alert(t)?))).collect())
         .unwrap_or_default();
     let lang = v.get("lang").and_then(|l| Lang::from_key(l.as_str()?)).unwrap_or_default();
     let tray_sensor = v.get("tray_sensor").and_then(serde_json::Value::as_str).map(str::to_owned);
+    let favorites = parse_set(&v, "favorites", MAX_FAVORITES);
+    let hidden = parse_set(&v, "hidden", MAX_HIDDEN);
+    let collapsed_groups = parse_set(&v, "collapsed_groups", MAX_COLLAPSED);
+    let interval_ms = v
+        .get("interval_ms")
+        .and_then(serde_json::Value::as_u64)
+        .map(hwax_protocol::clamp_interval)
+        .unwrap_or(hwax_protocol::DEFAULT_INTERVAL_MS);
     let widget_sensors = v.get("widget_sensors").and_then(serde_json::Value::as_array).map(|arr| {
         let mut out = Vec::new();
         for item in arr {
@@ -243,6 +339,11 @@ fn parse(bytes: &[u8]) -> Prefs {
         let y = i32::try_from(arr[1].as_i64()?).ok()?;
         Some([x, y])
     });
+    let widget_alpha = v
+        .get("widget_alpha")
+        .and_then(serde_json::Value::as_u64)
+        .map(|a| a.clamp(140, 255) as u8)
+        .unwrap_or(DEFAULT_WIDGET_ALPHA);
     Prefs {
         theme,
         close_to_tray: flag("close_to_tray", true),
@@ -252,8 +353,14 @@ fn parse(bytes: &[u8]) -> Prefs {
         lang,
         tray_sensor,
         alerts,
+        favorites,
+        hidden,
+        collapsed_groups,
+        interval_ms,
         widget_sensors,
         widget_pos,
+        widget_alpha,
+        widget_horizontal: flag("widget_horizontal", false),
         path: None,
     }
 }
@@ -327,10 +434,42 @@ pub enum SensorIcon {
     DiskWrite,
     Time,
     Health,
+    Battery,
+    Throttle,
 }
 
 /// Maps a sensor descriptor to its row icon with zero heap allocations.
 pub fn sensor_icon(d: &SensorDescriptor) -> SensorIcon {
+    if d.id.contains(".throttle.") {
+        return SensorIcon::Throttle;
+    }
+    if d.category == SensorCategory::Battery {
+        return if d.id.ends_with(".power") {
+            SensorIcon::Power
+        } else if d.id.ends_with(".voltage") {
+            SensorIcon::Volt
+        } else if d.id.ends_with(".remaining_h") {
+            SensorIcon::Time
+        } else if d.id.ends_with(".health") {
+            SensorIcon::Health
+        } else {
+            SensorIcon::Battery
+        };
+    }
+    if d.category == SensorCategory::Network && d.unit == SensorUnit::Gigabyte {
+        return if d.id.ends_with(".tx_gb") { SensorIcon::NetUp } else { SensorIcon::NetDown };
+    }
+    if d.category == SensorCategory::Storage && d.id.starts_with("storage.vol.") {
+        return SensorIcon::Storage;
+    }
+    if d.category == SensorCategory::Storage && d.id.ends_with(".active") {
+        return SensorIcon::Load;
+    }
+    if d.category == SensorCategory::Storage
+        && (d.id.ends_with(".crit_warn") || d.id.ends_with(".media_errors") || d.id.ends_with(".unsafe_shutdowns"))
+    {
+        return SensorIcon::Health;
+    }
     match d.unit {
         SensorUnit::Celsius => SensorIcon::Temp,
         SensorUnit::Percent => {
@@ -388,134 +527,226 @@ pub enum ValueStatus {
     Bad,
 }
 
-/// Classifies a sensor reading into a semantic status tone, taking an optional user alert threshold into account.
-pub fn value_status(d: &SensorDescriptor, v: f64, alert: Option<f64>) -> ValueStatus {
+/// Classifies a sensor reading into a semantic status tone, taking optional dual user alert thresholds into account.
+pub fn value_status(d: &SensorDescriptor, v: f64, alert: Option<AlertThreshold>) -> ValueStatus {
     if !v.is_finite() {
         return ValueStatus::Neutral;
     }
     let has_max = d.max_expected.is_finite() && d.max_expected > 0.0;
-    let base = match d.unit {
-        SensorUnit::Celsius => {
-            let (mut cool_max, mut warn_at, mut bad_at): (f64, f64, f64) = if d.category == SensorCategory::Storage {
-                (40.0, 55.0, 70.0)
-            } else if d.id.ends_with(".temp.hotspot")
-                || d.id.ends_with(".temp.memory")
-                || (d.max_expected.is_finite() && d.max_expected >= 105.0)
-            {
-                (50.0, 80.0, 95.0)
-            } else {
-                (45.0, 70.0, 85.0)
-            };
-            if has_max {
-                bad_at = bad_at.min(d.max_expected * 0.95);
-                warn_at = warn_at.min(d.max_expected * 0.85).min(bad_at);
-                cool_max = cool_max.min(warn_at);
-            }
-            if v >= bad_at {
+    let base = if d.id.contains(".throttle.") {
+        if v < 0.5 {
+            ValueStatus::Ok
+        } else {
+            ValueStatus::Bad
+        }
+    } else if d.category == SensorCategory::Battery {
+        if d.id.ends_with(".charge") {
+            if v <= 15.0 {
                 ValueStatus::Bad
-            } else if v >= warn_at {
+            } else if v <= 30.0 {
                 ValueStatus::Warn
-            } else if v <= cool_max {
+            } else if v >= 80.0 {
+                ValueStatus::Ok
+            } else {
                 ValueStatus::Cool
+            }
+        } else if d.id.ends_with(".health") {
+            if v < 60.0 {
+                ValueStatus::Bad
+            } else if v < 80.0 {
+                ValueStatus::Warn
             } else {
                 ValueStatus::Ok
             }
-        }
-        SensorUnit::Percent => {
-            if d.category == SensorCategory::Storage && (d.id.ends_with(".life") || d.id.ends_with(".spare")) {
-                if v < 20.0 {
-                    ValueStatus::Bad
-                } else if v < 50.0 {
-                    ValueStatus::Warn
-                } else {
-                    ValueStatus::Ok
-                }
-            } else if v >= 90.0 {
-                ValueStatus::Bad
-            } else if v >= 70.0 {
-                ValueStatus::Warn
-            } else if v < 25.0 {
-                ValueStatus::Cool
-            } else {
+        } else if d.id.ends_with(".ac") {
+            if v >= 0.5 {
                 ValueStatus::Ok
-            }
-        }
-        SensorUnit::Count => {
-            if d.category == SensorCategory::Storage {
-                if v < 0.5 {
-                    ValueStatus::Ok
-                } else if d.id.ends_with(".uncorrectable") || d.id.ends_with(".pending") || v >= 10.0 {
-                    ValueStatus::Bad
-                } else {
-                    ValueStatus::Warn
-                }
             } else {
-                ValueStatus::Neutral
+                ValueStatus::Cool
             }
+        } else {
+            ValueStatus::Neutral
         }
-        SensorUnit::Megabyte | SensorUnit::Gigabyte => {
-            if d.id.ends_with(".total_mb") || d.id.ends_with(".total_gb") || d.category == SensorCategory::Storage {
-                ValueStatus::Neutral
-            } else if has_max {
-                let frac = v / d.max_expected;
-                if d.id.ends_with(".available_gb") || d.id.ends_with(".available_mb") {
-                    if frac <= 0.10 {
+    } else {
+        match d.unit {
+            SensorUnit::Celsius => {
+                let (mut cool_max, mut warn_at, mut bad_at): (f64, f64, f64) = if d.category == SensorCategory::Storage
+                {
+                    (40.0, 55.0, 70.0)
+                } else if d.id.ends_with(".temp.hotspot")
+                    || d.id.ends_with(".temp.memory")
+                    || (d.max_expected.is_finite() && d.max_expected >= 105.0)
+                {
+                    (50.0, 80.0, 95.0)
+                } else {
+                    (45.0, 70.0, 85.0)
+                };
+                if has_max {
+                    bad_at = bad_at.min(d.max_expected * 0.95);
+                    warn_at = warn_at.min(d.max_expected * 0.85).min(bad_at);
+                    cool_max = cool_max.min(warn_at);
+                }
+                if v >= bad_at {
+                    ValueStatus::Bad
+                } else if v >= warn_at {
+                    ValueStatus::Warn
+                } else if v <= cool_max {
+                    ValueStatus::Cool
+                } else {
+                    ValueStatus::Ok
+                }
+            }
+            SensorUnit::Percent => {
+                if d.category == SensorCategory::Storage && (d.id.ends_with(".life") || d.id.ends_with(".spare")) {
+                    if v < 20.0 {
                         ValueStatus::Bad
-                    } else if frac <= 0.25 {
+                    } else if v < 50.0 {
                         ValueStatus::Warn
                     } else {
                         ValueStatus::Ok
                     }
-                } else if frac >= 0.90 {
+                } else if d.category == SensorCategory::Storage
+                    && d.id.starts_with("storage.vol.")
+                    && d.id.ends_with(".used_pct")
+                {
+                    if v >= 90.0 {
+                        ValueStatus::Bad
+                    } else if v >= 80.0 {
+                        ValueStatus::Warn
+                    } else if v < 50.0 {
+                        ValueStatus::Cool
+                    } else {
+                        ValueStatus::Ok
+                    }
+                } else if v >= 90.0 {
                     ValueStatus::Bad
-                } else if frac >= 0.70 {
+                } else if v >= 70.0 {
                     ValueStatus::Warn
-                } else if frac < 0.25 {
+                } else if v < 25.0 {
                     ValueStatus::Cool
                 } else {
                     ValueStatus::Ok
                 }
-            } else {
-                ValueStatus::Neutral
             }
-        }
-        SensorUnit::Watt => {
-            if has_max {
-                let frac = v / d.max_expected;
-                if frac >= 0.92 {
-                    ValueStatus::Bad
-                } else if frac >= 0.75 {
-                    ValueStatus::Warn
-                } else if frac < 0.25 {
+            SensorUnit::Count => {
+                if d.category == SensorCategory::Storage {
+                    if d.id.ends_with(".unsafe_shutdowns") {
+                        ValueStatus::Neutral
+                    } else if d.id.ends_with(".media_errors") || d.id.ends_with(".crit_warn") {
+                        if v < 0.5 {
+                            ValueStatus::Ok
+                        } else {
+                            ValueStatus::Bad
+                        }
+                    } else if v < 0.5 {
+                        ValueStatus::Ok
+                    } else if d.id.ends_with(".uncorrectable") || d.id.ends_with(".pending") || v >= 10.0 {
+                        ValueStatus::Bad
+                    } else {
+                        ValueStatus::Warn
+                    }
+                } else {
+                    ValueStatus::Neutral
+                }
+            }
+            SensorUnit::Megabyte | SensorUnit::Gigabyte => {
+                if d.category == SensorCategory::Network && d.unit == SensorUnit::Gigabyte {
+                    ValueStatus::Neutral
+                } else if d.category == SensorCategory::Storage && d.id.starts_with("storage.vol.") {
+                    if has_max {
+                        let frac = v / d.max_expected;
+                        if d.id.ends_with(".used_gb") {
+                            if frac >= 0.90 {
+                                ValueStatus::Bad
+                            } else if frac >= 0.80 {
+                                ValueStatus::Warn
+                            } else if frac < 0.50 {
+                                ValueStatus::Cool
+                            } else {
+                                ValueStatus::Ok
+                            }
+                        } else if d.id.ends_with(".free_gb") {
+                            if frac <= 0.10 {
+                                ValueStatus::Bad
+                            } else if frac <= 0.20 {
+                                ValueStatus::Warn
+                            } else {
+                                ValueStatus::Ok
+                            }
+                        } else {
+                            ValueStatus::Neutral
+                        }
+                    } else {
+                        ValueStatus::Neutral
+                    }
+                } else if d.id.ends_with(".total_mb")
+                    || d.id.ends_with(".total_gb")
+                    || d.category == SensorCategory::Storage
+                {
+                    ValueStatus::Neutral
+                } else if has_max {
+                    let frac = v / d.max_expected;
+                    if d.id.ends_with(".available_gb") || d.id.ends_with(".available_mb") {
+                        if frac <= 0.10 {
+                            ValueStatus::Bad
+                        } else if frac <= 0.25 {
+                            ValueStatus::Warn
+                        } else {
+                            ValueStatus::Ok
+                        }
+                    } else if frac >= 0.90 {
+                        ValueStatus::Bad
+                    } else if frac >= 0.70 {
+                        ValueStatus::Warn
+                    } else if frac < 0.25 {
+                        ValueStatus::Cool
+                    } else {
+                        ValueStatus::Ok
+                    }
+                } else {
+                    ValueStatus::Neutral
+                }
+            }
+            SensorUnit::Watt => {
+                if has_max {
+                    let frac = v / d.max_expected;
+                    if frac >= 0.92 {
+                        ValueStatus::Bad
+                    } else if frac >= 0.75 {
+                        ValueStatus::Warn
+                    } else if frac < 0.25 {
+                        ValueStatus::Cool
+                    } else {
+                        ValueStatus::Ok
+                    }
+                } else {
+                    ValueStatus::Neutral
+                }
+            }
+            SensorUnit::Rpm => {
+                if v <= 0.0 {
                     ValueStatus::Cool
+                } else if has_max {
+                    let frac = v / d.max_expected;
+                    if frac >= 0.90 {
+                        ValueStatus::Bad
+                    } else if frac >= 0.70 {
+                        ValueStatus::Warn
+                    } else {
+                        ValueStatus::Ok
+                    }
                 } else {
-                    ValueStatus::Ok
+                    ValueStatus::Neutral
                 }
-            } else {
+            }
+            SensorUnit::Mhz | SensorUnit::Volt | SensorUnit::Kbps | SensorUnit::Mbps | SensorUnit::Hour => {
                 ValueStatus::Neutral
             }
-        }
-        SensorUnit::Rpm => {
-            if v <= 0.0 {
-                ValueStatus::Cool
-            } else if has_max {
-                let frac = v / d.max_expected;
-                if frac >= 0.90 {
-                    ValueStatus::Bad
-                } else if frac >= 0.70 {
-                    ValueStatus::Warn
-                } else {
-                    ValueStatus::Ok
-                }
-            } else {
-                ValueStatus::Neutral
-            }
-        }
-        SensorUnit::Mhz | SensorUnit::Volt | SensorUnit::Kbps | SensorUnit::Mbps | SensorUnit::Hour => {
-            ValueStatus::Neutral
         }
     };
-    if alert.is_some_and(|t| t.is_finite() && v >= t) && base != ValueStatus::Bad {
+    if alert.and_then(|a| a.crit).is_some_and(|c| c.is_finite() && v >= c) {
+        ValueStatus::Bad
+    } else if alert.and_then(|a| a.warn).is_some_and(|w| w.is_finite() && v >= w) && base != ValueStatus::Bad {
         ValueStatus::Warn
     } else {
         base
@@ -599,6 +830,17 @@ pub fn push_history(buf: &mut VecDeque<f64>, v: f64) {
         buf.pop_front();
     }
     buf.push_back(v);
+}
+
+/// Fixed-size timestamped ring for the expanded multi-sensor chart.
+pub fn push_chart_history(buf: &mut VecDeque<(f64, f64)>, t: f64, v: f64) {
+    if !t.is_finite() || !v.is_finite() {
+        return;
+    }
+    if buf.len() == CHART_HISTORY_LEN {
+        buf.pop_front();
+    }
+    buf.push_back((t, v));
 }
 
 /// Virtual sensor id for estimated total power (never sent to the daemon).
@@ -727,20 +969,47 @@ mod tests {
 
         assert!(Pill::Ram.matches(SensorCategory::Memory));
         assert!(Pill::Net.matches(SensorCategory::Network));
+        assert!(Pill::Battery.matches(SensorCategory::Battery));
+        assert!(!Pill::Fav.matches(SensorCategory::Cpu));
         assert!(!Pill::Cpu.matches(SensorCategory::Gpu));
         assert!(Pill::ALL.iter().filter(|p| p.matches(SensorCategory::Motherboard)).eq([&Pill::All, &Pill::Mb]));
+        assert_eq!(Pill::ALL.iter().filter(|p| p.matches(SensorCategory::Battery)).count(), 2);
         assert_eq!(format_parts(1.5, SensorUnit::Mbps), ("1.50".into(), "MB/s"));
         assert_eq!(series_template("CPU Thread #12 Load").as_deref(), Some("CPU Thread Load"));
         assert_eq!(series_template("GPU Fan #0").as_deref(), Some("GPU Fan"));
         assert_eq!(series_template("CPU Total Load"), None);
+
+        let mut ch = VecDeque::with_capacity(CHART_HISTORY_LEN);
+        push_chart_history(&mut ch, f64::NAN, 10.0);
+        push_chart_history(&mut ch, 1.0, f64::INFINITY);
+        assert!(ch.is_empty());
+        for i in 0..(CHART_HISTORY_LEN + 50) {
+            push_chart_history(&mut ch, i as f64, (i * 2) as f64);
+        }
+        assert_eq!(ch.len(), CHART_HISTORY_LEN);
+        assert_eq!((ch.front().copied(), ch.back().copied()), (Some((50.0, 100.0)), Some((349.0, 698.0))));
     }
 
     #[test]
     fn prefs_roundtrip_and_tolerance() {
         let dir = std::env::temp_dir().join(format!("hwax-prefs-{}", std::process::id()));
         let mut p = Prefs { path: Some(dir.join("ui.json")), ..Prefs::default() };
+        p.favorites.insert("cpu.0.temp.package".into());
+        p.hidden.insert("mb.0.volt.0".into());
+        p.collapsed_groups.insert("Storage|NVMe".into());
+        p.alerts.insert("cpu.0.temp.package".into(), AlertThreshold { warn: Some(75.0), crit: Some(90.0) });
+        p.alerts.insert("gpu.0.temp.core".into(), AlertThreshold { warn: None, crit: Some(88.0) });
+        p.interval_ms = 500;
+        p.widget_alpha = 180;
+        p.widget_horizontal = true;
         p.set_theme(ThemeChoice::System).unwrap();
-        assert_eq!(parse(&std::fs::read(dir.join("ui.json")).unwrap()).theme, ThemeChoice::System);
+        let loaded = parse(&std::fs::read(dir.join("ui.json")).unwrap());
+        assert_eq!(loaded.theme, ThemeChoice::System);
+        assert_eq!(loaded.favorites, p.favorites);
+        assert_eq!(loaded.hidden, p.hidden);
+        assert_eq!(loaded.collapsed_groups, p.collapsed_groups);
+        assert_eq!(loaded.alerts, p.alerts);
+        assert_eq!((loaded.interval_ms, loaded.widget_alpha, loaded.widget_horizontal), (500, 180, true));
         assert!(!dir.join("ui.json.tmp").exists());
         let _ = std::fs::remove_dir_all(&dir);
         for bad in [&b""[..], b"{", b"[]", br#"{"theme":"neon"}"#, br#"{"theme":3,"auto_record":"yes"}"#] {
@@ -749,14 +1018,43 @@ mod tests {
                 (d.theme, d.close_to_tray, d.check_updates, d.auto_record),
                 (ThemeChoice::Dark, true, true, false)
             );
+            assert_eq!(
+                (d.interval_ms, d.widget_alpha, d.widget_horizontal),
+                (hwax_protocol::DEFAULT_INTERVAL_MS, DEFAULT_WIDGET_ALPHA, false)
+            );
         }
-        let l = parse(br#"{"theme":"light","close_to_tray":false,"notify_alerts":false,"auto_record":true,"tray_sensor":"","alerts":{"a":90,"b":"x"}}"#);
+        // Backward-compatible legacy numeric alerts + new object alerts + invalid entries filtered out.
+        let l = parse(
+            br#"{"theme":"light","close_to_tray":false,"notify_alerts":false,"auto_record":true,"tray_sensor":"","alerts":{"a":90,"b":"x","c":{"warn":70,"crit":85},"d":{"warn":null,"crit":"bad"},"e":{"crit":95}}}"#,
+        );
         assert_eq!(
             (l.theme, l.close_to_tray, l.check_updates, l.notify_alerts, l.auto_record),
             (ThemeChoice::Light, false, true, false, true)
         );
-        assert_eq!((l.tray_sensor.as_deref(), l.alerts.len(), l.alerts.get("a")), (Some(""), 1, Some(&90.0)));
+        assert_eq!(l.tray_sensor.as_deref(), Some(""));
+        assert_eq!(l.alerts.len(), 3);
+        assert_eq!(l.alerts.get("a"), Some(&AlertThreshold { warn: Some(90.0), crit: None }));
+        assert_eq!(l.alerts.get("c"), Some(&AlertThreshold { warn: Some(70.0), crit: Some(85.0) }));
+        assert_eq!(l.alerts.get("e"), Some(&AlertThreshold { warn: None, crit: Some(95.0) }));
         assert!(parse(b"{}").tray_sensor.is_none());
+
+        // Caps and clamping.
+        let many = |n: usize| (0..n).map(|i| format!("\"s{i}\"")).collect::<Vec<_>>().join(",");
+        let raw = format!(
+            r#"{{"favorites":[{}],"hidden":[{}],"collapsed_groups":[{}],"interval_ms":10,"widget_alpha":50}}"#,
+            many(MAX_FAVORITES + 10),
+            many(MAX_HIDDEN + 10),
+            many(MAX_COLLAPSED + 10)
+        );
+        let c = parse(raw.as_bytes());
+        assert_eq!(c.favorites.len(), MAX_FAVORITES);
+        assert_eq!(c.hidden.len(), MAX_HIDDEN);
+        assert_eq!(c.collapsed_groups.len(), MAX_COLLAPSED);
+        assert_eq!(c.interval_ms, hwax_protocol::MIN_INTERVAL_MS);
+        assert_eq!(c.widget_alpha, 140);
+        let hi = parse(br#"{"interval_ms":999999,"widget_alpha":999}"#);
+        assert_eq!(hi.interval_ms, hwax_protocol::MAX_INTERVAL_MS);
+        assert_eq!(hi.widget_alpha, 255);
     }
 
     #[test]
@@ -885,6 +1183,23 @@ mod tests {
             ("storage.0.write_mbps", SensorCategory::Storage, SensorUnit::Mbps, SensorIcon::DiskWrite),
             ("storage.0.power_on_hours", SensorCategory::Storage, SensorUnit::Hour, SensorIcon::Time),
             ("storage.0.smart.realloc", SensorCategory::Storage, SensorUnit::Count, SensorIcon::Health),
+            ("storage.0.active", SensorCategory::Storage, SensorUnit::Percent, SensorIcon::Load),
+            ("storage.0.crit_warn", SensorCategory::Storage, SensorUnit::Count, SensorIcon::Health),
+            ("storage.0.media_errors", SensorCategory::Storage, SensorUnit::Count, SensorIcon::Health),
+            ("storage.0.unsafe_shutdowns", SensorCategory::Storage, SensorUnit::Count, SensorIcon::Health),
+            ("storage.vol.C.used_pct", SensorCategory::Storage, SensorUnit::Percent, SensorIcon::Storage),
+            ("storage.vol.C.used_gb", SensorCategory::Storage, SensorUnit::Gigabyte, SensorIcon::Storage),
+            ("storage.vol.C.free_gb", SensorCategory::Storage, SensorUnit::Gigabyte, SensorIcon::Storage),
+            ("net.0.rx_gb", SensorCategory::Network, SensorUnit::Gigabyte, SensorIcon::NetDown),
+            ("net.0.tx_gb", SensorCategory::Network, SensorUnit::Gigabyte, SensorIcon::NetUp),
+            ("cpu.0.throttle.thermal", SensorCategory::Cpu, SensorUnit::Count, SensorIcon::Throttle),
+            ("gpu.0.throttle.power", SensorCategory::Gpu, SensorUnit::Count, SensorIcon::Throttle),
+            ("battery.0.charge", SensorCategory::Battery, SensorUnit::Percent, SensorIcon::Battery),
+            ("battery.0.ac", SensorCategory::Battery, SensorUnit::Count, SensorIcon::Battery),
+            ("battery.0.power", SensorCategory::Battery, SensorUnit::Watt, SensorIcon::Power),
+            ("battery.0.voltage", SensorCategory::Battery, SensorUnit::Volt, SensorIcon::Volt),
+            ("battery.0.remaining_h", SensorCategory::Battery, SensorUnit::Hour, SensorIcon::Time),
+            ("battery.0.health", SensorCategory::Battery, SensorUnit::Percent, SensorIcon::Health),
         ];
         for (id, cat, unit, expected) in cases {
             assert_eq!(sensor_icon(&mk_desc(id, cat, unit, 100.0)), expected, "id={id}");
@@ -1009,15 +1324,90 @@ mod tests {
             assert_eq!(value_status(&mk_desc("x", SensorCategory::Cpu, unit, 100.0), 50.0, None), ValueStatus::Neutral);
         }
 
-        // User alert promotion and non-finite alert ignored.
-        assert_eq!(value_status(&cpu_t, 40.0, Some(35.0)), ValueStatus::Warn);
-        assert_eq!(value_status(&cpu_t, 55.0, Some(50.0)), ValueStatus::Warn);
-        assert_eq!(value_status(&cpu_t, 90.0, Some(50.0)), ValueStatus::Bad);
-        assert_eq!(value_status(&cpu_t, 40.0, Some(f64::NAN)), ValueStatus::Cool);
-        assert_eq!(value_status(&cpu_t, 40.0, Some(f64::NEG_INFINITY)), ValueStatus::Cool);
+        // User alert promotion (warn + crit) and non-finite alerts ignored.
+        let warn_only = |w| Some(AlertThreshold { warn: Some(w), crit: None });
+        let crit_only = |c| Some(AlertThreshold { warn: None, crit: Some(c) });
+        let both = |w, c| Some(AlertThreshold { warn: Some(w), crit: Some(c) });
+        assert_eq!(value_status(&cpu_t, 40.0, warn_only(35.0)), ValueStatus::Warn);
+        assert_eq!(value_status(&cpu_t, 55.0, warn_only(50.0)), ValueStatus::Warn);
+        assert_eq!(value_status(&cpu_t, 90.0, warn_only(50.0)), ValueStatus::Bad);
+        assert_eq!(value_status(&cpu_t, 40.0, crit_only(35.0)), ValueStatus::Bad);
+        assert_eq!(value_status(&cpu_t, 60.0, both(55.0, 75.0)), ValueStatus::Warn);
+        assert_eq!(value_status(&cpu_t, 76.0, both(55.0, 75.0)), ValueStatus::Bad);
+        assert_eq!(value_status(&cpu_t, 40.0, warn_only(f64::NAN)), ValueStatus::Cool);
+        assert_eq!(value_status(&cpu_t, 40.0, both(f64::NEG_INFINITY, f64::INFINITY)), ValueStatus::Cool);
+
+        // Throttle sensors.
+        for id in ["cpu.0.throttle.thermal", "gpu.0.throttle.power"] {
+            let d = mk_desc(id, SensorCategory::Cpu, SensorUnit::Count, 1.0);
+            assert_eq!(value_status(&d, 0.0, None), ValueStatus::Ok);
+            assert_eq!(value_status(&d, 1.0, None), ValueStatus::Bad);
+        }
+
+        // Battery sensors.
+        let b_chg = mk_desc("battery.0.charge", SensorCategory::Battery, SensorUnit::Percent, 100.0);
+        assert_eq!(value_status(&b_chg, 15.0, None), ValueStatus::Bad);
+        assert_eq!(value_status(&b_chg, 25.0, None), ValueStatus::Warn);
+        assert_eq!(value_status(&b_chg, 50.0, None), ValueStatus::Cool);
+        assert_eq!(value_status(&b_chg, 80.0, None), ValueStatus::Ok);
+        let b_hlth = mk_desc("battery.0.health", SensorCategory::Battery, SensorUnit::Percent, 100.0);
+        assert_eq!(value_status(&b_hlth, 59.0, None), ValueStatus::Bad);
+        assert_eq!(value_status(&b_hlth, 75.0, None), ValueStatus::Warn);
+        assert_eq!(value_status(&b_hlth, 85.0, None), ValueStatus::Ok);
+        let b_ac = mk_desc("battery.0.ac", SensorCategory::Battery, SensorUnit::Count, 1.0);
+        assert_eq!(value_status(&b_ac, 1.0, None), ValueStatus::Ok);
+        assert_eq!(value_status(&b_ac, 0.0, None), ValueStatus::Cool);
+        for (id, unit) in [
+            ("battery.0.power", SensorUnit::Watt),
+            ("battery.0.voltage", SensorUnit::Volt),
+            ("battery.0.remaining_h", SensorUnit::Hour),
+        ] {
+            assert_eq!(value_status(&mk_desc(id, SensorCategory::Battery, unit, 100.0), 10.0, None), ValueStatus::Neutral);
+        }
+
+        // Storage SMART / volume / network GB.
+        assert_eq!(
+            value_status(&mk_desc("storage.0.unsafe_shutdowns", SensorCategory::Storage, SensorUnit::Count, 0.0), 5.0, None),
+            ValueStatus::Neutral
+        );
+        for id in ["storage.0.media_errors", "storage.0.crit_warn"] {
+            let d = mk_desc(id, SensorCategory::Storage, SensorUnit::Count, 0.0);
+            assert_eq!(value_status(&d, 0.0, None), ValueStatus::Ok);
+            assert_eq!(value_status(&d, 1.0, None), ValueStatus::Bad);
+        }
+        let vol_pct = mk_desc("storage.vol.C.used_pct", SensorCategory::Storage, SensorUnit::Percent, 100.0);
+        assert_eq!(value_status(&vol_pct, 40.0, None), ValueStatus::Cool);
+        assert_eq!(value_status(&vol_pct, 60.0, None), ValueStatus::Ok);
+        assert_eq!(value_status(&vol_pct, 80.0, None), ValueStatus::Warn);
+        assert_eq!(value_status(&vol_pct, 90.0, None), ValueStatus::Bad);
+        let vol_used = mk_desc("storage.vol.C.used_gb", SensorCategory::Storage, SensorUnit::Gigabyte, 100.0);
+        assert_eq!(value_status(&vol_used, 40.0, None), ValueStatus::Cool);
+        assert_eq!(value_status(&vol_used, 60.0, None), ValueStatus::Ok);
+        assert_eq!(value_status(&vol_used, 80.0, None), ValueStatus::Warn);
+        assert_eq!(value_status(&vol_used, 90.0, None), ValueStatus::Bad);
+        let vol_free = mk_desc("storage.vol.C.free_gb", SensorCategory::Storage, SensorUnit::Gigabyte, 100.0);
+        assert_eq!(value_status(&vol_free, 10.0, None), ValueStatus::Bad);
+        assert_eq!(value_status(&vol_free, 20.0, None), ValueStatus::Warn);
+        assert_eq!(value_status(&vol_free, 50.0, None), ValueStatus::Ok);
+        assert_eq!(
+            value_status(&mk_desc("net.0.rx_gb", SensorCategory::Network, SensorUnit::Gigabyte, 100.0), 50.0, None),
+            ValueStatus::Neutral
+        );
+        assert_eq!(
+            value_status(&mk_desc("net.0.tx_gb", SensorCategory::Network, SensorUnit::Gigabyte, 100.0), 50.0, None),
+            ValueStatus::Neutral
+        );
+        let commit_pct = mk_desc("ram.0.commit_load", SensorCategory::Memory, SensorUnit::Percent, 100.0);
+        assert_eq!(value_status(&commit_pct, 10.0, None), ValueStatus::Cool);
+        assert_eq!(value_status(&commit_pct, 75.0, None), ValueStatus::Warn);
+        assert_eq!(value_status(&commit_pct, 92.0, None), ValueStatus::Bad);
+        let commit_gb = mk_desc("ram.0.committed_gb", SensorCategory::Memory, SensorUnit::Gigabyte, 64.0);
+        assert_eq!(value_status(&commit_gb, 8.0, None), ValueStatus::Cool);
+        assert_eq!(value_status(&commit_gb, 50.0, None), ValueStatus::Warn);
+        assert_eq!(value_status(&commit_gb, 60.0, None), ValueStatus::Bad);
 
         // NaN/Inf values and zero/negative/non-finite max_expected.
-        assert_eq!(value_status(&cpu_t, f64::NAN, Some(10.0)), ValueStatus::Neutral);
+        assert_eq!(value_status(&cpu_t, f64::NAN, warn_only(10.0)), ValueStatus::Neutral);
         assert_eq!(value_status(&cpu_t, f64::INFINITY, None), ValueStatus::Neutral);
         for bad_max in [0.0, -50.0, f64::NAN, f64::INFINITY] {
             assert_eq!(

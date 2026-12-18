@@ -14,12 +14,14 @@ mod update;
 
 use egui::{vec2, Align, Color32, CornerRadius, FontId, Layout, Margin, Rect, RichText, Sense, Ui};
 use egui_extras::{Column, TableBuilder};
-use egui_plot::{Line, Plot, PlotPoints};
+use egui_plot::{HLine, Line, LineStyle, Plot, PlotPoints};
 use hwax_protocol::{
     ClientMessage, DaemonSettings, KernelStatus, SensorCategory, SensorDescriptor, SensorId, SensorUnit, ServerMessage,
-    DEFAULT_INTERVAL_MS,
 };
-use model::{AlertState, AutoRecord, AutoRecordAction, Pill, Prefs, Stats, HISTORY_LEN, TOTAL_POWER_ID};
+use model::{
+    AlertState, AlertThreshold, AutoRecord, AutoRecordAction, Pill, Prefs, Stats, CHART_HISTORY_LEN, HISTORY_LEN,
+    MAX_CHART_SENSORS, TOTAL_POWER_ID,
+};
 use net::NetEvent;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
@@ -47,7 +49,11 @@ struct Editing {
 enum LabelAction {
     Start(String, String),
     Set(String, String),
+    ClearAlerts(String),
     ToggleWidget(String),
+    ToggleFavorite(String),
+    ToggleHidden(String),
+    ToggleChart(String),
     Cancel,
 }
 
@@ -59,7 +65,20 @@ fn sensor_key(id: &str) -> String {
     format!("sensor:{id}")
 }
 
-const ALERT_PREFIX: &str = "alert:";
+const ALERT_WARN_PREFIX: &str = "alert_warn:";
+const ALERT_CRIT_PREFIX: &str = "alert_crit:";
+const REFRESH_COOLDOWN: Duration = Duration::from_secs(3);
+const CHART_PANEL_H: f32 = 190.0;
+const INTERVAL_CHOICES: [(u64, &str); 4] = [(250, "250 ms"), (500, "500 ms"), (1000, "1 s"), (2000, "2 s")];
+const OPACITY_CHOICES: [(u8, &str); 4] = [(179, "70%"), (217, "85%"), (235, "92%"), (255, "100%")];
+
+fn alert_state_key(is_crit: bool, id: &str) -> String {
+    if is_crit {
+        format!("crit:{id}")
+    } else {
+        format!("warn:{id}")
+    }
+}
 
 fn hms(secs: u64) -> String {
     format!("{:02}:{:02}:{:02}", secs / 3600, secs / 60 % 60, secs % 60)
@@ -125,9 +144,11 @@ struct App {
     visible: Vec<usize>,
     visible_mask: Vec<bool>,
     sent: Option<Vec<SensorId>>,
+    sent_interval_ms: Option<u64>,
     labels: model::Labels,
     editing: Option<Editing>,
     prefs: Prefs,
+    show_hidden: bool,
     theme_dirty: bool,
     next_sys_check: Instant,
     settings_open: bool,
@@ -142,22 +163,29 @@ struct App {
     total_power_idx: Option<usize>,
     power_components: Vec<usize>,
     gpu_load_sensors: Vec<usize>,
-    alert_state: HashMap<SensorId, AlertState>,
+    alert_state: HashMap<String, AlertState>,
     balloons: Vec<(String, String)>,
     tray_idx: Option<usize>,
     compact: bool,
     drag_requested: bool,
-    widget_pos_save_at: Option<Instant>,
+    prefs_save_at: Option<Instant>,
+    refresh_cooldown_until: Option<Instant>,
+    chart_sensors: Vec<SensorId>,
+    chart_history: HashMap<SensorId, VecDeque<(f64, f64)>>,
+    chart_epoch: Instant,
 }
 
 const WIDGET_W: f64 = 256.0;
 const WIDGET_ROW_H: f32 = 24.0;
+const WIDGET_HORIZ_H: f64 = 34.0;
 
 const SYS_THEME_EVERY: Duration = Duration::from_secs(3);
 
 impl App {
     fn new(wake: shell::Waker) -> Self {
         let (tx, rx) = net::spawn(wake);
+        let prefs = Prefs::load();
+        let collapsed: HashSet<String> = prefs.collapsed_groups.iter().cloned().collect();
         App {
             tx,
             rx,
@@ -170,7 +198,7 @@ impl App {
             sensors: Vec::new(),
             index: HashMap::new(),
             groups: Vec::new(),
-            collapsed: HashSet::new(),
+            collapsed,
             tool_right: 340.0,
             pills_w: 0.0,
             open_series: HashSet::new(),
@@ -181,9 +209,11 @@ impl App {
             visible: Vec::new(),
             visible_mask: Vec::new(),
             sent: None,
+            sent_interval_ms: None,
             labels: model::Labels::load(),
             editing: None,
-            prefs: Prefs::load(),
+            prefs,
+            show_hidden: false,
             theme_dirty: true,
             next_sys_check: Instant::now(),
             settings_open: false,
@@ -202,7 +232,58 @@ impl App {
             tray_idx: None,
             compact: false,
             drag_requested: false,
-            widget_pos_save_at: None,
+            prefs_save_at: None,
+            refresh_cooldown_until: None,
+            chart_sensors: Vec::new(),
+            chart_history: HashMap::new(),
+            chart_epoch: Instant::now(),
+        }
+    }
+
+    fn schedule_prefs_save(&mut self) {
+        self.prefs_save_at = Some(Instant::now() + Duration::from_millis(500));
+    }
+
+    fn can_refresh(&self, now: Instant) -> bool {
+        matches!(self.conn, Conn::Connected) && self.refresh_cooldown_until.is_none_or(|at| now >= at)
+    }
+
+    fn request_refresh(&mut self, now: Instant) -> bool {
+        if !self.can_refresh(now) {
+            return false;
+        }
+        if self.tx.send(ClientMessage::SensorsRefresh).is_ok() {
+            self.refresh_cooldown_until = Some(now + REFRESH_COOLDOWN);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn toggle_favorite(&mut self, id: &str) {
+        if !self.prefs.favorites.remove(id) && self.prefs.favorites.len() < model::MAX_FAVORITES {
+            self.prefs.favorites.insert(id.to_owned());
+        }
+        if let Err(e) = self.prefs.save() {
+            self.last_error = Some(e);
+        }
+    }
+
+    fn toggle_hidden(&mut self, id: &str) {
+        if !self.prefs.hidden.remove(id) && self.prefs.hidden.len() < model::MAX_HIDDEN {
+            self.prefs.hidden.insert(id.to_owned());
+        }
+        if let Err(e) = self.prefs.save() {
+            self.last_error = Some(e);
+        }
+    }
+
+    fn toggle_chart_sensor(&mut self, id: &str) {
+        if let Some(pos) = self.chart_sensors.iter().position(|x| x == id) {
+            self.chart_sensors.remove(pos);
+            self.chart_history.remove(id);
+        } else if self.chart_sensors.len() < MAX_CHART_SENSORS {
+            self.chart_sensors.push(id.to_owned());
         }
     }
 
@@ -245,9 +326,14 @@ impl App {
     }
 
     fn compact_spec(&self) -> shell::CompactSpec {
-        let rows = self.widget_indices().len().max(1) as f64;
-        let h = 44.0 + rows * (f64::from(WIDGET_ROW_H) + 2.0);
-        shell::CompactSpec { size: [WIDGET_W, h], pos: self.prefs.widget_pos }
+        let count = self.widget_indices().len().max(1) as f64;
+        let size = if self.prefs.widget_horizontal {
+            let w = (118.0 + count * 108.0).clamp(240.0, 960.0);
+            [w, WIDGET_HORIZ_H]
+        } else {
+            [WIDGET_W, 44.0 + count * (f64::from(WIDGET_ROW_H) + 2.0)]
+        };
+        shell::CompactSpec { size, pos: self.prefs.widget_pos, alpha: self.prefs.widget_alpha.clamp(140, 255) }
     }
 
     fn display_name(&self, i: usize) -> &str {
@@ -295,13 +381,36 @@ impl App {
         TrayState { icon, balloons: std::mem::take(&mut self.balloons) }
     }
 
-    fn set_alert(&mut self, id: &str, text: &str) {
-        match (text.trim().is_empty(), model::parse_threshold(text)) {
-            (true, _) => drop(self.prefs.alerts.remove(id)),
-            (false, Some(t)) => drop(self.prefs.alerts.insert(id.to_owned(), t)),
-            (false, None) => return self.last_error = Some(tr().bad_threshold.into()),
+    fn set_alert(&mut self, id: &str, is_crit: bool, text: &str) {
+        let parsed = if text.trim().is_empty() {
+            None
+        } else if let Some(t) = model::parse_threshold(text) {
+            Some(t)
+        } else {
+            self.last_error = Some(tr().bad_threshold.into());
+            return;
+        };
+        let mut entry = self.prefs.alerts.get(id).copied().unwrap_or_default();
+        if is_crit {
+            entry.crit = parsed;
+        } else {
+            entry.warn = parsed;
         }
-        self.alert_state.remove(id);
+        if let Some(s) = entry.sanitized() {
+            self.prefs.alerts.insert(id.to_owned(), s);
+        } else {
+            self.prefs.alerts.remove(id);
+        }
+        self.alert_state.remove(&alert_state_key(is_crit, id));
+        if let Err(e) = self.prefs.save() {
+            self.last_error = Some(e);
+        }
+    }
+
+    fn clear_alerts(&mut self, id: &str) {
+        self.prefs.alerts.remove(id);
+        self.alert_state.remove(&alert_state_key(false, id));
+        self.alert_state.remove(&alert_state_key(true, id));
         if let Err(e) = self.prefs.save() {
             self.last_error = Some(e);
         }
@@ -311,12 +420,29 @@ impl App {
         let Some(&thr) = self.prefs.alerts.get(id).filter(|_| self.prefs.notify_alerts && v.is_finite()) else {
             return;
         };
-        if self.alert_state.entry(id.to_owned()).or_default().update(v, thr, now) {
-            let s = &self.sensors[i];
-            let (n, u) = model::format_parts(v, s.d.unit);
-            let (t, _) = model::format_parts(thr, s.d.unit);
-            let msg = (format!("HWAX: {} {n} {u}", self.display_name(i)), (tr().balloon_body)(&s.d.device, &t, u));
-            self.balloons.push(msg);
+        let crit_fired = thr
+            .crit
+            .is_some_and(|c| self.alert_state.entry(alert_state_key(true, id)).or_default().update(v, c, now));
+        let warn_fired = thr
+            .warn
+            .is_some_and(|w| self.alert_state.entry(alert_state_key(false, id)).or_default().update(v, w, now));
+        if crit_fired {
+            if let Some(c) = thr.crit {
+                let s = &self.sensors[i];
+                let (n, u) = model::format_parts(v, s.d.unit);
+                let (t, _) = model::format_parts(c, s.d.unit);
+                let msg =
+                    (format!("HWAX: {} {n} {u}", self.display_name(i)), (tr().alert_crit_body)(&s.d.device, &t, u));
+                self.balloons.push(msg);
+            }
+        } else if warn_fired && !thr.crit.is_some_and(|c| v >= c) {
+            if let Some(w) = thr.warn {
+                let s = &self.sensors[i];
+                let (n, u) = model::format_parts(v, s.d.unit);
+                let (t, _) = model::format_parts(w, s.d.unit);
+                let msg = (format!("HWAX: {} {n} {u}", self.display_name(i)), (tr().balloon_body)(&s.d.device, &t, u));
+                self.balloons.push(msg);
+            }
         }
     }
 
@@ -380,6 +506,7 @@ impl App {
                     self.conn = Conn::Connected;
                     self.list_ok = false;
                     self.sent = None;
+                    self.sent_interval_ms = None;
                 }
                 NetEvent::Disconnected { retry_in, error } => {
                     if !matches!(&self.conn, Conn::Retry { error: e, .. } if *e == error) {
@@ -387,6 +514,7 @@ impl App {
                     }
                     self.conn = Conn::Retry { at: Instant::now() + retry_in, error };
                     self.sent = None;
+                    self.sent_interval_ms = None;
                     self.pending_settings = false;
                 }
                 NetEvent::Msg(m) => self.on_message(m),
@@ -403,6 +531,7 @@ impl App {
             ServerMessage::SensorsListResult { sensors } => self.set_sensors(sensors),
             ServerMessage::Tick { mut values, .. } => {
                 let now = Instant::now();
+                let t_sec = now.saturating_duration_since(self.chart_epoch).as_secs_f64();
                 let mut power_tick = false;
                 let mut max_gpu_load: Option<f64> = None;
                 for (id, &v) in &values {
@@ -412,6 +541,15 @@ impl App {
                     if self.sparkline && self.visible_mask.get(i).copied().unwrap_or(false) {
                         model::push_history(
                             self.history.entry(i).or_insert_with(|| VecDeque::with_capacity(HISTORY_LEN)),
+                            v,
+                        );
+                    }
+                    if !self.chart_sensors.is_empty() && self.chart_sensors.iter().any(|c| c == id) {
+                        model::push_chart_history(
+                            self.chart_history
+                                .entry(id.clone())
+                                .or_insert_with(|| VecDeque::with_capacity(CHART_HISTORY_LEN)),
+                            t_sec,
                             v,
                         );
                     }
@@ -434,6 +572,15 @@ impl App {
                         if self.sparkline && self.visible_mask.get(tp).copied().unwrap_or(false) {
                             model::push_history(
                                 self.history.entry(tp).or_insert_with(|| VecDeque::with_capacity(HISTORY_LEN)),
+                                sum,
+                            );
+                        }
+                        if self.chart_sensors.iter().any(|c| c == TOTAL_POWER_ID) {
+                            model::push_chart_history(
+                                self.chart_history
+                                    .entry(TOTAL_POWER_ID.to_owned())
+                                    .or_insert_with(|| VecDeque::with_capacity(CHART_HISTORY_LEN)),
+                                t_sec,
                                 sum,
                             );
                         }
@@ -573,6 +720,7 @@ impl App {
         self.visible_mask = vec![false; self.sensors.len()];
         self.list_ok = true;
         self.sent = None;
+        self.sent_interval_ms = None;
         self.refresh_tray();
         self.refresh_search();
         self.compute_view();
@@ -604,9 +752,20 @@ impl App {
         }
     }
 
+    fn matches_pill(&self, s: &Sensor, p: Pill) -> bool {
+        if p == Pill::Fav {
+            self.prefs.favorites.contains(&s.d.id)
+        } else {
+            sensor_matches_pill(s, p)
+        }
+    }
+
     fn matches(&self, i: usize, q: &str) -> bool {
         let s = &self.sensors[i];
-        sensor_matches_pill(s, self.pill) && (q.is_empty() || s.search.contains(q))
+        if !self.show_hidden && self.prefs.hidden.contains(&s.d.id) {
+            return false;
+        }
+        self.matches_pill(s, self.pill) && (q.is_empty() || s.search.contains(q))
     }
 
     /// Rows to draw; `visible` (= the subscription) excludes collapsed groups and series.
@@ -685,6 +844,9 @@ impl App {
         if self.prefs.auto_record {
             extra.extend(&self.gpu_load_sensors);
         }
+        if !minimized {
+            extra.extend(self.chart_sensors.iter().filter_map(|id| self.index.get(id).copied()));
+        }
         extra.extend(self.tray_idx);
         let mut have = vec![false; self.sensors.len()];
         want.iter().for_each(|&i| have[i] = true);
@@ -699,17 +861,20 @@ impl App {
             }
         }
         want.retain(|&i| !model::is_virtual_sensor(&self.sensors[i].d.id));
-        let same = self
-            .sent
-            .as_ref()
-            .is_some_and(|s| s.len() == want.len() && s.iter().zip(&want).all(|(id, &i)| *id == self.sensors[i].d.id));
+        let interval_ms = hwax_protocol::clamp_interval(self.prefs.interval_ms);
+        let same = self.sent_interval_ms == Some(interval_ms)
+            && self
+                .sent
+                .as_ref()
+                .is_some_and(|s| s.len() == want.len() && s.iter().zip(&want).all(|(id, &i)| *id == self.sensors[i].d.id));
         if same {
             return;
         }
         let sensors: Vec<SensorId> = want.iter().map(|&i| self.sensors[i].d.id.clone()).collect();
-        let msg = ClientMessage::Subscribe { interval_ms: DEFAULT_INTERVAL_MS, sensors: sensors.clone() };
+        let msg = ClientMessage::Subscribe { interval_ms, sensors: sensors.clone() };
         if self.tx.send(msg).is_ok() {
             self.sent = Some(sensors);
+            self.sent_interval_ms = Some(interval_ms);
         }
     }
 
@@ -782,7 +947,11 @@ impl App {
             .map(|&p| {
                 self.sensors
                     .iter()
-                    .filter(|s| sensor_matches_pill(s, p) && (q.is_empty() || s.search.contains(&q)))
+                    .filter(|s| {
+                        (self.show_hidden || !self.prefs.hidden.contains(&s.d.id))
+                            && self.matches_pill(s, p)
+                            && (q.is_empty() || s.search.contains(&q))
+                    })
                     .count()
             })
             .collect();
@@ -815,6 +984,12 @@ impl App {
                     if theme::widget_button(ui, self.compact).on_hover_text(t.widget_tip).clicked() {
                         self.compact = !self.compact;
                         self.settings_open = false;
+                    }
+                    let now = Instant::now();
+                    let can_refresh = self.can_refresh(now);
+                    let r_tip = if can_refresh { t.refresh_tip } else { t.refresh_busy };
+                    if theme::refresh_button(ui, can_refresh).on_hover_text(r_tip).clicked() {
+                        self.request_refresh(now);
                     }
                     let rec_label = match &self.rec {
                         Some(r) => RichText::new(format!("{}  {}", t.rec_stop, hms(r.since.elapsed().as_secs())))
@@ -853,8 +1028,14 @@ impl App {
     /// Draws the category pills; returns their total width laid out on one line.
     fn pills(&mut self, ui: &mut Ui, counts: &[usize]) -> f32 {
         ui.spacing_mut().item_spacing.x = 6.0;
+        let show_fav = !self.prefs.favorites.is_empty() || self.pill == Pill::Fav;
+        let show_bat =
+            self.sensors.iter().any(|s| s.d.category == SensorCategory::Battery) || self.pill == Pill::Battery;
         let mut w = -6.0;
         for (p, &n) in Pill::ALL.into_iter().zip(counts) {
+            if (p == Pill::Fav && !show_fav) || (p == Pill::Battery && !show_bat) {
+                continue;
+            }
             let r = theme::pill(ui, p.label(), n, self.pill == p, accent(p.category()));
             w += r.rect.width() + 6.0;
             if r.clicked() {
@@ -942,12 +1123,26 @@ impl App {
             });
         });
         let mut pick: Option<Option<String>> = None;
+        let mut show_hidden_flip = false;
+        let mut pick_interval: Option<u64> = None;
+        let mut pick_alpha: Option<u8> = None;
+        let mut pick_horiz: Option<bool> = None;
         theme::card(ui, t.sections[2], |ui| {
             theme::setting_row(ui, true, t.notify_alerts, &[(t.notify_alerts_sub, dim)], 42.0, |ui| {
                 flip[2] = theme::toggle(ui, self.prefs.notify_alerts, "", true).clicked();
             });
             theme::setting_row(ui, false, t.auto_record, &[(t.auto_record_sub, dim)], 42.0, |ui| {
                 flip[3] = theme::toggle(ui, self.prefs.auto_record, "", true).clicked();
+            });
+            theme::setting_row(ui, false, t.show_hidden, &[(t.show_hidden_sub, dim)], 42.0, |ui| {
+                show_hidden_flip = theme::toggle(ui, self.show_hidden, "", true).clicked();
+            });
+            theme::setting_row(ui, false, t.interval, &[(t.interval_sub, dim)], 270.0, |ui| {
+                for &(ms, label) in INTERVAL_CHOICES.iter().rev() {
+                    if theme::chip(ui, label, self.prefs.interval_ms == ms).clicked() && self.prefs.interval_ms != ms {
+                        pick_interval = Some(ms);
+                    }
+                }
             });
             theme::setting_row(ui, false, t.tray_value, &[(t.tray_value_sub, dim)], 220.0, |ui| {
                 let cur = match self.prefs.tray_sensor.as_deref() {
@@ -972,7 +1167,44 @@ impl App {
                     });
                 });
             });
+            theme::setting_row(ui, false, t.widget_opacity, &[(t.widget_opacity_sub, dim)], 260.0, |ui| {
+                for &(a, label) in OPACITY_CHOICES.iter().rev() {
+                    if theme::chip(ui, label, self.prefs.widget_alpha == a).clicked() && self.prefs.widget_alpha != a {
+                        pick_alpha = Some(a);
+                    }
+                }
+            });
+            theme::setting_row(ui, false, t.widget_layout, &[], 220.0, |ui| {
+                for (h, label) in [(true, t.widget_horizontal), (false, t.widget_vertical)] {
+                    if theme::chip(ui, label, self.prefs.widget_horizontal == h).clicked()
+                        && self.prefs.widget_horizontal != h
+                    {
+                        pick_horiz = Some(h);
+                    }
+                }
+            });
         });
+        if show_hidden_flip {
+            self.show_hidden = !self.show_hidden;
+        }
+        if let Some(ms) = pick_interval {
+            self.prefs.interval_ms = hwax_protocol::clamp_interval(ms);
+            if let Err(e) = self.prefs.save() {
+                self.last_error = Some(e);
+            }
+        }
+        if let Some(a) = pick_alpha {
+            self.prefs.widget_alpha = a.clamp(140, 255);
+            if let Err(e) = self.prefs.save() {
+                self.last_error = Some(e);
+            }
+        }
+        if let Some(h) = pick_horiz {
+            self.prefs.widget_horizontal = h;
+            if let Err(e) = self.prefs.save() {
+                self.last_error = Some(e);
+            }
+        }
         if autostart_flip {
             // UI tests click through this modal; they must never touch the real HKCU Run key.
             match if cfg!(test) { Ok(()) } else { autostart::set(!self.autostart) } {
@@ -1061,7 +1293,7 @@ impl App {
         }
     }
 
-    fn status_bar(&self, ui: &mut Ui) {
+    fn status_bar(&mut self, ui: &mut Ui) {
         let t = tr();
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
@@ -1086,10 +1318,129 @@ impl App {
             }
             let subscribed = self.sent.as_ref().map_or(0, Vec::len);
             ui.label(small((t.sensors_read)(self.sensors.len(), subscribed))).on_hover_text(t.read_tip);
+            let n_hidden = self.prefs.hidden.len();
+            if n_hidden > 0 {
+                let col = if self.show_hidden { accent(Some(SensorCategory::Cpu)) } else { pal().text_faint };
+                let resp = ui
+                    .add(egui::Label::new(RichText::new((t.hidden_count)(n_hidden)).size(12.0).color(col)).sense(Sense::click()))
+                    .on_hover_text(t.show_hidden);
+                if resp.clicked() {
+                    self.show_hidden = !self.show_hidden;
+                }
+            }
             if let Some(e) = &self.last_error {
                 ui.label(RichText::new(e).size(12.0).color(pal().bad));
             }
         });
+    }
+
+    fn chart_panel(&mut self, ui: &mut Ui) {
+        let (p, t) = (pal(), tr());
+        let colors = [p.accents[0], p.accents[1], p.accents[2], p.accents[3]];
+        let mut remove_id: Option<String> = None;
+        let mut close_all = false;
+        egui::Frame::new()
+            .fill(p.surface)
+            .stroke(egui::Stroke::new(1.0, p.line))
+            .inner_margin(Margin::symmetric(12, 8))
+            .show(ui, |ui| {
+                ui.set_height(CHART_PANEL_H - 16.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    ui.label(RichText::new(t.chart_title).font(semibold(13.0)).color(p.text));
+                    for (ci, id) in self.chart_sensors.iter().enumerate() {
+                        let col = colors[ci % colors.len()];
+                        let Some(&idx) = self.index.get(id) else { continue };
+                        let s = &self.sensors[idx];
+                        let name = self.display_name(idx);
+                        let fmt = |v: Option<f64>| {
+                            v.map_or_else(
+                                || "—".to_owned(),
+                                |val| {
+                                    let (n, u) = model::format_parts(val, s.d.unit);
+                                    if u.is_empty() { n } else { format!("{n}{u}") }
+                                },
+                            )
+                        };
+                        let stats_txt = format!(
+                            "{} · min {} · max {} · avg {}",
+                            fmt(s.stats.cur),
+                            fmt(s.stats.min()),
+                            fmt(s.stats.max()),
+                            fmt(s.stats.avg())
+                        );
+                        egui::Frame::new()
+                            .fill(p.bg)
+                            .stroke(egui::Stroke::new(1.0, col.gamma_multiply(0.5)))
+                            .corner_radius(CornerRadius::same(5))
+                            .inner_margin(Margin::symmetric(6, 2))
+                            .show(ui, |ui| {
+                                ui.spacing_mut().item_spacing.x = 4.0;
+                                theme::dot(ui, col);
+                                ui.label(RichText::new(name).font(semibold(11.5)).color(p.text))
+                                    .on_hover_text(stats_txt.clone());
+                                ui.label(RichText::new(stats_txt).size(11.0).color(p.text_dim));
+                                let (xr, xresp) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::click());
+                                let xc = xr.center();
+                                let xcol = if xresp.hovered() { p.text } else { p.text_faint };
+                                ui.painter()
+                                    .line_segment([xc + vec2(-3.0, -3.0), xc + vec2(3.0, 3.0)], egui::Stroke::new(1.3, xcol));
+                                ui.painter()
+                                    .line_segment([xc + vec2(-3.0, 3.0), xc + vec2(3.0, -3.0)], egui::Stroke::new(1.3, xcol));
+                                if xresp.on_hover_text(t.chart_remove).clicked() {
+                                    remove_id = Some(id.clone());
+                                }
+                            });
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        close_all = theme::close_button(ui).on_hover_text(t.chart_close).clicked();
+                    });
+                });
+                ui.add_space(4.0);
+                let plot_h = (ui.available_height()).max(60.0);
+                Plot::new("multi_chart")
+                    .height(plot_h)
+                    .show_background(false)
+                    .allow_drag(false)
+                    .allow_zoom(false)
+                    .allow_scroll(false)
+                    .allow_boxed_zoom(false)
+                    .allow_double_click_reset(false)
+                    .show(ui, |plot_ui| {
+                        for (ci, id) in self.chart_sensors.iter().enumerate() {
+                            let col = colors[ci % colors.len()];
+                            if let Some(buf) = self.chart_history.get(id) {
+                                let pts: PlotPoints = buf.iter().map(|&(tx, vy)| [tx, vy]).collect();
+                                let label = self.index.get(id).map_or(id.as_str(), |&idx| self.display_name(idx));
+                                plot_ui.line(Line::new(label, pts).width(1.8).color(col));
+                            }
+                            if let Some(thr) = self.prefs.alerts.get(id) {
+                                if let Some(w) = thr.warn.filter(|v| v.is_finite()) {
+                                    plot_ui.hline(
+                                        HLine::new("", w)
+                                            .color(p.warn.gamma_multiply(0.8))
+                                            .style(LineStyle::dashed_dense())
+                                            .width(1.2),
+                                    );
+                                }
+                                if let Some(c) = thr.crit.filter(|v| v.is_finite()) {
+                                    plot_ui.hline(
+                                        HLine::new("", c)
+                                            .color(p.bad.gamma_multiply(0.8))
+                                            .style(LineStyle::dashed_dense())
+                                            .width(1.2),
+                                    );
+                                }
+                            }
+                        }
+                    });
+            });
+        if close_all {
+            self.chart_sensors.clear();
+            self.chart_history.clear();
+        } else if let Some(id) = remove_id {
+            self.toggle_chart_sensor(&id);
+        }
     }
 
     fn table(&mut self, ui: &mut Ui, view: &[Row]) {
@@ -1122,10 +1473,19 @@ impl App {
         let ncols = hdrs.len();
         let mut toggle_group: Option<String> = None;
         let mut toggle_series: Option<String> = None;
-        let (groups, sensors, history, labels, alerts) =
-            (&self.groups, &self.sensors, &self.history, &self.labels, &self.prefs.alerts);
+        let (groups, sensors, history, labels, alerts, favorites, hidden, chart_sensors) = (
+            &self.groups,
+            &self.sensors,
+            &self.history,
+            &self.labels,
+            &self.prefs.alerts,
+            &self.prefs.favorites,
+            &self.prefs.hidden,
+            &self.chart_sensors,
+        );
         let widget_set: HashSet<usize> = self.widget_indices().into_iter().collect();
         let widget_full = widget_set.len() >= model::MAX_WIDGET_SENSORS;
+        let chart_full = chart_sensors.len() >= MAX_CHART_SENSORS;
         let mut editing = self.editing.take();
         let mut acts: Vec<LabelAction> = Vec::new();
         tb.header(28.0, |mut h| {
@@ -1245,12 +1605,18 @@ impl App {
                     Row::Sensor { i, depth } => {
                         let s = &sensors[i];
                         let skey = sensor_key(&s.d.id);
-                        let akey = format!("{ALERT_PREFIX}{}", s.d.id);
+                        let wkey = format!("{ALERT_WARN_PREFIX}{}", s.d.id);
+                        let ckey = format!("{ALERT_CRIT_PREFIX}{}", s.d.id);
                         let label = labels.get(&skey);
                         let thr = alerts.get(&s.d.id).copied();
+                        let is_fav = favorites.contains(&s.d.id);
+                        let is_hidden = hidden.contains(&s.d.id);
+                        let in_chart = chart_sensors.iter().any(|c| c == &s.d.id);
                         let cur_status =
                             s.stats.cur.map_or(model::ValueStatus::Neutral, |v| model::value_status(&s.d, v, thr));
-                        let is_edit = editing.as_ref().is_some_and(|e| e.key == skey || e.key == akey);
+                        let is_edit =
+                            editing.as_ref().is_some_and(|e| e.key == skey || e.key == wkey || e.key == ckey);
+                        let dim = if is_hidden { 0.45 } else { 1.0 };
                         stripe = !stripe;
                         body.row(ROW_H, |mut r| {
                             let (_, resp) = r.col(|ui| {
@@ -1260,24 +1626,46 @@ impl App {
                                     model::ValueStatus::Bad => pal().bad,
                                     model::ValueStatus::Warn => pal().warn,
                                     _ => theme::icon_color(pal(), s.icon),
-                                };
+                                }
+                                .gamma_multiply(dim);
                                 theme::sensor_icon(ui, s.icon, icon_color);
+                                if is_fav {
+                                    theme::star_icon(ui, true, pal().warn.gamma_multiply(dim));
+                                }
                                 if let Some(ed) = editing.as_mut().filter(|_| is_edit) {
-                                    let hint = if ed.key == akey {
-                                        (tx.alert_hint)(model::format_parts(0.0, s.d.unit).1)
+                                    let unit_lbl = model::format_parts(0.0, s.d.unit).1;
+                                    let hint = if ed.key == wkey {
+                                        (tx.alert_warn_hint)(unit_lbl)
+                                    } else if ed.key == ckey {
+                                        (tx.alert_crit_hint)(unit_lbl)
                                     } else {
                                         String::new()
                                     };
                                     label_editor(ui, ed, &hint, &mut acts);
                                     return;
                                 }
-                                let color = if label.is_some() { pal().text } else { pal().text_soft };
+                                let color =
+                                    if label.is_some() { pal().text } else { pal().text_soft }.gamma_multiply(dim);
                                 ui.label(RichText::new(label.unwrap_or(&s.d.name)).color(color));
-                                if let Some(t) = thr {
-                                    let (n, u) = model::format_parts(t, s.d.unit);
-                                    theme::dot(ui, pal().warn);
-                                    ui.label(RichText::new((tx.alert_chip)(&n, u)).size(11.5).color(pal().text_faint))
-                                        .on_hover_text(tx.alert_tip);
+                                if let Some(w) = thr.and_then(|t| t.warn) {
+                                    let (n, u) = model::format_parts(w, s.d.unit);
+                                    theme::dot(ui, pal().warn.gamma_multiply(dim));
+                                    ui.label(
+                                        RichText::new((tx.alert_warn_chip)(&n, u))
+                                            .size(11.5)
+                                            .color(pal().text_faint.gamma_multiply(dim)),
+                                    )
+                                    .on_hover_text(tx.alert_tip);
+                                }
+                                if let Some(c) = thr.and_then(|t| t.crit) {
+                                    let (n, u) = model::format_parts(c, s.d.unit);
+                                    theme::dot(ui, pal().bad.gamma_multiply(dim));
+                                    ui.label(
+                                        RichText::new((tx.alert_crit_chip)(&n, u))
+                                            .size(11.5)
+                                            .color(pal().text_faint.gamma_multiply(dim)),
+                                    )
+                                    .on_hover_text(tx.alert_tip);
                                 }
                             });
                             if !is_edit {
@@ -1294,9 +1682,14 @@ impl App {
                                         &s.d.name,
                                         label.is_some(),
                                         Some(SensorMenu {
-                                            akey: &akey,
+                                            wkey: &wkey,
+                                            ckey: &ckey,
                                             thr,
                                             id: &s.d.id,
+                                            is_fav,
+                                            is_hidden,
+                                            in_chart,
+                                            chart_full,
                                             in_widget,
                                             full: widget_full,
                                         }),
@@ -1362,13 +1755,19 @@ impl App {
             match a {
                 LabelAction::Start(key, buf) => self.editing = Some(Editing { key, buf, focus: true }),
                 LabelAction::Cancel => self.editing = None,
+                LabelAction::ClearAlerts(id) => self.clear_alerts(&id),
                 LabelAction::ToggleWidget(id) => self.toggle_widget_sensor(&id),
+                LabelAction::ToggleFavorite(id) => self.toggle_favorite(&id),
+                LabelAction::ToggleHidden(id) => self.toggle_hidden(&id),
+                LabelAction::ToggleChart(id) => self.toggle_chart_sensor(&id),
                 LabelAction::Set(key, v) => {
                     if self.editing.as_ref().is_some_and(|e| e.key == key) {
                         self.editing = None;
                     }
-                    if let Some(id) = key.strip_prefix(ALERT_PREFIX) {
-                        self.set_alert(id, &v);
+                    if let Some(id) = key.strip_prefix(ALERT_WARN_PREFIX) {
+                        self.set_alert(id, false, &v);
+                    } else if let Some(id) = key.strip_prefix(ALERT_CRIT_PREFIX) {
+                        self.set_alert(id, true, &v);
                     } else {
                         if let Err(e) = self.labels.set(&key, &v) {
                             self.last_error = Some(e);
@@ -1379,9 +1778,15 @@ impl App {
             }
         }
         if let Some(k) = toggle_group {
-            if !self.collapsed.remove(&k) {
+            if self.collapsed.remove(&k) {
+                self.prefs.collapsed_groups.remove(&k);
+            } else {
+                if self.prefs.collapsed_groups.len() < model::MAX_COLLAPSED {
+                    self.prefs.collapsed_groups.insert(k.clone());
+                }
                 self.collapsed.insert(k);
             }
+            self.schedule_prefs_save();
         }
         if let Some(k) = toggle_series {
             if !self.open_series.remove(&k) {
@@ -1406,21 +1811,32 @@ fn name_hint(original: &str, id: Option<&str>, renamed: bool) -> String {
     let t = tr();
     let mut s = if renamed { (t.original_name)(original) } else { original.to_owned() };
     match id {
-        Some(id) => s.push_str(&format!("\n{id}\n{}", t.hint_sensor)),
+        Some(id) => {
+            if let Some(desc) = t.sensor_desc(id) {
+                s.push('\n');
+                s.push_str(desc);
+            }
+            s.push_str(&format!("\n{id}\n{}", t.hint_sensor));
+        }
         None => s.push_str(&format!("\n{}", t.hint_group)),
     }
     s
 }
 
 struct SensorMenu<'a> {
-    akey: &'a str,
-    thr: Option<f64>,
+    wkey: &'a str,
+    ckey: &'a str,
+    thr: Option<AlertThreshold>,
     id: &'a str,
+    is_fav: bool,
+    is_hidden: bool,
+    in_chart: bool,
+    chart_full: bool,
     in_widget: bool,
     full: bool,
 }
 
-/// `sensor` is `Some` for sensor rows (alert + widget actions); devices have none.
+/// `sensor` is `Some` for sensor rows (alert + fav/hide/chart/widget actions); devices have none.
 fn label_menu(
     ui: &mut Ui,
     key: &str,
@@ -1440,12 +1856,17 @@ fn label_menu(
         ui.close();
     }
     let Some(s) = sensor else { return };
-    if ui.button(t.alert_above).clicked() {
-        acts.push(LabelAction::Start(s.akey.to_owned(), s.thr.map_or_else(String::new, |t| t.to_string())));
+    if ui.button(if s.is_fav { t.fav_remove } else { t.fav_add }).clicked() {
+        acts.push(LabelAction::ToggleFavorite(s.id.to_owned()));
         ui.close();
     }
-    if s.thr.is_some() && ui.button(t.alert_remove).clicked() {
-        acts.push(LabelAction::Set(s.akey.to_owned(), String::new()));
+    let chart_btn = if s.in_chart {
+        ui.button(t.chart_remove)
+    } else {
+        ui.add_enabled(!s.chart_full, egui::Button::new(t.chart_add)).on_disabled_hover_text(t.chart_full)
+    };
+    if chart_btn.clicked() {
+        acts.push(LabelAction::ToggleChart(s.id.to_owned()));
         ui.close();
     }
     let btn = if s.in_widget {
@@ -1455,6 +1876,26 @@ fn label_menu(
     };
     if btn.clicked() {
         acts.push(LabelAction::ToggleWidget(s.id.to_owned()));
+        ui.close();
+    }
+    ui.separator();
+    if ui.button(t.alert_warn_above).clicked() {
+        let cur = s.thr.and_then(|a| a.warn).map_or_else(String::new, |v| v.to_string());
+        acts.push(LabelAction::Start(s.wkey.to_owned(), cur));
+        ui.close();
+    }
+    if ui.button(t.alert_crit_above).clicked() {
+        let cur = s.thr.and_then(|a| a.crit).map_or_else(String::new, |v| v.to_string());
+        acts.push(LabelAction::Start(s.ckey.to_owned(), cur));
+        ui.close();
+    }
+    if s.thr.is_some_and(|a| !a.is_empty()) && ui.button(t.alert_remove_all).clicked() {
+        acts.push(LabelAction::ClearAlerts(s.id.to_owned()));
+        ui.close();
+    }
+    ui.separator();
+    if ui.button(if s.is_hidden { t.unhide_sensor } else { t.hide_sensor }).clicked() {
+        acts.push(LabelAction::ToggleHidden(s.id.to_owned()));
         ui.close();
     }
 }
@@ -1551,81 +1992,163 @@ impl App {
     fn widget_ui(&mut self, ui: &mut Ui) {
         let p = &theme::DARK;
         let t = tr();
-        let frame =
-            egui::Frame::new().fill(p.bg).stroke(egui::Stroke::new(1.0, p.line)).inner_margin(Margin::symmetric(10, 8));
+        let horiz = self.prefs.widget_horizontal;
+        let margin = if horiz { Margin::symmetric(8, 4) } else { Margin::symmetric(10, 8) };
+        let frame = egui::Frame::new().fill(p.bg).stroke(egui::Stroke::new(1.0, p.line)).inner_margin(margin);
         egui::CentralPanel::default().frame(frame).show(ui, |ui| {
             ui.spacing_mut().item_spacing = vec2(6.0, 2.0);
             ui.spacing_mut().interact_size.y = 18.0;
             let mut close_rect = Rect::NOTHING;
-            ui.allocate_ui_with_layout(vec2(ui.available_width(), 20.0), Layout::left_to_right(Align::Center), |ui| {
-                ui.spacing_mut().item_spacing.x = 5.0;
-                let dot_col = match self.conn {
-                    Conn::Connected => p.ok,
-                    Conn::Connecting => p.text_faint,
-                    Conn::Retry { .. } => p.bad,
-                };
-                let (dr, _) = ui.allocate_exact_size(vec2(7.0, 14.0), Sense::hover());
-                ui.painter().circle_filled(dr.center(), 3.0, dot_col);
-                ui.label(RichText::new("HWAX").font(semibold(11.0)).color(p.text_dim));
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let (rect, resp) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::click());
-                    close_rect = rect;
-                    if resp.hovered() {
-                        ui.painter().rect_filled(rect, CornerRadius::same(4), p.surface_hi);
-                    }
-                    let c = rect.center();
-                    let col = if resp.hovered() { p.text } else { p.text_dim };
-                    ui.painter().line_segment([c + vec2(-3.5, -3.5), c + vec2(3.5, 3.5)], egui::Stroke::new(1.4, col));
-                    ui.painter().line_segment([c + vec2(-3.5, 3.5), c + vec2(3.5, -3.5)], egui::Stroke::new(1.4, col));
-                    if resp.on_hover_text(t.widget_restore).clicked() {
-                        self.compact = false;
-                    }
-                });
-            });
-            ui.add_space(2.0);
+            let mut layout_rect = Rect::NOTHING;
+            let mut flip_layout = false;
+            let dot_col = match self.conn {
+                Conn::Connected => p.ok,
+                Conn::Connecting => p.text_faint,
+                Conn::Retry { .. } => p.bad,
+            };
             let ids = self.widget_indices();
-            if ids.is_empty() {
-                let msg = if !matches!(self.conn, Conn::Connected) { t.connecting } else { t.widget_empty };
+            if horiz {
                 ui.allocate_ui_with_layout(
-                    vec2(ui.available_width(), WIDGET_ROW_H),
+                    vec2(ui.available_width(), ui.available_height().max(22.0)),
                     Layout::left_to_right(Align::Center),
                     |ui| {
-                        ui.label(RichText::new(msg).size(11.5).color(p.text_dim));
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        let (dr, _) = ui.allocate_exact_size(vec2(7.0, 14.0), Sense::hover());
+                        ui.painter().circle_filled(dr.center(), 3.0, dot_col);
+                        ui.label(RichText::new("HWAX").font(semibold(11.0)).color(p.text_dim));
+                        for i in &ids {
+                            let s = &self.sensors[*i];
+                            let st = s.stats.cur.map_or(model::ValueStatus::Neutral, |v| {
+                                model::value_status(&s.d, v, self.prefs.alerts.get(&s.d.id).copied())
+                            });
+                            let icon_col = match st {
+                                model::ValueStatus::Bad => p.bad,
+                                model::ValueStatus::Warn => p.warn,
+                                _ => theme::icon_color(p, s.icon),
+                            };
+                            theme::sensor_icon(ui, s.icon, icon_col);
+                            if let Some(v) = s.stats.cur {
+                                let (num, u) = model::format_parts(v, s.d.unit);
+                                let col = theme::status_color(p, st);
+                                ui.label(RichText::new(num).font(semibold(12.5)).color(col))
+                                    .on_hover_text(self.display_name(*i));
+                                if !u.is_empty() {
+                                    ui.label(RichText::new(u).size(10.5).color(p.text_faint));
+                                }
+                            } else {
+                                ui.label(RichText::new("—").size(12.0).color(p.text_faint))
+                                    .on_hover_text(self.display_name(*i));
+                            }
+                            ui.add_space(4.0);
+                        }
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 2.0;
+                            let (rect, resp) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::click());
+                            close_rect = rect;
+                            if resp.hovered() {
+                                ui.painter().rect_filled(rect, CornerRadius::same(4), p.surface_hi);
+                            }
+                            let c = rect.center();
+                            let col = if resp.hovered() { p.text } else { p.text_dim };
+                            ui.painter()
+                                .line_segment([c + vec2(-3.5, -3.5), c + vec2(3.5, 3.5)], egui::Stroke::new(1.4, col));
+                            ui.painter()
+                                .line_segment([c + vec2(-3.5, 3.5), c + vec2(3.5, -3.5)], egui::Stroke::new(1.4, col));
+                            if resp.on_hover_text(t.widget_restore).clicked() {
+                                self.compact = false;
+                            }
+                            let lresp = theme::layout_button(ui, horiz);
+                            layout_rect = lresp.rect;
+                            if lresp.on_hover_text(t.widget_vertical).clicked() {
+                                flip_layout = true;
+                            }
+                        });
                     },
                 );
             } else {
-                for i in ids {
-                    let s = &self.sensors[i];
-                    let name = self.display_name(i);
-                    let cat_col = p.accents[model::category_rank(s.d.category) as usize];
+                ui.allocate_ui_with_layout(vec2(ui.available_width(), 20.0), Layout::left_to_right(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 5.0;
+                    let (dr, _) = ui.allocate_exact_size(vec2(7.0, 14.0), Sense::hover());
+                    ui.painter().circle_filled(dr.center(), 3.0, dot_col);
+                    ui.label(RichText::new("HWAX").font(semibold(11.0)).color(p.text_dim));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 2.0;
+                        let (rect, resp) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::click());
+                        close_rect = rect;
+                        if resp.hovered() {
+                            ui.painter().rect_filled(rect, CornerRadius::same(4), p.surface_hi);
+                        }
+                        let c = rect.center();
+                        let col = if resp.hovered() { p.text } else { p.text_dim };
+                        ui.painter()
+                            .line_segment([c + vec2(-3.5, -3.5), c + vec2(3.5, 3.5)], egui::Stroke::new(1.4, col));
+                        ui.painter()
+                            .line_segment([c + vec2(-3.5, 3.5), c + vec2(3.5, -3.5)], egui::Stroke::new(1.4, col));
+                        if resp.on_hover_text(t.widget_restore).clicked() {
+                            self.compact = false;
+                        }
+                        let lresp = theme::layout_button(ui, horiz);
+                        layout_rect = lresp.rect;
+                        if lresp.on_hover_text(t.widget_horizontal).clicked() {
+                            flip_layout = true;
+                        }
+                    });
+                });
+                ui.add_space(2.0);
+                if ids.is_empty() {
+                    let msg = if !matches!(self.conn, Conn::Connected) { t.connecting } else { t.widget_empty };
                     ui.allocate_ui_with_layout(
                         vec2(ui.available_width(), WIDGET_ROW_H),
-                        Layout::right_to_left(Align::Center),
+                        Layout::left_to_right(Align::Center),
                         |ui| {
-                            ui.spacing_mut().item_spacing.x = 4.0;
-                            if let Some(v) = s.stats.cur {
-                                let (num, u) = model::format_parts(v, s.d.unit);
-                                let col = theme::status_color(
-                                    p,
-                                    model::value_status(&s.d, v, self.prefs.alerts.get(&s.d.id).copied()),
-                                );
-                                ui.label(RichText::new(u).size(11.0).color(p.text_faint));
-                                ui.label(RichText::new(num).font(semibold(13.5)).color(col));
-                            } else {
-                                ui.label(RichText::new("—").size(13.0).color(p.text_faint));
-                            }
-                            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                                ui.spacing_mut().item_spacing.x = 6.0;
-                                let (bar, _) = ui.allocate_exact_size(vec2(3.0, 13.0), Sense::hover());
-                                ui.painter().rect_filled(bar, CornerRadius::same(1), cat_col);
-                                ui.add(egui::Label::new(RichText::new(name).size(12.5).color(p.text_soft)).truncate());
-                            });
+                            ui.label(RichText::new(msg).size(11.5).color(p.text_dim));
                         },
                     );
+                } else {
+                    for i in ids {
+                        let s = &self.sensors[i];
+                        let name = self.display_name(i);
+                        let st = s.stats.cur.map_or(model::ValueStatus::Neutral, |v| {
+                            model::value_status(&s.d, v, self.prefs.alerts.get(&s.d.id).copied())
+                        });
+                        let icon_col = match st {
+                            model::ValueStatus::Bad => p.bad,
+                            model::ValueStatus::Warn => p.warn,
+                            _ => theme::icon_color(p, s.icon),
+                        };
+                        ui.allocate_ui_with_layout(
+                            vec2(ui.available_width(), WIDGET_ROW_H),
+                            Layout::right_to_left(Align::Center),
+                            |ui| {
+                                ui.spacing_mut().item_spacing.x = 4.0;
+                                if let Some(v) = s.stats.cur {
+                                    let (num, u) = model::format_parts(v, s.d.unit);
+                                    let col = theme::status_color(p, st);
+                                    ui.label(RichText::new(u).size(11.0).color(p.text_faint));
+                                    ui.label(RichText::new(num).font(semibold(13.5)).color(col));
+                                } else {
+                                    ui.label(RichText::new("—").size(13.0).color(p.text_faint));
+                                }
+                                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                    ui.spacing_mut().item_spacing.x = 5.0;
+                                    theme::sensor_icon(ui, s.icon, icon_col);
+                                    ui.add(
+                                        egui::Label::new(RichText::new(name).size(12.5).color(p.text_soft)).truncate(),
+                                    );
+                                });
+                            },
+                        );
+                    }
                 }
             }
-            let over_close = ui.input(|i| i.pointer.latest_pos().is_some_and(|pos| close_rect.contains(pos)));
-            if !over_close {
+            if flip_layout {
+                self.prefs.widget_horizontal = !self.prefs.widget_horizontal;
+                self.schedule_prefs_save();
+            }
+            let over_btn = ui.input(|i| {
+                i.pointer.latest_pos().is_some_and(|pos| close_rect.contains(pos) || layout_rect.contains(pos))
+            });
+            if !over_btn {
                 if ui.input(|i| i.pointer.button_double_clicked(egui::PointerButton::Primary)) {
                     self.compact = false;
                 } else if ui.input(|i| i.pointer.primary_down() && i.pointer.is_decidedly_dragging()) {
@@ -1643,7 +2166,7 @@ impl shell::App for App {
         if let Some(u) = &mut self.updater {
             u.poll();
         }
-        if self.widget_pos_save_at.is_some_and(|at| Instant::now() >= at) {
+        if self.prefs_save_at.is_some_and(|at| Instant::now() >= at) {
             self.flush_prefs();
         }
         self.sync_subscription(minimized);
@@ -1675,7 +2198,7 @@ impl shell::App for App {
     fn on_widget_moved(&mut self, pos: [i32; 2]) {
         if self.prefs.widget_pos != Some(pos) {
             self.prefs.widget_pos = Some(pos);
-            self.widget_pos_save_at = Some(Instant::now() + Duration::from_millis(500));
+            self.schedule_prefs_save();
         }
     }
 
@@ -1688,7 +2211,7 @@ impl shell::App for App {
     }
 
     fn flush_prefs(&mut self) {
-        if self.widget_pos_save_at.take().is_some() {
+        if self.prefs_save_at.take().is_some() {
             if let Err(e) = self.prefs.save() {
                 self.last_error = Some(e);
             }
@@ -1705,6 +2228,9 @@ impl shell::App for App {
             self.sync_subscription(false);
             return;
         }
+        if self.editing.is_none() && !self.settings_open && ctx.input(|i| i.key_pressed(egui::Key::F5)) {
+            self.request_refresh(Instant::now());
+        }
         let view = self.compute_view();
         egui::Panel::top("top").frame(egui::Frame::new().fill(pal().bg)).show(ui, |ui| {
             self.banner(ui);
@@ -1716,6 +2242,12 @@ impl shell::App for App {
         egui::Panel::bottom("status")
             .frame(egui::Frame::new().fill(pal().bg).inner_margin(Margin::symmetric(12, 5)))
             .show(ui, |ui| self.status_bar(ui));
+        if !self.chart_sensors.is_empty() {
+            egui::Panel::bottom("chart")
+                .exact_size(CHART_PANEL_H)
+                .frame(egui::Frame::new().fill(pal().bg).inner_margin(Margin { left: 8, right: 8, top: 4, bottom: 0 }))
+                .show(ui, |ui| self.chart_panel(ui));
+        }
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(pal().bg).inner_margin(Margin::symmetric(8, 0)))
             .show(ui, |ui| {
@@ -1739,6 +2271,12 @@ impl shell::App for App {
         }
         if self.rec.is_some() {
             ctx.request_repaint_after(Duration::from_secs(1));
+        }
+        if let Some(until) = self.refresh_cooldown_until {
+            let now = Instant::now();
+            if until > now {
+                ctx.request_repaint_after(until - now);
+            }
         }
         if matches!(self.conn, Conn::Retry { .. }) {
             ctx.request_repaint_after(Duration::from_millis(500));
@@ -1830,12 +2368,12 @@ mod tests {
         });
         assert!(open, "gear must open the settings modal");
         // Tall enough that the whole modal fits without scrolling.
-        SCREEN.set(vec2(980.0, 1100.0));
+        SCREEN.set(vec2(980.0, 1400.0));
         frame(&ctx, &mut app, vec![]);
         let msg =
             |sent: &Receiver<ClientMessage>| sent.try_iter().find(|m| matches!(m, ClientMessage::SettingsSet { .. }));
         let hit = |ctx: &egui::Context, app: &mut App, x: f32, from: i32, pred: &dyn Fn(&App) -> bool| {
-            (from..1100).step_by(3).find(|&y| {
+            (from..1400).step_by(3).find(|&y| {
                 if !app.settings_open {
                     app.settings_open = true;
                     frame(ctx, app, vec![]);
@@ -1928,7 +2466,7 @@ mod tests {
         };
         app.sync_subscription(true);
         assert_eq!(last(&sent), Some(vec![]));
-        app.prefs.alerts.insert("b".into(), 90.0);
+        app.prefs.alerts.insert("b".into(), AlertThreshold { warn: Some(90.0), crit: None });
         app.prefs.tray_sensor = Some("c".into());
         app.refresh_tray();
         app.sync_subscription(true);
@@ -2046,5 +2584,154 @@ mod tests {
         );
         let st = app.tray_state();
         assert_eq!(st.icon.as_ref().map(|(n, _, _)| *n), Some(275));
+    }
+
+    #[test]
+    fn favorites_hide_filtering_and_subscription() {
+        let mut app = App::new(std::sync::Arc::new(|| {}));
+        let (tx, sent) = std::sync::mpsc::channel();
+        (app.tx, app.rx, app.prefs, app.labels) =
+            (tx, std::sync::mpsc::channel().1, Prefs::default(), model::Labels::default());
+        app.set_sensors(["a", "b", "c"].map(|i| desc(i, SensorCategory::Cpu)).to_vec());
+        app.conn = Conn::Connected;
+        app.toggle_favorite("a");
+        app.toggle_hidden("b");
+        app.compute_view();
+        assert_eq!(app.visible.len(), 2);
+        assert!(!app.visible.iter().any(|&i| app.sensors[i].d.id == "b"));
+        app.sync_subscription(false);
+        let sub = sent
+            .try_iter()
+            .filter_map(|m| if let ClientMessage::Subscribe { sensors, .. } = m { Some(sensors) } else { None })
+            .last()
+            .unwrap();
+        assert_eq!(sub, vec!["a".to_string(), "c".to_string()]);
+        // Favorites pill shows only favorited (and non-hidden) sensors.
+        app.pill = Pill::Fav;
+        app.compute_view();
+        assert_eq!(app.visible.len(), 1);
+        assert_eq!(app.sensors[app.visible[0]].d.id, "a");
+        // Show hidden makes hidden sensors reappear.
+        app.pill = Pill::All;
+        app.show_hidden = true;
+        app.compute_view();
+        assert_eq!(app.visible.len(), 3);
+    }
+
+    #[test]
+    fn dual_alerts_warn_and_crit_notifications() {
+        let mut app = App::new(std::sync::Arc::new(|| {}));
+        (app.prefs, app.labels) = (Prefs::default(), model::Labels::default());
+        app.set_sensors(vec![desc("a", SensorCategory::Cpu)]);
+        app.set_alert("a", false, "70");
+        app.set_alert("a", true, "90");
+        assert_eq!(
+            app.prefs.alerts.get("a"),
+            Some(&AlertThreshold { warn: Some(70.0), crit: Some(90.0) })
+        );
+        let t0 = Instant::now();
+        app.check_alert("a", 0, 75.0, t0);
+        assert_eq!(app.balloons.len(), 1);
+        assert!(!app.balloons[0].1.to_lowercase().contains("crit"));
+        app.check_alert("a", 0, 95.0, t0 + Duration::from_secs(1));
+        assert_eq!(app.balloons.len(), 2);
+        assert!(app.balloons[1].1.to_lowercase().contains("crit"));
+        // Jumping straight over both thresholds emits only the critical notification.
+        app.clear_alerts("a");
+        assert!(!app.prefs.alerts.contains_key("a"));
+        app.set_alert("a", false, "70");
+        app.set_alert("a", true, "90");
+        app.balloons.clear();
+        app.check_alert("a", 0, 95.0, t0 + Duration::from_secs(10));
+        assert_eq!(app.balloons.len(), 1);
+        assert!(app.balloons[0].1.to_lowercase().contains("crit"));
+    }
+
+    #[test]
+    fn refresh_cooldown_and_interval_resubscribe() {
+        let mut app = App::new(std::sync::Arc::new(|| {}));
+        let (tx, sent) = std::sync::mpsc::channel();
+        (app.tx, app.rx, app.prefs, app.labels) =
+            (tx, std::sync::mpsc::channel().1, Prefs::default(), model::Labels::default());
+        app.set_sensors(vec![desc("a", SensorCategory::Cpu)]);
+        app.conn = Conn::Connected;
+        let t0 = Instant::now();
+        assert!(app.request_refresh(t0));
+        assert!(!app.request_refresh(t0 + Duration::from_secs(1)));
+        assert!(app.request_refresh(t0 + Duration::from_secs(3)));
+        let refreshes = sent.try_iter().filter(|m| matches!(m, ClientMessage::SensorsRefresh)).count();
+        assert_eq!(refreshes, 2);
+
+        app.sync_subscription(false);
+        app.prefs.interval_ms = 500;
+        app.sync_subscription(false);
+        let intervals: Vec<u64> = sent
+            .try_iter()
+            .filter_map(|m| if let ClientMessage::Subscribe { interval_ms, .. } = m { Some(interval_ms) } else { None })
+            .collect();
+        assert_eq!(intervals, vec![1000, 500]);
+    }
+
+    #[test]
+    fn chart_panel_add_remove_subscription_and_history_cap() {
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let mut app = App::new(std::sync::Arc::new(|| {}));
+        let (tx, sent) = std::sync::mpsc::channel();
+        (app.tx, app.rx, app.prefs, app.labels) =
+            (tx, std::sync::mpsc::channel().1, Prefs::default(), model::Labels::default());
+        app.set_sensors(["a", "b", "c", "d", "e"].map(|i| desc(i, SensorCategory::Cpu)).to_vec());
+        app.conn = Conn::Connected;
+        for id in ["a", "b", "c", "d", "e"] {
+            app.toggle_chart_sensor(id);
+        }
+        assert_eq!(app.chart_sensors.len(), MAX_CHART_SENSORS);
+        assert!(!app.chart_sensors.iter().any(|id| id == "e"));
+        // Collapse the group; charted sensors must remain subscribed!
+        app.collapsed.insert(app.groups[0].key.clone());
+        app.compute_view();
+        assert!(app.visible.is_empty());
+        app.sync_subscription(false);
+        let sub = sent
+            .try_iter()
+            .filter_map(|m| if let ClientMessage::Subscribe { sensors, .. } = m { Some(sensors) } else { None })
+            .last()
+            .unwrap();
+        assert_eq!(sub.len(), MAX_CHART_SENSORS);
+        for k in 0..(CHART_HISTORY_LEN + 20) {
+            app.on_message(ServerMessage::Tick { ts_ms: k as u64, values: [("a".to_string(), k as f64)].into() });
+        }
+        assert_eq!(app.chart_history["a"].len(), CHART_HISTORY_LEN);
+        // Render chart panel frame without panic.
+        app.prefs.alerts.insert("a".into(), AlertThreshold { warn: Some(70.0), crit: Some(90.0) });
+        frame(&ctx, &mut app, vec![]);
+        // Removing clears history.
+        app.toggle_chart_sensor("a");
+        assert!(!app.chart_history.contains_key("a"));
+        assert_eq!(app.chart_sensors.len(), MAX_CHART_SENSORS - 1);
+    }
+
+    #[test]
+    fn horizontal_widget_spec_and_alpha() {
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let mut app = App::new(std::sync::Arc::new(|| {}));
+        app.prefs = Prefs::default();
+        app.prefs.widget_alpha = 179;
+        app.prefs.widget_horizontal = true;
+        app.set_sensors(vec![
+            desc("cpu.0.temp.package", SensorCategory::Cpu),
+            desc("gpu.0.temp.core", SensorCategory::Gpu),
+        ]);
+        app.compact = true;
+        let spec = app.compact_spec();
+        assert_eq!(spec.alpha, 179);
+        assert_eq!(spec.size[1], WIDGET_HORIZ_H);
+        assert!(spec.size[0] >= 240.0);
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(spec.size[0] as f32, spec.size[1] as f32))),
+            ..Default::default()
+        };
+        ctx.run_ui(input, |ui| shell::App::ui(&mut app, ui)).textures_delta.clear();
     }
 }

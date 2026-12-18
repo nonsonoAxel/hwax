@@ -198,8 +198,9 @@ pub fn icon_color(p: &Palette, icon: crate::model::SensorIcon) -> Color32 {
         I::Fan | I::NetUp | I::DiskRead => p.accents[4],
         I::Memory => p.accents[2],
         I::Storage => p.accents[3],
-        I::NetDown | I::Health => p.ok,
+        I::NetDown | I::Health | I::Battery => p.ok,
         I::Time => p.cool,
+        I::Throttle => p.icon_warm,
     }
 }
 
@@ -511,6 +512,22 @@ pub fn sensor_icon(ui: &mut Ui, icon: crate::model::SensorIcon, color: Color32) 
             p.line_segment([c + vec2(-2.0, 0.0), c + vec2(2.0, 0.0)], stroke);
             p.line_segment([c + vec2(0.0, -2.0), c + vec2(0.0, 2.0)], stroke);
         }
+        crate::model::SensorIcon::Battery => {
+            let body = Rect::from_center_size(c + vec2(-0.8, 0.0), vec2(9.6, 6.2));
+            p.rect_stroke(body, CornerRadius::same(1), stroke, egui::StrokeKind::Inside);
+            let cap = Rect::from_center_size(c + vec2(4.9, 0.0), vec2(1.8, 3.0));
+            p.rect_filled(cap, CornerRadius::same(0), color);
+            let charge = Rect::from_min_size(pos2(c.x - 4.1, c.y - 1.7), vec2(5.2, 3.4));
+            p.rect_filled(charge, CornerRadius::same(0), color);
+        }
+        crate::model::SensorIcon::Throttle => {
+            let pts = [c + vec2(0.0, -5.2), c + vec2(5.5, 4.6), c + vec2(-5.5, 4.6)];
+            for k in 0..3 {
+                p.line_segment([pts[k], pts[(k + 1) % 3]], stroke);
+            }
+            p.line_segment([c + vec2(0.0, -1.8), c + vec2(0.0, 1.4)], Stroke::new(1.4, color));
+            p.circle_filled(c + vec2(0.0, 3.1), 0.9, color);
+        }
     }
 }
 
@@ -523,6 +540,99 @@ pub fn warn_icon(ui: &mut Ui, color: Color32) {
     p.add(egui::Shape::convex_polygon(pts, color, Stroke::NONE));
     p.line_segment([pos2(c.x, c.y - 2.5), pos2(c.x, c.y + 1.5)], Stroke::new(1.6, bg));
     p.circle_filled(pos2(c.x, c.y + 3.8), 0.9, bg);
+}
+
+/// Lightweight 12×12 star icon drawn with stack primitives and offscreen culling.
+pub fn star_icon(ui: &mut Ui, filled: bool, color: Color32) {
+    let (rect, _) = ui.allocate_exact_size(vec2(12.0, 12.0), Sense::hover());
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
+    let (p, c) = (ui.painter(), rect.center());
+    let mut pts = [egui::Pos2::ZERO; 10];
+    for (k, pt) in pts.iter_mut().enumerate() {
+        let a = -std::f32::consts::FRAC_PI_2 + k as f32 * (std::f32::consts::PI / 5.0);
+        let r = if k % 2 == 0 { 5.2 } else { 2.2 };
+        let (s, co) = a.sin_cos();
+        *pt = c + vec2(co, s) * r;
+    }
+    let stroke = Stroke::new(1.1, color);
+    for k in 0..10 {
+        p.line_segment([pts[k], pts[(k + 1) % 10]], stroke);
+    }
+    if filled {
+        p.circle_filled(c, 2.2, color);
+        for k in (0..10).step_by(2) {
+            p.line_segment([c, pts[k]], Stroke::new(1.4, color));
+        }
+    }
+}
+
+/// Painted 28×26 circular arrow refresh button (dimmed and non-clickable while disabled).
+pub fn refresh_button(ui: &mut Ui, enabled: bool) -> Response {
+    let pl = pal();
+    let sense = if enabled { Sense::click() } else { Sense::hover() };
+    let (rect, resp) = ui.allocate_exact_size(vec2(28.0, 26.0), sense);
+    if !ui.is_rect_visible(rect) {
+        return resp;
+    }
+    if enabled && resp.hovered() {
+        ui.painter().rect_filled(rect, CornerRadius::same(5), pl.surface_hi);
+    }
+    let color = if !enabled {
+        pl.text_dim.gamma_multiply(0.4)
+    } else if resp.hovered() {
+        pl.text
+    } else {
+        pl.text_dim
+    };
+    let (p, c) = (ui.painter(), rect.center());
+    let stroke = Stroke::new(1.6, color);
+    const SEGS: usize = 10;
+    let a0: f32 = -2.35;
+    let a1: f32 = 2.15;
+    let r = 5.6;
+    let mut prev = {
+        let (s, co) = a0.sin_cos();
+        c + vec2(co, s) * r
+    };
+    for k in 1..=SEGS {
+        let a = a0 + (a1 - a0) * (k as f32 / SEGS as f32);
+        let (s, co) = a.sin_cos();
+        let next = c + vec2(co, s) * r;
+        p.line_segment([prev, next], stroke);
+        prev = next;
+    }
+    // Arrowhead at the end of the arc.
+    p.line_segment([prev, prev + vec2(0.4, -3.8)], stroke);
+    p.line_segment([prev, prev + vec2(-3.6, -0.8)], stroke);
+    resp
+}
+
+/// Compact 18×18 layout toggle button for the mini widget header (vertical rows vs horizontal bar).
+pub fn layout_button(ui: &mut Ui, horizontal: bool) -> Response {
+    let pl = &DARK;
+    let (rect, resp) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::click());
+    if !ui.is_rect_visible(rect) {
+        return resp;
+    }
+    if resp.hovered() {
+        ui.painter().rect_filled(rect, CornerRadius::same(4), pl.surface_hi);
+    }
+    let color = if resp.hovered() { pl.text } else { pl.text_dim };
+    let (p, c) = (ui.painter(), rect.center());
+    if horizontal {
+        for dx in [-4.0, 0.0, 4.0] {
+            let bar = Rect::from_center_size(c + vec2(dx, 0.0), vec2(2.2, 8.0));
+            p.rect_filled(bar, CornerRadius::same(1), color);
+        }
+    } else {
+        for dy in [-3.4, 0.0, 3.4] {
+            let bar = Rect::from_center_size(c + vec2(0.0, dy), vec2(9.0, 1.8));
+            p.rect_filled(bar, CornerRadius::same(1), color);
+        }
+    }
+    resp
 }
 
 /// Painted icon button (egui's default fonts lack a gear glyph).
@@ -630,7 +740,7 @@ mod tests {
     use super::*;
     use crate::model::SensorIcon;
 
-    const ALL_ICONS: [SensorIcon; 14] = [
+    const ALL_ICONS: [SensorIcon; 16] = [
         SensorIcon::Temp,
         SensorIcon::Load,
         SensorIcon::Clock,
@@ -645,6 +755,8 @@ mod tests {
         SensorIcon::DiskWrite,
         SensorIcon::Time,
         SensorIcon::Health,
+        SensorIcon::Battery,
+        SensorIcon::Throttle,
     ];
 
     fn run_icons(clip: Rect) -> usize {
