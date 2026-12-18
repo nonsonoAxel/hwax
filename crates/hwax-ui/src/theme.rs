@@ -46,9 +46,12 @@ pub struct Palette {
     pub text_dim: Color32,
     pub text_faint: Color32,
     pub ok: Color32,
+    pub cool: Color32,
     pub warn: Color32,
     pub bad: Color32,
     pub neutral: Color32,
+    pub icon_warm: Color32,
+    pub icon_clock: Color32,
     pub banner_bg: Color32,
     pub banner_title: Color32,
     pub banner_text: Color32,
@@ -78,9 +81,12 @@ pub const DARK: Palette = Palette {
     text_dim: rgb(0x9aa1ac),
     text_faint: rgb(0x676e79),
     ok: rgb(0x4ade80),
+    cool: rgb(0x38bdf8),
     warn: rgb(0xfbbf24),
     bad: rgb(0xf87171),
     neutral: rgb(0xa5adba),
+    icon_warm: rgb(0xfb923c),
+    icon_clock: rgb(0x818cf8),
     banner_bg: rgb(0x241d0e),
     banner_title: rgb(0xfcd36b),
     banner_text: rgb(0xc9b382),
@@ -105,9 +111,12 @@ pub const LIGHT: Palette = Palette {
     text_dim: rgb(0x586070),
     text_faint: rgb(0x858c99),
     ok: rgb(0x15803d),
+    cool: rgb(0x0369a1),
     warn: rgb(0xb45309),
     bad: rgb(0xdc2626),
     neutral: rgb(0x6b7280),
+    icon_warm: rgb(0xea580c),
+    icon_clock: rgb(0x4f46e5),
     banner_bg: rgb(0xfef3c7),
     banner_title: rgb(0x92400e),
     banner_text: rgb(0x854d0e),
@@ -167,6 +176,31 @@ pub fn system_light() -> Option<bool> {
         RegGetValueW(HKCU, sub.as_ptr(), val.as_ptr(), RRF_RT_REG_DWORD, std::ptr::null_mut(), &mut data, &mut len)
     };
     (rc == 0).then_some(data != 0)
+}
+
+pub fn status_color(p: &Palette, st: crate::model::ValueStatus) -> Color32 {
+    match st {
+        crate::model::ValueStatus::Neutral => p.text,
+        crate::model::ValueStatus::Cool => p.cool,
+        crate::model::ValueStatus::Ok => p.ok,
+        crate::model::ValueStatus::Warn => p.warn,
+        crate::model::ValueStatus::Bad => p.bad,
+    }
+}
+
+pub fn icon_color(p: &Palette, icon: crate::model::SensorIcon) -> Color32 {
+    use crate::model::SensorIcon as I;
+    match icon {
+        I::Temp | I::DiskWrite => p.icon_warm,
+        I::Load => p.accents[0],
+        I::Clock => p.icon_clock,
+        I::Power | I::Volt => p.warn,
+        I::Fan | I::NetUp | I::DiskRead => p.accents[4],
+        I::Memory => p.accents[2],
+        I::Storage => p.accents[3],
+        I::NetDown | I::Health => p.ok,
+        I::Time => p.cool,
+    }
 }
 
 pub fn accent(c: Option<SensorCategory>) -> Color32 {
@@ -352,6 +386,133 @@ pub fn search_icon(ui: &Ui, at: egui::Pos2, color: Color32) {
     p.line_segment([at + vec2(3.6, 3.6), at + vec2(7.5, 7.5)], Stroke::new(1.8, color));
 }
 
+/// Lightweight 14×14 vector sensor icon built from stack primitives with offscreen culling.
+pub fn sensor_icon(ui: &mut Ui, icon: crate::model::SensorIcon, color: Color32) {
+    let (rect, _) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
+    let (p, c) = (ui.painter(), rect.center());
+    let stroke = Stroke::new(1.3, color);
+    match icon {
+        crate::model::SensorIcon::Temp => {
+            let tube = Rect::from_center_size(c + vec2(-1.2, -1.6), vec2(4.0, 8.6));
+            p.rect_stroke(tube, CornerRadius::same(2), stroke, egui::StrokeKind::Inside);
+            p.circle_filled(c + vec2(-1.2, 3.8), 2.5, color);
+            p.line_segment([c + vec2(-1.2, 2.2), c + vec2(-1.2, -2.6)], Stroke::new(1.4, color));
+            p.line_segment([c + vec2(2.2, -3.4), c + vec2(4.0, -3.4)], Stroke::new(1.1, color));
+            p.line_segment([c + vec2(2.2, -0.8), c + vec2(3.6, -0.8)], Stroke::new(1.1, color));
+        }
+        crate::model::SensorIcon::Load => {
+            let base = c.y + 5.0;
+            for (dx, h) in [(-4.2, 4.0), (-0.9, 7.0), (2.4, 10.0)] {
+                let bar = Rect::from_min_size(pos2(c.x + dx, base - h), vec2(2.6, h));
+                p.rect_filled(bar, CornerRadius::same(1), color);
+            }
+        }
+        crate::model::SensorIcon::Clock => {
+            let pts = [
+                c + vec2(-5.8, 0.0),
+                c + vec2(-3.0, 0.0),
+                c + vec2(-1.4, -4.5),
+                c + vec2(1.4, 4.5),
+                c + vec2(3.0, 0.0),
+                c + vec2(5.8, 0.0),
+            ];
+            for w in pts.windows(2) {
+                p.line_segment([w[0], w[1]], stroke);
+            }
+        }
+        crate::model::SensorIcon::Power => {
+            let pts = [c + vec2(1.4, -5.5), c + vec2(-3.0, 0.4), c + vec2(1.0, 0.4), c + vec2(-1.4, 5.5)];
+            let bolt = Stroke::new(1.6, color);
+            for w in pts.windows(2) {
+                p.line_segment([w[0], w[1]], bolt);
+            }
+        }
+        crate::model::SensorIcon::Volt => {
+            p.line_segment([c + vec2(-2.0, -5.5), c + vec2(-2.0, -2.5)], stroke);
+            p.line_segment([c + vec2(2.0, -5.5), c + vec2(2.0, -2.5)], stroke);
+            let body = Rect::from_center_size(c + vec2(0.0, 0.0), vec2(7.4, 5.0));
+            p.rect_stroke(body, CornerRadius::same(2), stroke, egui::StrokeKind::Inside);
+            p.line_segment([c + vec2(0.0, 2.5), c + vec2(0.0, 5.5)], stroke);
+        }
+        crate::model::SensorIcon::Fan => {
+            p.circle_filled(c, 1.8, color);
+            let blade = Stroke::new(2.0, color);
+            for k in 0..4 {
+                let a = k as f32 * std::f32::consts::FRAC_PI_2;
+                let (s1, c1) = a.sin_cos();
+                let (s2, c2) = (a + 0.55).sin_cos();
+                p.line_segment([c + vec2(c1, s1) * 1.8, c + vec2(c2, s2) * 5.4], blade);
+            }
+        }
+        crate::model::SensorIcon::Memory => {
+            let chip = Rect::from_center_size(c, vec2(8.0, 7.6));
+            p.rect_stroke(chip, CornerRadius::same(1), stroke, egui::StrokeKind::Inside);
+            p.rect_filled(Rect::from_center_size(c, vec2(3.4, 3.2)), CornerRadius::same(0), color);
+            for dx in [-2.6, 0.0, 2.6] {
+                p.line_segment([c + vec2(dx, -5.6), c + vec2(dx, -3.8)], Stroke::new(1.1, color));
+                p.line_segment([c + vec2(dx, 3.8), c + vec2(dx, 5.6)], Stroke::new(1.1, color));
+            }
+        }
+        crate::model::SensorIcon::Storage => {
+            let bay = Rect::from_center_size(c, vec2(11.0, 7.0));
+            p.rect_stroke(bay, CornerRadius::same(1), stroke, egui::StrokeKind::Inside);
+            p.line_segment([c + vec2(-3.2, 1.2), c + vec2(1.4, 1.2)], Stroke::new(1.2, color));
+            p.circle_filled(c + vec2(3.2, 1.2), 1.0, color);
+        }
+        crate::model::SensorIcon::NetDown => {
+            p.line_segment([c + vec2(0.0, -5.0), c + vec2(0.0, 2.4)], stroke);
+            p.line_segment([c + vec2(-3.0, -0.6), c + vec2(0.0, 2.4)], stroke);
+            p.line_segment([c + vec2(3.0, -0.6), c + vec2(0.0, 2.4)], stroke);
+            p.line_segment([c + vec2(-4.4, 5.0), c + vec2(4.4, 5.0)], Stroke::new(1.2, color));
+        }
+        crate::model::SensorIcon::NetUp => {
+            p.line_segment([c + vec2(0.0, 2.4), c + vec2(0.0, -5.0)], stroke);
+            p.line_segment([c + vec2(-3.0, -2.0), c + vec2(0.0, -5.0)], stroke);
+            p.line_segment([c + vec2(3.0, -2.0), c + vec2(0.0, -5.0)], stroke);
+            p.line_segment([c + vec2(-4.4, 5.0), c + vec2(4.4, 5.0)], Stroke::new(1.2, color));
+        }
+        crate::model::SensorIcon::DiskRead => {
+            p.line_segment([c + vec2(-5.0, 1.6), c + vec2(-5.0, 5.0)], stroke);
+            p.line_segment([c + vec2(-5.0, 5.0), c + vec2(5.0, 5.0)], stroke);
+            p.line_segment([c + vec2(5.0, 1.6), c + vec2(5.0, 5.0)], stroke);
+            p.line_segment([c + vec2(0.0, 2.4), c + vec2(0.0, -5.0)], stroke);
+            p.line_segment([c + vec2(-2.8, -2.0), c + vec2(0.0, -5.0)], stroke);
+            p.line_segment([c + vec2(2.8, -2.0), c + vec2(0.0, -5.0)], stroke);
+        }
+        crate::model::SensorIcon::DiskWrite => {
+            p.line_segment([c + vec2(-5.0, 1.6), c + vec2(-5.0, 5.0)], stroke);
+            p.line_segment([c + vec2(-5.0, 5.0), c + vec2(5.0, 5.0)], stroke);
+            p.line_segment([c + vec2(5.0, 1.6), c + vec2(5.0, 5.0)], stroke);
+            p.line_segment([c + vec2(0.0, -5.0), c + vec2(0.0, 2.4)], stroke);
+            p.line_segment([c + vec2(-2.8, -0.6), c + vec2(0.0, 2.4)], stroke);
+            p.line_segment([c + vec2(2.8, -0.6), c + vec2(0.0, 2.4)], stroke);
+        }
+        crate::model::SensorIcon::Time => {
+            p.circle_stroke(c, 5.2, stroke);
+            p.line_segment([c, c + vec2(0.0, -3.2)], stroke);
+            p.line_segment([c, c + vec2(2.6, 1.2)], stroke);
+        }
+        crate::model::SensorIcon::Health => {
+            let pts = [
+                c + vec2(0.0, -5.5),
+                c + vec2(-4.5, -3.5),
+                c + vec2(-4.5, 0.8),
+                c + vec2(0.0, 5.5),
+                c + vec2(4.5, 0.8),
+                c + vec2(4.5, -3.5),
+            ];
+            for k in 0..pts.len() {
+                p.line_segment([pts[k], pts[(k + 1) % pts.len()]], stroke);
+            }
+            p.line_segment([c + vec2(-2.0, 0.0), c + vec2(2.0, 0.0)], stroke);
+            p.line_segment([c + vec2(0.0, -2.0), c + vec2(0.0, 2.0)], stroke);
+        }
+    }
+}
+
 pub fn warn_icon(ui: &mut Ui, color: Color32) {
     let bg = pal().bg;
     let (r, _) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
@@ -461,4 +622,59 @@ pub fn setting_row(
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), control);
     });
     ui.add_space(11.0);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::SensorIcon;
+
+    const ALL_ICONS: [SensorIcon; 14] = [
+        SensorIcon::Temp,
+        SensorIcon::Load,
+        SensorIcon::Clock,
+        SensorIcon::Power,
+        SensorIcon::Volt,
+        SensorIcon::Fan,
+        SensorIcon::Memory,
+        SensorIcon::Storage,
+        SensorIcon::NetDown,
+        SensorIcon::NetUp,
+        SensorIcon::DiskRead,
+        SensorIcon::DiskWrite,
+        SensorIcon::Time,
+        SensorIcon::Health,
+    ];
+
+    fn run_icons(clip: Rect) -> usize {
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(400.0, 200.0))),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| {
+            ui.set_clip_rect(clip);
+            for icon in ALL_ICONS {
+                sensor_icon(ui, icon, DARK.text_dim);
+            }
+        });
+        out.textures_delta.clear();
+        out.shapes.len()
+    }
+
+    #[test]
+    fn sensor_icons_render_and_cull_offscreen() {
+        assert!(run_icons(Rect::from_min_size(egui::Pos2::ZERO, vec2(400.0, 200.0))) > 0);
+        assert_eq!(run_icons(Rect::from_min_size(pos2(0.0, 1000.0), vec2(400.0, 100.0))), 0);
+    }
+
+    #[test]
+    fn sensor_icon_colors_are_chromatic() {
+        for p in [&DARK, &LIGHT] {
+            for icon in ALL_ICONS {
+                let c = icon_color(p, icon);
+                assert!(c != p.text_dim && c != p.text_faint && c != p.bg, "{icon:?}");
+            }
+        }
+    }
 }

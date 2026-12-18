@@ -73,6 +73,7 @@ enum Conn {
 
 struct Sensor {
     d: SensorDescriptor,
+    icon: model::SensorIcon,
     search: String,
     stats: Stats,
 }
@@ -254,17 +255,14 @@ impl App {
         self.labels.get(&sensor_key(&s.d.id)).unwrap_or(&s.d.name)
     }
 
-    /// Temperatures: amber from 85 % / red from 95 % of the expected maximum (as in the value column); any sensor: amber at its alert threshold.
+    /// Severity level for the tray icon, matching the table's semantic value status and alert threshold.
     fn level(&self, i: usize) -> Level {
         let s = &self.sensors[i];
         let Some(v) = s.stats.cur else { return Level::Normal };
-        let hot = s.d.unit == SensorUnit::Celsius;
-        if hot && v >= s.d.max_expected * 0.95 {
-            Level::Bad
-        } else if hot && v >= s.d.max_expected * 0.85 || self.prefs.alerts.get(&s.d.id).is_some_and(|t| v >= *t) {
-            Level::Warn
-        } else {
-            Level::Normal
+        match model::value_status(&s.d, v, self.prefs.alerts.get(&s.d.id).copied()) {
+            model::ValueStatus::Bad => Level::Bad,
+            model::ValueStatus::Warn => Level::Warn,
+            _ => Level::Normal,
         }
     }
 
@@ -517,7 +515,8 @@ impl App {
             if let Some(h) = hist.remove(&d.id) {
                 self.history.insert(0, h);
             }
-            self.sensors.push(Sensor { search: String::new(), d, stats });
+            let icon = model::sensor_icon(&d);
+            self.sensors.push(Sensor { search: String::new(), d, icon, stats });
             self.total_power_idx = Some(0);
         }
         for d in list {
@@ -540,7 +539,8 @@ impl App {
             if let Some(h) = hist.remove(&d.id) {
                 self.history.insert(i, h);
             }
-            self.sensors.push(Sensor { search: String::new(), d, stats });
+            let icon = model::sensor_icon(&d);
+            self.sensors.push(Sensor { search: String::new(), d, icon, stats });
         }
         for g in &mut self.groups {
             let templates: Vec<Option<String>> = g
@@ -1216,7 +1216,9 @@ impl App {
                         });
                     }
                     Row::Series { g, it, n, open } => {
-                        let Item::Series { key, label, .. } = &groups[g].items[it] else { continue };
+                        let Item::Series { key, label, sensors: series_sensors } = &groups[g].items[it] else {
+                            continue;
+                        };
                         stripe = !stripe;
                         body.row(ROW_H, |mut r| {
                             for k in 0..=ncols {
@@ -1227,6 +1229,10 @@ impl App {
                                     }
                                     ui.add_space(24.0);
                                     collapse_icon(ui, open);
+                                    if let Some(&first) = series_sensors.first() {
+                                        let icon = sensors[first].icon;
+                                        theme::sensor_icon(ui, icon, theme::icon_color(pal(), icon));
+                                    }
                                     ui.label(RichText::new(label).color(pal().text_dim));
                                     ui.label(RichText::new((tx.n_sensors)(n)).size(11.5).color(pal().text_faint));
                                 });
@@ -1242,12 +1248,20 @@ impl App {
                         let akey = format!("{ALERT_PREFIX}{}", s.d.id);
                         let label = labels.get(&skey);
                         let thr = alerts.get(&s.d.id).copied();
+                        let cur_status =
+                            s.stats.cur.map_or(model::ValueStatus::Neutral, |v| model::value_status(&s.d, v, thr));
                         let is_edit = editing.as_ref().is_some_and(|e| e.key == skey || e.key == akey);
                         stripe = !stripe;
                         body.row(ROW_H, |mut r| {
                             let (_, resp) = r.col(|ui| {
                                 paint_stripe(ui, stripe);
-                                ui.add_space(if depth == 0 { 30.0 } else { 50.0 });
+                                ui.add_space(if depth == 0 { 22.0 } else { 42.0 });
+                                let icon_color = match cur_status {
+                                    model::ValueStatus::Bad => pal().bad,
+                                    model::ValueStatus::Warn => pal().warn,
+                                    _ => theme::icon_color(pal(), s.icon),
+                                };
+                                theme::sensor_icon(ui, s.icon, icon_color);
                                 if let Some(ed) = editing.as_mut().filter(|_| is_edit) {
                                     let hint = if ed.key == akey {
                                         (tx.alert_hint)(model::format_parts(0.0, s.d.unit).1)
@@ -1294,20 +1308,35 @@ impl App {
                                 paint_stripe(ui, stripe);
                                 if s.d.unit == SensorUnit::Percent {
                                     if let Some(v) = s.stats.cur {
+                                        let bar_color = match cur_status {
+                                            model::ValueStatus::Bad => pal().bad,
+                                            model::ValueStatus::Warn => pal().warn,
+                                            _ => accent(Some(s.d.category)),
+                                        };
                                         level_bar(
                                             ui,
                                             (v - s.d.min_expected) / (s.d.max_expected - s.d.min_expected),
-                                            accent(Some(s.d.category)),
+                                            bar_color,
                                         );
                                     }
                                 }
-                                value_cell(ui, s.stats.cur, s.d.unit, true, value_color(s));
+                                value_cell(ui, s.stats.cur, s.d.unit, true, theme::status_color(pal(), cur_status));
                             });
                             if show_stats {
-                                for v in [s.stats.min(), s.stats.max(), s.stats.avg()] {
+                                for (col_idx, v) in [s.stats.min(), s.stats.max(), s.stats.avg()].into_iter().enumerate()
+                                {
+                                    let col_color = if col_idx == 1 {
+                                        match v.map(|val| model::value_status(&s.d, val, thr)) {
+                                            Some(model::ValueStatus::Bad) => pal().bad,
+                                            Some(model::ValueStatus::Warn) => pal().warn,
+                                            _ => pal().text_dim,
+                                        }
+                                    } else {
+                                        pal().text_dim
+                                    };
                                     r.col(|ui| {
                                         paint_stripe(ui, stripe);
-                                        value_cell(ui, v, s.d.unit, false, pal().text_dim);
+                                        value_cell(ui, v, s.d.unit, false, col_color);
                                     });
                                 }
                             }
@@ -1463,15 +1492,6 @@ fn collapse_icon(ui: &mut Ui, open: bool) {
     egui::collapsing_header::paint_default_icon(ui, if open { 1.0 } else { 0.0 }, &icon);
 }
 
-/// Temperatures turn amber/red as they approach the sensor's expected maximum.
-fn value_color(s: &Sensor) -> Color32 {
-    match (s.d.unit, s.stats.cur) {
-        (SensorUnit::Celsius, Some(v)) if v >= s.d.max_expected * 0.95 => pal().bad,
-        (SensorUnit::Celsius, Some(v)) if v >= s.d.max_expected * 0.85 => pal().warn,
-        _ => pal().text,
-    }
-}
-
 fn level_bar(ui: &Ui, frac: f64, color: Color32) {
     if !frac.is_finite() {
         return;
@@ -1525,14 +1545,6 @@ fn sparkline(ui: &mut Ui, i: usize, buf: Option<&VecDeque<f64>>, color: Color32)
         .include_x(0.0)
         .include_x((HISTORY_LEN - 1) as f64)
         .show(ui, |p| p.line(Line::new("", pts).width(1.5).color(color)));
-}
-
-fn dark_value_color(s: &Sensor) -> Color32 {
-    match (s.d.unit, s.stats.cur) {
-        (SensorUnit::Celsius, Some(v)) if v >= s.d.max_expected * 0.95 => theme::DARK.bad,
-        (SensorUnit::Celsius, Some(v)) if v >= s.d.max_expected * 0.85 => theme::DARK.warn,
-        _ => theme::DARK.text,
-    }
 }
 
 impl App {
@@ -1593,8 +1605,12 @@ impl App {
                             ui.spacing_mut().item_spacing.x = 4.0;
                             if let Some(v) = s.stats.cur {
                                 let (num, u) = model::format_parts(v, s.d.unit);
+                                let col = theme::status_color(
+                                    p,
+                                    model::value_status(&s.d, v, self.prefs.alerts.get(&s.d.id).copied()),
+                                );
                                 ui.label(RichText::new(u).size(11.0).color(p.text_faint));
-                                ui.label(RichText::new(num).font(semibold(13.5)).color(dark_value_color(s)));
+                                ui.label(RichText::new(num).font(semibold(13.5)).color(col));
                             } else {
                                 ui.label(RichText::new("—").size(13.0).color(p.text_faint));
                             }

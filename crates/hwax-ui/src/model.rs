@@ -308,6 +308,218 @@ pub fn parse_threshold(s: &str) -> Option<f64> {
     s.trim().replace(',', ".").parse::<f64>().ok().filter(|v| v.is_finite())
 }
 
+/// Icon glyph category for a sensor row (drawn as lightweight vector primitives in `theme::sensor_icon`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SensorIcon {
+    Temp,
+    Load,
+    Clock,
+    Power,
+    Volt,
+    Fan,
+    Memory,
+    Storage,
+    NetDown,
+    NetUp,
+    DiskRead,
+    DiskWrite,
+    Time,
+    Health,
+}
+
+/// Maps a sensor descriptor to its row icon with zero heap allocations.
+pub fn sensor_icon(d: &SensorDescriptor) -> SensorIcon {
+    match d.unit {
+        SensorUnit::Celsius => SensorIcon::Temp,
+        SensorUnit::Percent => {
+            if d.id.contains(".fan.") {
+                SensorIcon::Fan
+            } else if d.id.contains(".power") {
+                SensorIcon::Power
+            } else if d.category == SensorCategory::Storage && (d.id.ends_with(".life") || d.id.ends_with(".spare")) {
+                SensorIcon::Health
+            } else {
+                SensorIcon::Load
+            }
+        }
+        SensorUnit::Mhz => SensorIcon::Clock,
+        SensorUnit::Watt => SensorIcon::Power,
+        SensorUnit::Volt => SensorIcon::Volt,
+        SensorUnit::Rpm => SensorIcon::Fan,
+        SensorUnit::Megabyte | SensorUnit::Gigabyte => {
+            if d.category == SensorCategory::Storage {
+                SensorIcon::Storage
+            } else {
+                SensorIcon::Memory
+            }
+        }
+        SensorUnit::Kbps => {
+            if d.id.ends_with(".tx_kbps") {
+                SensorIcon::NetUp
+            } else {
+                SensorIcon::NetDown
+            }
+        }
+        SensorUnit::Mbps => {
+            if d.id.ends_with(".write_mbps") {
+                SensorIcon::DiskWrite
+            } else if d.id.ends_with(".read_mbps") {
+                SensorIcon::DiskRead
+            } else if d.id.ends_with(".tx_mbps") {
+                SensorIcon::NetUp
+            } else {
+                SensorIcon::NetDown
+            }
+        }
+        SensorUnit::Hour => SensorIcon::Time,
+        SensorUnit::Count => SensorIcon::Health,
+    }
+}
+
+/// Semantic status tone for a sensor value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ValueStatus {
+    Neutral,
+    Cool,
+    Ok,
+    Warn,
+    Bad,
+}
+
+/// Classifies a sensor reading into a semantic status tone, taking an optional user alert threshold into account.
+pub fn value_status(d: &SensorDescriptor, v: f64, alert: Option<f64>) -> ValueStatus {
+    if !v.is_finite() {
+        return ValueStatus::Neutral;
+    }
+    let has_max = d.max_expected.is_finite() && d.max_expected > 0.0;
+    let base = match d.unit {
+        SensorUnit::Celsius => {
+            let (mut cool_max, mut warn_at, mut bad_at): (f64, f64, f64) = if d.category == SensorCategory::Storage {
+                (40.0, 55.0, 70.0)
+            } else if d.id.ends_with(".temp.hotspot")
+                || d.id.ends_with(".temp.memory")
+                || (d.max_expected.is_finite() && d.max_expected >= 105.0)
+            {
+                (50.0, 80.0, 95.0)
+            } else {
+                (45.0, 70.0, 85.0)
+            };
+            if has_max {
+                bad_at = bad_at.min(d.max_expected * 0.95);
+                warn_at = warn_at.min(d.max_expected * 0.85).min(bad_at);
+                cool_max = cool_max.min(warn_at);
+            }
+            if v >= bad_at {
+                ValueStatus::Bad
+            } else if v >= warn_at {
+                ValueStatus::Warn
+            } else if v <= cool_max {
+                ValueStatus::Cool
+            } else {
+                ValueStatus::Ok
+            }
+        }
+        SensorUnit::Percent => {
+            if d.category == SensorCategory::Storage && (d.id.ends_with(".life") || d.id.ends_with(".spare")) {
+                if v < 20.0 {
+                    ValueStatus::Bad
+                } else if v < 50.0 {
+                    ValueStatus::Warn
+                } else {
+                    ValueStatus::Ok
+                }
+            } else if v >= 90.0 {
+                ValueStatus::Bad
+            } else if v >= 70.0 {
+                ValueStatus::Warn
+            } else if v < 25.0 {
+                ValueStatus::Cool
+            } else {
+                ValueStatus::Ok
+            }
+        }
+        SensorUnit::Count => {
+            if d.category == SensorCategory::Storage {
+                if v < 0.5 {
+                    ValueStatus::Ok
+                } else if d.id.ends_with(".uncorrectable") || d.id.ends_with(".pending") || v >= 10.0 {
+                    ValueStatus::Bad
+                } else {
+                    ValueStatus::Warn
+                }
+            } else {
+                ValueStatus::Neutral
+            }
+        }
+        SensorUnit::Megabyte | SensorUnit::Gigabyte => {
+            if d.id.ends_with(".total_mb") || d.id.ends_with(".total_gb") || d.category == SensorCategory::Storage {
+                ValueStatus::Neutral
+            } else if has_max {
+                let frac = v / d.max_expected;
+                if d.id.ends_with(".available_gb") || d.id.ends_with(".available_mb") {
+                    if frac <= 0.10 {
+                        ValueStatus::Bad
+                    } else if frac <= 0.25 {
+                        ValueStatus::Warn
+                    } else {
+                        ValueStatus::Ok
+                    }
+                } else if frac >= 0.90 {
+                    ValueStatus::Bad
+                } else if frac >= 0.70 {
+                    ValueStatus::Warn
+                } else if frac < 0.25 {
+                    ValueStatus::Cool
+                } else {
+                    ValueStatus::Ok
+                }
+            } else {
+                ValueStatus::Neutral
+            }
+        }
+        SensorUnit::Watt => {
+            if has_max {
+                let frac = v / d.max_expected;
+                if frac >= 0.92 {
+                    ValueStatus::Bad
+                } else if frac >= 0.75 {
+                    ValueStatus::Warn
+                } else if frac < 0.25 {
+                    ValueStatus::Cool
+                } else {
+                    ValueStatus::Ok
+                }
+            } else {
+                ValueStatus::Neutral
+            }
+        }
+        SensorUnit::Rpm => {
+            if v <= 0.0 {
+                ValueStatus::Cool
+            } else if has_max {
+                let frac = v / d.max_expected;
+                if frac >= 0.90 {
+                    ValueStatus::Bad
+                } else if frac >= 0.70 {
+                    ValueStatus::Warn
+                } else {
+                    ValueStatus::Ok
+                }
+            } else {
+                ValueStatus::Neutral
+            }
+        }
+        SensorUnit::Mhz | SensorUnit::Volt | SensorUnit::Kbps | SensorUnit::Mbps | SensorUnit::Hour => {
+            ValueStatus::Neutral
+        }
+    };
+    if alert.is_some_and(|t| t.is_finite() && v >= t) && base != ValueStatus::Bad {
+        ValueStatus::Warn
+    } else {
+        base
+    }
+}
+
 /// Number and unit separately, so the unit can be drawn dimmer.
 pub fn format_parts(v: f64, unit: SensorUnit) -> (String, &'static str) {
     match unit {
@@ -632,5 +844,196 @@ mod tests {
         assert_eq!(clamp_widget_pos([5000, -50], [240, 100], &mons), [3600, 0]);
         assert_eq!(clamp_widget_pos([-300, 1200], [240, 100], &mons), [0, 980]);
         assert_eq!(clamp_widget_pos([i32::MIN, i32::MIN], [240, 100], &mons), [0, 0]);
+    }
+
+    fn mk_desc(id: &str, category: SensorCategory, unit: SensorUnit, max_expected: f64) -> SensorDescriptor {
+        SensorDescriptor {
+            id: id.into(),
+            device: "Dev".into(),
+            name: id.into(),
+            category,
+            unit,
+            min_expected: 0.0,
+            max_expected,
+        }
+    }
+
+    #[test]
+    fn sensor_icon_mapping() {
+        let cases = [
+            ("cpu.0.temp.package", SensorCategory::Cpu, SensorUnit::Celsius, SensorIcon::Temp),
+            ("cpu.0.load.total", SensorCategory::Cpu, SensorUnit::Percent, SensorIcon::Load),
+            ("gpu.0.fan.0", SensorCategory::Gpu, SensorUnit::Percent, SensorIcon::Fan),
+            ("gpu.0.power.pct", SensorCategory::Gpu, SensorUnit::Percent, SensorIcon::Power),
+            ("storage.0.life", SensorCategory::Storage, SensorUnit::Percent, SensorIcon::Health),
+            ("storage.0.spare", SensorCategory::Storage, SensorUnit::Percent, SensorIcon::Health),
+            ("storage.0.busy", SensorCategory::Storage, SensorUnit::Percent, SensorIcon::Load),
+            ("cpu.0.clock.core", SensorCategory::Cpu, SensorUnit::Mhz, SensorIcon::Clock),
+            ("cpu.0.power.package", SensorCategory::Cpu, SensorUnit::Watt, SensorIcon::Power),
+            ("cpu.0.volt.core", SensorCategory::Cpu, SensorUnit::Volt, SensorIcon::Volt),
+            ("mb.0.fan.0", SensorCategory::Motherboard, SensorUnit::Rpm, SensorIcon::Fan),
+            ("gpu.0.vram.used_mb", SensorCategory::Gpu, SensorUnit::Megabyte, SensorIcon::Memory),
+            ("ram.0.used_gb", SensorCategory::Memory, SensorUnit::Gigabyte, SensorIcon::Memory),
+            ("storage.0.written_gb", SensorCategory::Storage, SensorUnit::Gigabyte, SensorIcon::Storage),
+            ("net.0.rx_kbps", SensorCategory::Network, SensorUnit::Kbps, SensorIcon::NetDown),
+            ("net.0.tx_kbps", SensorCategory::Network, SensorUnit::Kbps, SensorIcon::NetUp),
+            ("net.0.rx_mbps", SensorCategory::Network, SensorUnit::Mbps, SensorIcon::NetDown),
+            ("net.0.tx_mbps", SensorCategory::Network, SensorUnit::Mbps, SensorIcon::NetUp),
+            ("storage.0.read_mbps", SensorCategory::Storage, SensorUnit::Mbps, SensorIcon::DiskRead),
+            ("storage.0.write_mbps", SensorCategory::Storage, SensorUnit::Mbps, SensorIcon::DiskWrite),
+            ("storage.0.power_on_hours", SensorCategory::Storage, SensorUnit::Hour, SensorIcon::Time),
+            ("storage.0.smart.realloc", SensorCategory::Storage, SensorUnit::Count, SensorIcon::Health),
+        ];
+        for (id, cat, unit, expected) in cases {
+            assert_eq!(sensor_icon(&mk_desc(id, cat, unit, 100.0)), expected, "id={id}");
+        }
+    }
+
+    #[test]
+    fn value_status_classification() {
+        // CPU / GPU core temps.
+        let cpu_t = mk_desc("cpu.0.temp.package", SensorCategory::Cpu, SensorUnit::Celsius, 100.0);
+        assert_eq!(value_status(&cpu_t, 40.0, None), ValueStatus::Cool);
+        assert_eq!(value_status(&cpu_t, 45.0, None), ValueStatus::Cool);
+        assert_eq!(value_status(&cpu_t, 55.0, None), ValueStatus::Ok);
+        assert_eq!(value_status(&cpu_t, 70.0, None), ValueStatus::Warn);
+        assert_eq!(value_status(&cpu_t, 85.0, None), ValueStatus::Bad);
+
+        // Storage temps.
+        let st_t = mk_desc("storage.0.temp", SensorCategory::Storage, SensorUnit::Celsius, 100.0);
+        assert_eq!(value_status(&st_t, 40.0, None), ValueStatus::Cool);
+        assert_eq!(value_status(&st_t, 41.0, None), ValueStatus::Ok);
+        assert_eq!(value_status(&st_t, 58.0, None), ValueStatus::Warn);
+        assert_eq!(value_status(&st_t, 70.0, None), ValueStatus::Bad);
+
+        // GPU hotspot / memory temps and high max_expected >= 105.0.
+        for d in [
+            mk_desc("gpu.0.temp.hotspot", SensorCategory::Gpu, SensorUnit::Celsius, 100.0),
+            mk_desc("gpu.0.temp.memory", SensorCategory::Gpu, SensorUnit::Celsius, 100.0),
+            mk_desc("gpu.0.temp.core", SensorCategory::Gpu, SensorUnit::Celsius, 110.0),
+        ] {
+            assert_eq!(value_status(&d, 45.0, None), ValueStatus::Cool);
+            assert_eq!(value_status(&d, 75.0, None), ValueStatus::Ok);
+            assert_eq!(value_status(&d, 85.0, None), ValueStatus::Warn);
+            assert_eq!(value_status(&d, 95.0, None), ValueStatus::Bad);
+        }
+
+        // Low max_expected scales thresholds down.
+        let low_t = mk_desc("mb.0.temp.0", SensorCategory::Motherboard, SensorUnit::Celsius, 60.0);
+        assert_eq!(value_status(&low_t, 45.0, None), ValueStatus::Cool);
+        assert_eq!(value_status(&low_t, 48.0, None), ValueStatus::Ok);
+        assert_eq!(value_status(&low_t, 51.0, None), ValueStatus::Warn);
+        assert_eq!(value_status(&low_t, 57.0, None), ValueStatus::Bad);
+
+        // Inverted NVMe life / spare.
+        for id in ["storage.0.life", "storage.0.spare"] {
+            let d = mk_desc(id, SensorCategory::Storage, SensorUnit::Percent, 100.0);
+            assert_eq!(value_status(&d, 19.9, None), ValueStatus::Bad);
+            assert_eq!(value_status(&d, 20.0, None), ValueStatus::Warn);
+            assert_eq!(value_status(&d, 49.9, None), ValueStatus::Warn);
+            assert_eq!(value_status(&d, 50.0, None), ValueStatus::Ok);
+            assert_eq!(value_status(&d, 100.0, None), ValueStatus::Ok);
+        }
+
+        // Normal Percent.
+        let load = mk_desc("cpu.0.load.total", SensorCategory::Cpu, SensorUnit::Percent, 100.0);
+        assert_eq!(value_status(&load, 10.0, None), ValueStatus::Cool);
+        assert_eq!(value_status(&load, 25.0, None), ValueStatus::Ok);
+        assert_eq!(value_status(&load, 70.0, None), ValueStatus::Warn);
+        assert_eq!(value_status(&load, 90.0, None), ValueStatus::Bad);
+
+        // SMART Count vs non-storage Count.
+        let realloc = mk_desc("storage.0.smart.realloc", SensorCategory::Storage, SensorUnit::Count, 0.0);
+        let pending = mk_desc("storage.0.smart.pending", SensorCategory::Storage, SensorUnit::Count, 0.0);
+        let uncorr = mk_desc("storage.0.smart.uncorrectable", SensorCategory::Storage, SensorUnit::Count, 0.0);
+        let other_cnt = mk_desc("cpu.0.count", SensorCategory::Cpu, SensorUnit::Count, 0.0);
+        assert_eq!(value_status(&realloc, 0.0, None), ValueStatus::Ok);
+        assert_eq!(value_status(&realloc, 1.0, None), ValueStatus::Warn);
+        assert_eq!(value_status(&realloc, 9.0, None), ValueStatus::Warn);
+        assert_eq!(value_status(&realloc, 10.0, None), ValueStatus::Bad);
+        assert_eq!(value_status(&pending, 0.0, None), ValueStatus::Ok);
+        assert_eq!(value_status(&pending, 1.0, None), ValueStatus::Bad);
+        assert_eq!(value_status(&uncorr, 0.0, None), ValueStatus::Ok);
+        assert_eq!(value_status(&uncorr, 1.0, None), ValueStatus::Bad);
+        assert_eq!(value_status(&other_cnt, 5.0, None), ValueStatus::Neutral);
+
+        // Static totals and storage written_gb -> Neutral.
+        assert_eq!(
+            value_status(&mk_desc("gpu.0.vram.total_mb", SensorCategory::Gpu, SensorUnit::Megabyte, 8192.0), 8192.0, None),
+            ValueStatus::Neutral
+        );
+        assert_eq!(
+            value_status(&mk_desc("ram.0.total_gb", SensorCategory::Memory, SensorUnit::Gigabyte, 32.0), 32.0, None),
+            ValueStatus::Neutral
+        );
+        assert_eq!(
+            value_status(&mk_desc("storage.0.written_gb", SensorCategory::Storage, SensorUnit::Gigabyte, 1000.0), 500.0, None),
+            ValueStatus::Neutral
+        );
+
+        // Inverted available_gb vs used_gb / vram.used_mb.
+        let avail = mk_desc("ram.0.available_gb", SensorCategory::Memory, SensorUnit::Gigabyte, 32.0);
+        assert_eq!(value_status(&avail, 3.2, None), ValueStatus::Bad);
+        assert_eq!(value_status(&avail, 8.0, None), ValueStatus::Warn);
+        assert_eq!(value_status(&avail, 16.0, None), ValueStatus::Ok);
+
+        let used = mk_desc("ram.0.used_gb", SensorCategory::Memory, SensorUnit::Gigabyte, 32.0);
+        assert_eq!(value_status(&used, 4.0, None), ValueStatus::Cool);
+        assert_eq!(value_status(&used, 16.0, None), ValueStatus::Ok);
+        assert_eq!(value_status(&used, 22.4, None), ValueStatus::Warn);
+        assert_eq!(value_status(&used, 28.8, None), ValueStatus::Bad);
+
+        let vram = mk_desc("gpu.0.vram.used_mb", SensorCategory::Gpu, SensorUnit::Megabyte, 10000.0);
+        assert_eq!(value_status(&vram, 1000.0, None), ValueStatus::Cool);
+        assert_eq!(value_status(&vram, 5000.0, None), ValueStatus::Ok);
+        assert_eq!(value_status(&vram, 7000.0, None), ValueStatus::Warn);
+        assert_eq!(value_status(&vram, 9000.0, None), ValueStatus::Bad);
+
+        // Watt & RPM.
+        let watt = mk_desc("gpu.0.power", SensorCategory::Gpu, SensorUnit::Watt, 200.0);
+        assert_eq!(value_status(&watt, 20.0, None), ValueStatus::Cool);
+        assert_eq!(value_status(&watt, 100.0, None), ValueStatus::Ok);
+        assert_eq!(value_status(&watt, 150.0, None), ValueStatus::Warn);
+        assert_eq!(value_status(&watt, 184.0, None), ValueStatus::Bad);
+
+        let rpm = mk_desc("mb.0.fan.0", SensorCategory::Motherboard, SensorUnit::Rpm, 2000.0);
+        assert_eq!(value_status(&rpm, 0.0, None), ValueStatus::Cool);
+        assert_eq!(value_status(&rpm, 1000.0, None), ValueStatus::Ok);
+        assert_eq!(value_status(&rpm, 1400.0, None), ValueStatus::Warn);
+        assert_eq!(value_status(&rpm, 1800.0, None), ValueStatus::Bad);
+
+        // Neutral units.
+        for unit in [SensorUnit::Mhz, SensorUnit::Volt, SensorUnit::Kbps, SensorUnit::Mbps, SensorUnit::Hour] {
+            assert_eq!(value_status(&mk_desc("x", SensorCategory::Cpu, unit, 100.0), 50.0, None), ValueStatus::Neutral);
+        }
+
+        // User alert promotion and non-finite alert ignored.
+        assert_eq!(value_status(&cpu_t, 40.0, Some(35.0)), ValueStatus::Warn);
+        assert_eq!(value_status(&cpu_t, 55.0, Some(50.0)), ValueStatus::Warn);
+        assert_eq!(value_status(&cpu_t, 90.0, Some(50.0)), ValueStatus::Bad);
+        assert_eq!(value_status(&cpu_t, 40.0, Some(f64::NAN)), ValueStatus::Cool);
+        assert_eq!(value_status(&cpu_t, 40.0, Some(f64::NEG_INFINITY)), ValueStatus::Cool);
+
+        // NaN/Inf values and zero/negative/non-finite max_expected.
+        assert_eq!(value_status(&cpu_t, f64::NAN, Some(10.0)), ValueStatus::Neutral);
+        assert_eq!(value_status(&cpu_t, f64::INFINITY, None), ValueStatus::Neutral);
+        for bad_max in [0.0, -50.0, f64::NAN, f64::INFINITY] {
+            assert_eq!(
+                value_status(&mk_desc("gpu.0.power", SensorCategory::Gpu, SensorUnit::Watt, bad_max), 50.0, None),
+                ValueStatus::Neutral
+            );
+            assert_eq!(
+                value_status(&mk_desc("ram.0.used_gb", SensorCategory::Memory, SensorUnit::Gigabyte, bad_max), 8.0, None),
+                ValueStatus::Neutral
+            );
+            assert_eq!(
+                value_status(&mk_desc("mb.0.fan.0", SensorCategory::Motherboard, SensorUnit::Rpm, bad_max), 800.0, None),
+                ValueStatus::Neutral
+            );
+            assert_eq!(
+                value_status(&mk_desc("mb.0.fan.0", SensorCategory::Motherboard, SensorUnit::Rpm, bad_max), 0.0, None),
+                ValueStatus::Cool
+            );
+        }
     }
 }
