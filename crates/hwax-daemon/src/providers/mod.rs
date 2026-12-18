@@ -11,6 +11,7 @@ mod memory;
 mod network;
 #[cfg(feature = "nvml")]
 mod nvidia;
+#[cfg(not(feature = "nvml"))]
 mod nvapi;
 mod pawnio;
 mod pdh;

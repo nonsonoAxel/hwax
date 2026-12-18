@@ -313,6 +313,7 @@ impl IgclGpu {
         if unsafe { enum_devices(rt.api_handle, &mut count, std::ptr::null_mut()) } != CTL_RESULT_SUCCESS || count == 0 {
             return Vec::new();
         }
+        let mut count = count.min(64);
         let mut handles: Vec<*mut c_void> = vec![std::ptr::null_mut(); count as usize];
         // SAFETY: handles has space for `count` pointers matching ctlEnumerateDevices.
         if unsafe { enum_devices(rt.api_handle, &mut count, handles.as_mut_ptr()) } != CTL_RESULT_SUCCESS {

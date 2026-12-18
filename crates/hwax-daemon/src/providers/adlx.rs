@@ -352,7 +352,7 @@ impl AdlxGpu {
         }
 
         // SAFETY: list_vtbl is non-null and gpu_list is guarded.
-        let count = unsafe { ((*list_vtbl).size)(gpu_list) };
+        let count = unsafe { ((*list_vtbl).size)(gpu_list) }.min(64);
         let mut out = Vec::new();
         for i in 0..count {
             let mut gpu: *mut IADLXGPU = std::ptr::null_mut();
