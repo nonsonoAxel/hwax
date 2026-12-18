@@ -90,8 +90,16 @@ pub struct Tr {
     pub hide_sensor: &'static str,
     pub unhide_sensor: &'static str,
     pub show_hidden: &'static str,
-    pub show_hidden_sub: &'static str,
+    pub hide_hidden: &'static str,
+    pub show_hidden_n: fn(usize) -> String,
+    pub hide_hidden_n: fn(usize) -> String,
     pub hidden_count: fn(usize) -> String,
+    pub in_widget_tip: &'static str,
+    pub move_up: &'static str,
+    pub move_down: &'static str,
+    pub reset_group_order: &'static str,
+    pub reset_sensor_order: &'static str,
+    pub drag_reorder_tip: &'static str,
     pub system: &'static str,
     pub power: &'static str,
     pub total_power: &'static str,
@@ -206,6 +214,8 @@ pub struct Tr {
     pub log_export_sub: &'static str,
     pub log_export_btn: &'static str,
     pub log_export_failed: fn(&str) -> String,
+    pub show_sensor_ids: &'static str,
+    pub show_sensor_ids_sub: &'static str,
     pub open_app: &'static str,
     pub exit: &'static str,
     pub widget_tip: &'static str,
@@ -234,18 +244,25 @@ impl Tr {
         REASON_KEYS.iter().position(|k| r.starts_with(k)).map_or_else(|| r.to_owned(), |i| self.reasons[i].to_owned())
     }
 
-    /// Concise 1-line localized technical explanation for well-known sensor IDs (zero allocations).
-    pub fn sensor_desc(&self, id: &str) -> Option<&'static str> {
+    /// Concise 1-line localized technical explanation for every known HWAX sensor (zero allocations).
+    pub fn sensor_desc(&self, id: &str, name: &str) -> Option<&'static str> {
         let en = std::ptr::eq(self, &EN);
         macro_rules! d {
             ($it:expr, $en:expr) => {
                 return Some(if en { $en } else { $it })
             };
         }
+        // Virtual
+        if id == "ui.total_power" {
+            d!("Somma stimata dei consumi di CPU e GPU", "Estimated combined CPU and GPU power draw");
+        }
         // Battery
         if id.starts_with("battery.") {
             if id.ends_with(".charge") {
                 d!("Livello di carica attuale della batteria", "Current battery charge level");
+            }
+            if id.ends_with(".ac") {
+                d!("Stato dell'alimentazione esterna (AC)", "External AC power connection status");
             }
             if id.ends_with(".health") {
                 d!("Capacità massima residua rispetto al nuovo", "Remaining full-charge capacity vs design");
@@ -253,33 +270,44 @@ impl Tr {
             if id.ends_with(".power") {
                 d!("Potenza istantanea di carica o scarica", "Instantaneous charge or discharge rate");
             }
+            if id.ends_with(".voltage") {
+                d!("Tensione attuale del pacco batteria", "Current battery pack voltage");
+            }
             if id.ends_with(".remaining_h") {
                 d!("Autonomia stimata al consumo attuale", "Estimated remaining runtime at current draw");
             }
         }
         // Network
-        if id.ends_with(".rx_gb") {
-            d!("Totale dati ricevuti dall'avvio dell'interfaccia", "Total data received since interface start");
-        }
-        if id.ends_with(".tx_gb") {
-            d!("Totale dati inviati dall'avvio dell'interfaccia", "Total data sent since interface start");
-        }
-        // Storage volumes
-        if id.starts_with("storage.vol.") {
-            if id.ends_with(".used_pct") {
-                d!("Percentuale di spazio occupato sul volume", "Percentage of disk space used on this volume");
+        if id.starts_with("net.") {
+            if id.ends_with(".rx_kbps") || id.ends_with(".rx_mbps") {
+                d!("Velocità di ricezione attuale dell'interfaccia", "Current download speed on this interface");
             }
-            if id.ends_with(".used_gb") {
-                d!("Spazio attualmente occupato sul volume", "Space currently used on this volume");
+            if id.ends_with(".tx_kbps") || id.ends_with(".tx_mbps") {
+                d!("Velocità di invio attuale dell'interfaccia", "Current upload speed on this interface");
             }
-            if id.ends_with(".free_gb") {
-                d!("Spazio libero disponibile sul volume", "Free space available on this volume");
+            if id.ends_with(".rx_gb") {
+                d!("Totale dati ricevuti dall'avvio dell'interfaccia", "Total data received since interface start");
+            }
+            if id.ends_with(".tx_gb") {
+                d!("Totale dati inviati dall'avvio dell'interfaccia", "Total data sent since interface start");
             }
         }
-        // Storage SMART & activity
+        // Storage SMART, temperature & activity
         if id.starts_with("storage.") {
+            if id.ends_with(".temp") {
+                d!("Temperatura del controller o delle celle di memoria", "Drive controller or flash temperature");
+            }
+            if id.ends_with(".read_mbps") {
+                d!("Velocità attuale di lettura dal disco", "Current disk read throughput");
+            }
+            if id.ends_with(".write_mbps") {
+                d!("Velocità attuale di scrittura sul disco", "Current disk write throughput");
+            }
             if id.ends_with(".active") {
                 d!("Percentuale di tempo in cui il disco elabora I/O", "Percentage of time the drive is busy with I/O");
+            }
+            if id.ends_with(".written_gb") {
+                d!("Quantità cumulativa di dati scritti sull'unità (TBW)", "Cumulative data written to the drive (TBW)");
             }
             if contains_ci(id, "realloc") {
                 d!("Settori difettosi riallocati: un valore > 0 indica usura", "Reallocated bad sectors: values > 0 signal wear");
@@ -311,11 +339,20 @@ impl Tr {
         }
         // GPU
         if id.starts_with("gpu.") {
+            if id.ends_with(".temp.core") {
+                d!("Temperatura principale del chip grafico", "Primary GPU die temperature");
+            }
             if id.ends_with(".temp.hotspot") {
                 d!("Punto più caldo interno al die della GPU", "Hottest internal junction point on the GPU die");
             }
             if id.ends_with(".temp.memory") {
                 d!("Temperatura dei chip di memoria VRAM", "Temperature of the GPU VRAM memory chips");
+            }
+            if id.ends_with(".load.core") {
+                d!("Percentuale di utilizzo del motore grafico GPU", "GPU graphics/compute engine utilization");
+            }
+            if id.ends_with(".load.memory") {
+                d!("Percentuale di utilizzo del controller memoria VRAM", "GPU memory controller utilization");
             }
             if id.ends_with(".vram.used_mb") {
                 d!("Memoria video attualmente allocata", "Video memory currently allocated");
@@ -323,8 +360,23 @@ impl Tr {
             if id.ends_with(".vram.total_mb") {
                 d!("Capacità totale della memoria video dedicata", "Total capacity of dedicated video memory");
             }
+            if id.ends_with(".clock.core") {
+                d!("Frequenza operativa del chip grafico", "Operating frequency of the GPU core");
+            }
+            if id.ends_with(".clock.memory") {
+                d!("Frequenza operativa della memoria video VRAM", "Operating frequency of the GPU VRAM");
+            }
             if id.ends_with(".power.percent") {
                 d!("Consumo della GPU rispetto al limite TDP", "GPU power draw relative to its power limit");
+            }
+            if id.ends_with(".power") {
+                d!("Potenza assorbita dall'intera scheda video", "Total board power draw of the GPU");
+            }
+            if id.contains(".fan.") {
+                if id.ends_with(".percent") {
+                    d!("Velocità impostata della ventola GPU in percentuale", "GPU fan duty cycle percentage");
+                }
+                d!("Velocità di rotazione della ventola GPU", "GPU fan rotational speed");
             }
             if id.ends_with(".throttle.thermal") {
                 d!("Limitazione delle frequenze GPU per temperatura", "GPU clock throttling due to temperature");
@@ -335,6 +387,18 @@ impl Tr {
         }
         // CPU
         if id.starts_with("cpu.") {
+            if id.ends_with(".load.total") {
+                d!("Utilizzo complessivo di tutti i thread della CPU", "Combined utilization across all CPU threads");
+            }
+            if id.contains(".load.core.") {
+                d!("Utilizzo del singolo thread logico della CPU", "Utilization of this logical CPU thread");
+            }
+            if id.ends_with(".clock.base") {
+                d!("Frequenza nominale di riferimento della CPU", "Nominal base clock frequency of the CPU");
+            }
+            if id.ends_with(".clock.effective") {
+                d!("Frequenza media effettiva considerando il riposo", "Average effective clock accounting for sleep states");
+            }
             if contains_ci(id, "tctl") {
                 d!("Temperatura di controllo AMD usata per la ventola", "AMD control temperature used for fan scaling");
             }
@@ -347,18 +411,38 @@ impl Tr {
             if id.ends_with(".power.package") {
                 d!("Assorbimento totale del package CPU", "Total power draw of the CPU package");
             }
-            if id.ends_with(".clock.effective") {
-                d!("Frequenza media effettiva considerando il riposo", "Average effective clock accounting for sleep states");
-            }
             if id.ends_with(".throttle.thermal") {
                 d!("Limitazione delle frequenze CPU per temperatura", "CPU clock throttling due to temperature");
             }
             if id.ends_with(".throttle.power") {
                 d!("Limitazione delle frequenze CPU per limite TDP/corrente", "CPU clock throttling due to power/current limit");
             }
+            if id.contains(".core.") {
+                if id.ends_with(".clock") {
+                    d!("Frequenza effettiva del singolo core CPU", "Operating clock of this individual CPU core");
+                }
+                if id.ends_with(".power") {
+                    d!("Potenza stimata assorbita dal singolo core CPU", "Estimated power draw of this CPU core");
+                }
+                if id.ends_with(".temp") {
+                    d!("Temperatura interna del singolo core CPU", "Internal die temperature of this CPU core");
+                }
+            }
         }
-        // RAM
+        // RAM / DIMM
         if id.starts_with("ram.") || contains_ci(id, "dimm") {
+            if id.ends_with(".load") {
+                d!("Percentuale di RAM fisica attualmente in uso", "Percentage of physical RAM currently in use");
+            }
+            if id.ends_with(".used_gb") {
+                d!("Quantità di RAM fisica attualmente occupata", "Physical RAM currently allocated");
+            }
+            if id.ends_with(".available_gb") {
+                d!("RAM fisica libera o immediatamente riutilizzabile", "Physical RAM free or immediately reclaimable");
+            }
+            if id.ends_with(".total_gb") {
+                d!("Capacità totale della RAM utilizzabile dal sistema", "Total usable system RAM capacity");
+            }
             if contains_ci(id, "commit_load") {
                 d!("Percentuale di memoria virtuale (RAM + paging) impegnata", "Percentage of virtual memory (RAM + pagefile) committed");
             }
@@ -369,15 +453,62 @@ impl Tr {
                 d!("Temperatura del modulo di memoria DDR5", "Temperature of this DDR5 memory module");
             }
         }
-        // Motherboard voltages
-        if contains_ci(id, "vcore") {
-            d!("Tensione di alimentazione principale del processore", "Primary core supply voltage for the CPU");
-        }
-        if contains_ci(id, "3vsb") {
-            d!("Linea di standby +3.3V sempre attiva a PC spento", "+3.3V standby rail active while powered off");
-        }
-        if contains_ci(id, "vbat") {
-            d!("Tensione della batteria tampone CMOS (~3.0 V)", "CMOS backup coin-cell battery voltage (~3.0 V)");
+        // Motherboard (Super I/O: match both id and human name)
+        if id.starts_with("mb.") {
+            if id.contains(".volt.") {
+                if contains_ci(id, "vcore") || contains_ci(name, "vcore") {
+                    d!("Tensione di alimentazione principale del processore", "Primary core supply voltage for the CPU");
+                }
+                if contains_ci(name, "nb/soc") || contains_ci(name, "soc") {
+                    d!("Tensione del controller memoria e I/O integrato (SoC)", "Memory controller and integrated I/O (SoC) voltage");
+                }
+                if contains_ci(name, "vddio") {
+                    d!("Tensione del bus di I/O della memoria DDR", "DDR memory I/O interface supply voltage");
+                }
+                if contains_ci(id, "3vsb") || contains_ci(name, "3vsb") {
+                    d!("Linea di standby +3.3V sempre attiva a PC spento", "+3.3V standby rail active while powered off");
+                }
+                if contains_ci(id, "vbat") || contains_ci(name, "vbat") {
+                    d!("Tensione della batteria tampone CMOS (~3.0 V)", "CMOS backup coin-cell battery voltage (~3.0 V)");
+                }
+                if contains_ci(name, "+12v") {
+                    d!("Linea di alimentazione principale +12V dell'alimentatore", "Primary +12V power supply rail");
+                }
+                if contains_ci(name, "+5v") {
+                    d!("Linea di alimentazione +5V per periferiche e logica", "+5V power supply rail for peripherals and logic");
+                }
+                if contains_ci(name, "+3.3v") || contains_ci(name, "avcc") || contains_ci(name, "3vcc") {
+                    d!("Linea di alimentazione +3.3V della scheda madre", "+3.3V motherboard power supply rail");
+                }
+                d!("Tensione rilevata dal controller Super I/O della scheda madre", "Voltage rail reported by the motherboard Super I/O chip");
+            }
+            if id.contains(".fan.") {
+                if contains_ci(name, "pump") {
+                    d!("Velocità della pompa del sistema di raffreddamento a liquido", "Liquid-cooling pump rotational speed");
+                }
+                if contains_ci(name, "cpu") {
+                    d!("Velocità della ventola collegata al connettore CPU", "Speed of the fan connected to the CPU header");
+                }
+                d!("Velocità della ventola collegata alla scheda madre", "Speed of the fan connected to the motherboard");
+            }
+            if id.contains(".temp.") {
+                if contains_ci(name, "mos") || contains_ci(name, "vr") {
+                    d!("Temperatura della sezione di alimentazione VRM", "Voltage regulator module (VRM) temperature");
+                }
+                if contains_ci(name, "chipset") {
+                    d!("Temperatura del chipset della scheda madre", "Motherboard chipset temperature");
+                }
+                if contains_ci(name, "m.2") {
+                    d!("Temperatura del sensore vicino allo slot M.2", "Temperature sensor near the M.2 slot");
+                }
+                if contains_ci(name, "cpu") {
+                    d!("Temperatura CPU rilevata dal sensore della scheda madre", "CPU socket temperature read by the motherboard");
+                }
+                if contains_ci(name, "system") || contains_ci(name, "systin") {
+                    d!("Temperatura ambiente interna rilevata sulla scheda madre", "Internal case/board temperature reported by the motherboard");
+                }
+                d!("Temperatura rilevata dal controller Super I/O della scheda madre", "Temperature reported by the motherboard Super I/O chip");
+            }
         }
         None
     }
@@ -392,8 +523,16 @@ pub static IT: Tr = Tr {
     hide_sensor: "Nascondi sensore",
     unhide_sensor: "Mostra sensore",
     show_hidden: "Mostra sensori nascosti",
-    show_hidden_sub: "Rende visibili temporaneamente i sensori nascosti (dimmed) per poterli riattivare.",
+    hide_hidden: "Nascondi sensori nascosti",
+    show_hidden_n: |n| format!("Mostra sensori nascosti ({n})"),
+    hide_hidden_n: |n| format!("Nascondi sensori nascosti ({n})"),
     hidden_count: |n| format!("· {n} nascosti"),
+    in_widget_tip: "Visibile nel mini widget",
+    move_up: "Sposta su",
+    move_down: "Sposta giù",
+    reset_group_order: "Ripristina ordine gruppi",
+    reset_sensor_order: "Ripristina ordine sensori",
+    drag_reorder_tip: "Trascina per riordinare",
     system: "Sistema",
     power: "Potenza",
     total_power: "Potenza totale (stimata)",
@@ -516,6 +655,8 @@ pub static IT: Tr = Tr {
     log_export_sub: "In caso di problemi esporta il log in Documenti\\HWAX e allegalo alla segnalazione.",
     log_export_btn: "Esporta log",
     log_export_failed: |e| format!("esportazione log: {e}"),
+    show_sensor_ids: "Mostra ID tecnici nei tooltip",
+    show_sensor_ids_sub: "Mostra l'identificativo interno del sensore (es. gpu.0.load.core) nei tooltip, utile per Stream Deck o diagnostica.",
     open_app: "Apri HWAX",
     exit: "Esci",
     widget_tip: "Modalità widget (sempre in primo piano)",
@@ -536,8 +677,16 @@ pub static EN: Tr = Tr {
     hide_sensor: "Hide sensor",
     unhide_sensor: "Unhide sensor",
     show_hidden: "Show hidden sensors",
-    show_hidden_sub: "Temporarily displays hidden sensors (dimmed) so you can restore them.",
+    hide_hidden: "Hide hidden sensors",
+    show_hidden_n: |n| format!("Show hidden sensors ({n})"),
+    hide_hidden_n: |n| format!("Hide hidden sensors ({n})"),
     hidden_count: |n| format!("· {n} hidden"),
+    in_widget_tip: "Shown in mini widget",
+    move_up: "Move up",
+    move_down: "Move down",
+    reset_group_order: "Reset group order",
+    reset_sensor_order: "Reset sensor order",
+    drag_reorder_tip: "Drag to reorder",
     system: "System",
     power: "Power",
     total_power: "Total Power (estimated)",
@@ -660,6 +809,8 @@ pub static EN: Tr = Tr {
     log_export_sub: "If something goes wrong, export the log to Documents\\HWAX and attach it to your report.",
     log_export_btn: "Export log",
     log_export_failed: |e| format!("log export: {e}"),
+    show_sensor_ids: "Show technical IDs in tooltips",
+    show_sensor_ids_sub: "Shows the internal sensor identifier (e.g. gpu.0.load.core) in tooltips, useful for Stream Deck or diagnostics.",
     open_app: "Open HWAX",
     exit: "Exit",
     widget_tip: "Mini widget mode (always on top)",
@@ -705,7 +856,15 @@ mod tests {
                 t.hide_sensor,
                 t.unhide_sensor,
                 t.show_hidden,
-                t.show_hidden_sub,
+                t.hide_hidden,
+                t.in_widget_tip,
+                t.move_up,
+                t.move_down,
+                t.reset_group_order,
+                t.reset_sensor_order,
+                t.drag_reorder_tip,
+                t.show_sensor_ids,
+                t.show_sensor_ids_sub,
                 t.alert_warn_above,
                 t.alert_crit_above,
                 t.alert_remove_all,
@@ -735,55 +894,96 @@ mod tests {
                     && (t.alert_warn_hint)("°C").contains("°C")
                     && (t.alert_crit_hint)("°C").contains("°C")
                     && (t.hidden_count)(3).contains('3')
+                    && (t.show_hidden_n)(3).contains('3')
+                    && (t.hide_hidden_n)(3).contains('3')
             );
             assert_eq!(t.reason("PawnIO driver not running"), t.reasons[6]);
             assert_eq!(t.hidden("CPU Core Clocks (MSR)"), t.hidden[2]);
-            for id in [
-                "storage.0.smart.realloc",
-                "storage.0.smart.pending",
-                "storage.0.smart.uncorrectable",
-                "storage.0.life",
-                "storage.0.spare",
-                "storage.0.power_on_h",
-                "storage.0.unsafe_shutdowns",
-                "storage.0.media_errors",
-                "storage.0.crit_warn",
-                "storage.0.active",
-                "storage.vol.C.used_pct",
-                "storage.vol.C.used_gb",
-                "storage.vol.C.free_gb",
-                "cpu.0.temp.tctl",
-                "cpu.0.temp.ccd0",
-                "cpu.0.temp.package",
-                "cpu.0.power.package",
-                "cpu.0.clock.effective",
-                "cpu.0.throttle.thermal",
-                "cpu.0.throttle.power",
-                "gpu.0.temp.hotspot",
-                "gpu.0.temp.memory",
-                "gpu.0.vram.used_mb",
-                "gpu.0.vram.total_mb",
-                "gpu.0.power.percent",
-                "gpu.0.throttle.thermal",
-                "gpu.0.throttle.power",
-                "ram.0.commit_load",
-                "ram.0.committed_gb",
-                "ram.0.dimm.0.temp",
-                "net.0.rx_gb",
-                "net.0.tx_gb",
-                "battery.0.charge",
-                "battery.0.health",
-                "battery.0.power",
-                "battery.0.remaining_h",
-                "mb.0.volt.VCORE",
-                "mb.0.volt.3VSB",
-                "mb.0.volt.VBAT",
+            for (id, name) in [
+                ("ui.total_power", "Total Power (estimated)"),
+                ("storage.0.temp", "Drive Temperature"),
+                ("storage.0.read_mbps", "Read Rate"),
+                ("storage.0.write_mbps", "Write Rate"),
+                ("storage.0.written_gb", "Data Written"),
+                ("storage.0.smart.realloc", "Reallocated Sectors"),
+                ("storage.0.smart.pending", "Pending Sectors"),
+                ("storage.0.smart.uncorrectable", "Uncorrectable Sectors"),
+                ("storage.0.life", "Life Remaining"),
+                ("storage.0.spare", "Available Spare"),
+                ("storage.0.power_on_h", "Power-On Hours"),
+                ("storage.0.unsafe_shutdowns", "Unsafe Shutdowns"),
+                ("storage.0.media_errors", "Media Errors"),
+                ("storage.0.crit_warn", "Critical Warning"),
+                ("storage.0.active", "Disk Activity"),
+                ("cpu.0.load.total", "CPU Total Load"),
+                ("cpu.0.load.core.0", "CPU Thread #0 Load"),
+                ("cpu.0.clock.base", "CPU Base Clock"),
+                ("cpu.0.core.0.clock", "Core #0 Effective Clock"),
+                ("cpu.0.core.0.power", "Core #0 Power"),
+                ("cpu.0.core.0.temp", "Core #0 Temperature"),
+                ("cpu.0.temp.tctl", "CPU Temperature (Tctl/Tdie)"),
+                ("cpu.0.temp.ccd0", "CPU CCD1 Temperature"),
+                ("cpu.0.temp.package", "CPU Package Temperature"),
+                ("cpu.0.power.package", "CPU Package Power"),
+                ("cpu.0.clock.effective", "CPU Effective Clock"),
+                ("cpu.0.throttle.thermal", "CPU Thermal Throttling"),
+                ("cpu.0.throttle.power", "CPU Power Throttling"),
+                ("gpu.0.temp.core", "GPU Core Temperature"),
+                ("gpu.0.temp.hotspot", "GPU Hot Spot Temperature"),
+                ("gpu.0.temp.memory", "GPU Memory Junction Temperature"),
+                ("gpu.0.load.core", "GPU Core Load"),
+                ("gpu.0.load.memory", "GPU Memory Controller Load"),
+                ("gpu.0.vram.used_mb", "VRAM Used"),
+                ("gpu.0.vram.total_mb", "VRAM Total"),
+                ("gpu.0.clock.core", "GPU Core Clock"),
+                ("gpu.0.clock.memory", "GPU Memory Clock"),
+                ("gpu.0.power", "GPU Power"),
+                ("gpu.0.power.percent", "GPU Power (% TDP)"),
+                ("gpu.0.fan.0.rpm", "GPU Fan Speed"),
+                ("gpu.0.fan.0.percent", "GPU Fan #0"),
+                ("gpu.0.throttle.thermal", "GPU Thermal Throttling"),
+                ("gpu.0.throttle.power", "GPU Power Throttling"),
+                ("ram.0.load", "Memory Load"),
+                ("ram.0.used_gb", "Memory Used"),
+                ("ram.0.available_gb", "Memory Available"),
+                ("ram.0.total_gb", "Memory Total"),
+                ("ram.0.commit_load", "Memory Commit Load"),
+                ("ram.0.committed_gb", "Memory Committed"),
+                ("ram.0.dimm.0.temp", "DIMM #0 Temperature"),
+                ("net.0.rx_kbps", "Download"),
+                ("net.0.tx_kbps", "Upload"),
+                ("net.0.rx_gb", "Session Downloaded"),
+                ("net.0.tx_gb", "Session Uploaded"),
+                ("battery.0.charge", "Battery Charge"),
+                ("battery.0.ac", "AC Power"),
+                ("battery.0.health", "Battery Health"),
+                ("battery.0.power", "Battery Power"),
+                ("battery.0.voltage", "Battery Voltage"),
+                ("battery.0.remaining_h", "Battery Remaining"),
+                ("mb.0.volt.0", "Vcore"),
+                ("mb.0.volt.1", "+12V"),
+                ("mb.0.volt.2", "+5V"),
+                ("mb.0.volt.3", "+3.3V"),
+                ("mb.0.volt.4", "CPU NB/SoC"),
+                ("mb.0.volt.5", "CPU VDDIO"),
+                ("mb.0.volt.6", "Voltage #1"),
+                ("mb.0.volt.3VSB", "3VSB"),
+                ("mb.0.volt.VBAT", "VBAT"),
+                ("mb.0.temp.0", "MOS Temperature"),
+                ("mb.0.temp.1", "Chipset A Temperature"),
+                ("mb.0.temp.2", "M.2 Temperature"),
+                ("mb.0.temp.3", "CPU Temperature"),
+                ("mb.0.temp.4", "System Temperature"),
+                ("mb.0.temp.5", "Temperature #1"),
+                ("mb.0.fan.0", "Pump Fan"),
+                ("mb.0.fan.1", "CPU Fan"),
+                ("mb.0.fan.2", "System Fan 1"),
             ] {
-                assert!(t.sensor_desc(id).is_some_and(|s| !s.is_empty()), "missing desc for {id}");
+                assert!(t.sensor_desc(id, name).is_some_and(|s| !s.is_empty()), "missing desc for {id} ({name})");
             }
-            assert!(t.sensor_desc("unknown.0.metric").is_none());
+            assert!(t.sensor_desc("unknown.0.metric", "Unknown").is_none());
         }
         assert_ne!(IT.settings, EN.settings);
-        assert_ne!(IT.sensor_desc("cpu.0.temp.tctl"), EN.sensor_desc("cpu.0.temp.tctl"));
+        assert_ne!(IT.sensor_desc("cpu.0.temp.tctl", "Tctl"), EN.sensor_desc("cpu.0.temp.tctl", "Tctl"));
     }
 }

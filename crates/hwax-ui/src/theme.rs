@@ -666,6 +666,89 @@ pub fn close_button(ui: &mut Ui) -> Response {
     resp
 }
 
+/// Painted 28×26 eye toggle button for showing/hiding hidden sensors in the toolbar.
+pub fn hidden_button(ui: &mut Ui, active: bool, count: usize) -> Response {
+    let pl = pal();
+    let (rect, resp) = ui.allocate_exact_size(vec2(28.0, 26.0), Sense::click());
+    if !ui.is_rect_visible(rect) {
+        return resp;
+    }
+    let acc = accent(Some(SensorCategory::Cpu));
+    let p = ui.painter();
+    if active {
+        p.rect(
+            rect,
+            CornerRadius::same(5),
+            acc.gamma_multiply(0.22),
+            Stroke::new(1.0, acc.gamma_multiply(0.7)),
+            egui::StrokeKind::Inside,
+        );
+    } else if resp.hovered() {
+        p.rect_filled(rect, CornerRadius::same(5), pl.surface_hi);
+    }
+    let color = if active {
+        acc
+    } else if resp.hovered() {
+        pl.text
+    } else {
+        pl.text_dim
+    };
+    let c = rect.center();
+    let stroke = Stroke::new(1.4, color);
+    let pts = [
+        c + vec2(-6.5, 0.0),
+        c + vec2(-3.5, -3.2),
+        c + vec2(0.0, -4.2),
+        c + vec2(3.5, -3.2),
+        c + vec2(6.5, 0.0),
+        c + vec2(3.5, 3.2),
+        c + vec2(0.0, 4.2),
+        c + vec2(-3.5, 3.2),
+    ];
+    for k in 0..pts.len() {
+        p.line_segment([pts[k], pts[(k + 1) % pts.len()]], stroke);
+    }
+    p.circle_filled(c, 1.9, color);
+    if !active {
+        p.line_segment([c + vec2(-5.5, 4.8), c + vec2(5.5, -4.8)], Stroke::new(1.5, color));
+        if count > 0 {
+            p.circle_filled(rect.right_top() + vec2(-5.0, 5.0), 2.4, acc);
+        }
+    }
+    resp
+}
+
+/// Compact 12×12 badge icon showing a sensor is pinned to the mini widget (hover-only so row clicks pass through).
+pub fn widget_badge_icon(ui: &mut Ui, color: Color32) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(12.0, 12.0), Sense::hover());
+    if !ui.is_rect_visible(rect) {
+        return resp;
+    }
+    let (p, c) = (ui.painter(), rect.center());
+    let outer = Rect::from_center_size(c, vec2(10.6, 8.6));
+    p.rect_stroke(outer, CornerRadius::same(1), Stroke::new(1.2, color), egui::StrokeKind::Inside);
+    let inner = Rect::from_min_max(outer.right_bottom() - vec2(5.2, 4.2), outer.right_bottom() - vec2(1.4, 1.4));
+    p.rect_filled(inner, CornerRadius::same(1), color);
+    resp
+}
+
+/// Subtle 10×14 2×3 dot drag handle for reordering groups and top-level sensors.
+pub fn drag_grip(ui: &mut Ui, color: Color32, dragging: bool) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(10.0, 14.0), Sense::drag());
+    if !ui.is_rect_visible(rect) {
+        return resp;
+    }
+    let c = rect.center();
+    let fg = if dragging || resp.hovered() { pal().text } else { color };
+    let p = ui.painter();
+    for dy in [-3.4, 0.0, 3.4] {
+        for dx in [-1.8, 1.8] {
+            p.circle_filled(c + vec2(dx, dy), 0.95, fg);
+        }
+    }
+    resp
+}
+
 /// Painted mini-widget (picture-in-picture) icon button.
 pub fn widget_button(ui: &mut Ui, active: bool) -> Response {
     let pl = pal();
@@ -789,5 +872,28 @@ mod tests {
                 assert!(c != p.text_dim && c != p.text_faint && c != p.bg, "{icon:?}");
             }
         }
+    }
+
+    fn run_new_controls(clip: Rect) -> usize {
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(400.0, 200.0))),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| {
+            ui.set_clip_rect(clip);
+            hidden_button(ui, false, 2);
+            hidden_button(ui, true, 0);
+            widget_badge_icon(ui, DARK.accents[0]);
+            drag_grip(ui, DARK.text_faint, false);
+        });
+        out.textures_delta.clear();
+        out.shapes.len()
+    }
+
+    #[test]
+    fn new_controls_render_and_cull_offscreen() {
+        assert!(run_new_controls(Rect::from_min_size(egui::Pos2::ZERO, vec2(400.0, 200.0))) > 0);
+        assert_eq!(run_new_controls(Rect::from_min_size(pos2(0.0, 1000.0), vec2(400.0, 100.0))), 0);
     }
 }

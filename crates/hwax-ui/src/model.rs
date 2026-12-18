@@ -145,6 +145,9 @@ pub const MAX_WIDGET_SENSORS: usize = 6;
 pub const MAX_FAVORITES: usize = 64;
 pub const MAX_HIDDEN: usize = 512;
 pub const MAX_COLLAPSED: usize = 128;
+pub const MAX_GROUP_ORDER: usize = 128;
+pub const MAX_ITEM_ORDER_GROUPS: usize = 128;
+pub const MAX_ITEM_ORDER_PER_GROUP: usize = 256;
 pub const DEFAULT_WIDGET_ALPHA: u8 = 235;
 pub const CHART_HISTORY_LEN: usize = 300;
 pub const MAX_CHART_SENSORS: usize = 4;
@@ -169,8 +172,9 @@ impl AlertThreshold {
 /// UI preferences in `%APPDATA%\HWAX\ui.json` (`{"theme":"dark"|"light"|"system","close_to_tray":bool,"check_updates":bool,
 /// "notify_alerts":bool,"auto_record":bool,"lang":"auto"|"it"|"en","tray_sensor":"<id>"|"",
 /// "alerts":{"<id>":{"warn":f64,"crit":f64} | threshold},"favorites":["<id>"],"hidden":["<id>"],
-/// "collapsed_groups":["<key>"],"interval_ms":u64,"widget_sensors":["<id>"],"widget_pos":[x,y],
-/// "widget_alpha":u8,"widget_horizontal":bool}`).
+/// "collapsed_groups":["<key>"],"group_order":["<key>"],"item_order":{"<gkey>":["<ikey>"]},
+/// "interval_ms":u64,"widget_sensors":["<id>"],"widget_pos":[x,y],
+/// "widget_alpha":u8,"widget_horizontal":bool,"show_sensor_ids":bool}`).
 pub struct Prefs {
     pub theme: ThemeChoice,
     pub close_to_tray: bool,
@@ -183,11 +187,14 @@ pub struct Prefs {
     pub favorites: BTreeSet<String>,
     pub hidden: BTreeSet<String>,
     pub collapsed_groups: BTreeSet<String>,
+    pub group_order: Vec<String>,
+    pub item_order: BTreeMap<String, Vec<String>>,
     pub interval_ms: u64,
     pub widget_sensors: Option<Vec<String>>,
     pub widget_pos: Option<[i32; 2]>,
     pub widget_alpha: u8,
     pub widget_horizontal: bool,
+    pub show_sensor_ids: bool,
     path: Option<PathBuf>,
 }
 
@@ -205,11 +212,14 @@ impl Default for Prefs {
             favorites: BTreeSet::new(),
             hidden: BTreeSet::new(),
             collapsed_groups: BTreeSet::new(),
+            group_order: Vec::new(),
+            item_order: BTreeMap::new(),
             interval_ms: hwax_protocol::DEFAULT_INTERVAL_MS,
             widget_sensors: None,
             widget_pos: None,
             widget_alpha: DEFAULT_WIDGET_ALPHA,
             widget_horizontal: false,
+            show_sensor_ids: false,
             path: None,
         }
     }
@@ -254,15 +264,36 @@ impl Prefs {
         let favorites: Vec<&str> = self.favorites.iter().take(MAX_FAVORITES).map(String::as_str).collect();
         let hidden: Vec<&str> = self.hidden.iter().take(MAX_HIDDEN).map(String::as_str).collect();
         let collapsed: Vec<&str> = self.collapsed_groups.iter().take(MAX_COLLAPSED).map(String::as_str).collect();
+        let group_order: Vec<&str> = self.group_order.iter().take(MAX_GROUP_ORDER).map(String::as_str).collect();
+        let mut item_order_obj = serde_json::Map::new();
+        for (g, list) in &self.item_order {
+            if item_order_obj.len() >= MAX_ITEM_ORDER_GROUPS {
+                break;
+            }
+            if g.is_empty() {
+                continue;
+            }
+            let vals: Vec<serde_json::Value> = list
+                .iter()
+                .filter(|s| !s.is_empty())
+                .take(MAX_ITEM_ORDER_PER_GROUP)
+                .map(|s| serde_json::Value::String(s.clone()))
+                .collect();
+            if !vals.is_empty() {
+                item_order_obj.insert(g.clone(), serde_json::Value::Array(vals));
+            }
+        }
         let json = serde_json::to_vec_pretty(&serde_json::json!({
             "theme": self.theme.key(), "close_to_tray": self.close_to_tray, "check_updates": self.check_updates,
             "notify_alerts": self.notify_alerts, "auto_record": self.auto_record, "lang": self.lang.key(),
             "tray_sensor": self.tray_sensor, "alerts": alerts_obj,
             "favorites": favorites, "hidden": hidden, "collapsed_groups": collapsed,
+            "group_order": group_order, "item_order": item_order_obj,
             "interval_ms": hwax_protocol::clamp_interval(self.interval_ms),
             "widget_sensors": self.widget_sensors, "widget_pos": self.widget_pos,
             "widget_alpha": self.widget_alpha.clamp(140, 255),
             "widget_horizontal": self.widget_horizontal,
+            "show_sensor_ids": self.show_sensor_ids,
         }))
         .map_err(|e| e.to_string())?;
         path.parent()
@@ -286,6 +317,60 @@ fn parse_set(v: &serde_json::Value, key: &str, cap: usize) -> BTreeSet<String> {
         }
     }
     out
+}
+
+fn parse_order_list(arr: &[serde_json::Value], cap: usize) -> Vec<String> {
+    let mut out = Vec::new();
+    for item in arr {
+        if let Some(s) = item.as_str().filter(|s| !s.is_empty()) {
+            if !out.iter().any(|x| x == s) {
+                out.push(s.to_owned());
+                if out.len() >= cap {
+                    break;
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Stably sorts `slice` according to `order`; keys absent from `order` stay at the end in relative order.
+pub fn apply_order<T, F: Fn(&T) -> &str>(slice: &mut [T], order: &[String], key: F) {
+    if order.is_empty() || slice.len() < 2 {
+        return;
+    }
+    slice.sort_by_key(|item| {
+        let k = key(item);
+        order.iter().position(|o| o == k).unwrap_or(usize::MAX)
+    });
+}
+
+/// Moves `src` to `dst`'s position in `current_keys`, preserving any unknown keys from `existing_order`.
+pub fn reorder_keys_preserving(
+    current_keys: &[String],
+    existing_order: &[String],
+    src: &str,
+    dst: &str,
+    cap: usize,
+) -> Option<Vec<String>> {
+    if src == dst || cap == 0 {
+        return None;
+    }
+    let src_idx = current_keys.iter().position(|k| k == src)?;
+    let dst_idx = current_keys.iter().position(|k| k == dst)?;
+    let mut out = current_keys.to_vec();
+    let moved = out.remove(src_idx);
+    out.insert(dst_idx, moved);
+    for k in existing_order {
+        if out.len() >= cap {
+            break;
+        }
+        if !k.is_empty() && !out.iter().any(|x| x == k) {
+            out.push(k.clone());
+        }
+    }
+    out.truncate(cap);
+    Some(out)
 }
 
 fn parse_alert(val: &serde_json::Value) -> Option<AlertThreshold> {
@@ -312,6 +397,33 @@ fn parse(bytes: &[u8]) -> Prefs {
     let favorites = parse_set(&v, "favorites", MAX_FAVORITES);
     let hidden = parse_set(&v, "hidden", MAX_HIDDEN);
     let collapsed_groups = parse_set(&v, "collapsed_groups", MAX_COLLAPSED);
+    let group_order = v
+        .get("group_order")
+        .and_then(serde_json::Value::as_array)
+        .map(|arr| parse_order_list(arr, MAX_GROUP_ORDER))
+        .unwrap_or_default();
+    let item_order = v
+        .get("item_order")
+        .and_then(serde_json::Value::as_object)
+        .map(|m| {
+            let mut out = BTreeMap::new();
+            for (k, val) in m {
+                if out.len() >= MAX_ITEM_ORDER_GROUPS {
+                    break;
+                }
+                if k.is_empty() {
+                    continue;
+                }
+                if let Some(arr) = val.as_array() {
+                    let list = parse_order_list(arr, MAX_ITEM_ORDER_PER_GROUP);
+                    if !list.is_empty() {
+                        out.insert(k.clone(), list);
+                    }
+                }
+            }
+            out
+        })
+        .unwrap_or_default();
     let interval_ms = v
         .get("interval_ms")
         .and_then(serde_json::Value::as_u64)
@@ -356,11 +468,14 @@ fn parse(bytes: &[u8]) -> Prefs {
         favorites,
         hidden,
         collapsed_groups,
+        group_order,
+        item_order,
         interval_ms,
         widget_sensors,
         widget_pos,
         widget_alpha,
         widget_horizontal: flag("widget_horizontal", false),
+        show_sensor_ids: flag("show_sensor_ids", false),
         path: None,
     }
 }
@@ -458,9 +573,6 @@ pub fn sensor_icon(d: &SensorDescriptor) -> SensorIcon {
     }
     if d.category == SensorCategory::Network && d.unit == SensorUnit::Gigabyte {
         return if d.id.ends_with(".tx_gb") { SensorIcon::NetUp } else { SensorIcon::NetDown };
-    }
-    if d.category == SensorCategory::Storage && d.id.starts_with("storage.vol.") {
-        return SensorIcon::Storage;
     }
     if d.category == SensorCategory::Storage && d.id.ends_with(".active") {
         return SensorIcon::Load;
@@ -605,19 +717,6 @@ pub fn value_status(d: &SensorDescriptor, v: f64, alert: Option<AlertThreshold>)
                     } else {
                         ValueStatus::Ok
                     }
-                } else if d.category == SensorCategory::Storage
-                    && d.id.starts_with("storage.vol.")
-                    && d.id.ends_with(".used_pct")
-                {
-                    if v >= 90.0 {
-                        ValueStatus::Bad
-                    } else if v >= 80.0 {
-                        ValueStatus::Warn
-                    } else if v < 50.0 {
-                        ValueStatus::Cool
-                    } else {
-                        ValueStatus::Ok
-                    }
                 } else if v >= 90.0 {
                     ValueStatus::Bad
                 } else if v >= 70.0 {
@@ -650,36 +749,8 @@ pub fn value_status(d: &SensorDescriptor, v: f64, alert: Option<AlertThreshold>)
                 }
             }
             SensorUnit::Megabyte | SensorUnit::Gigabyte => {
-                if d.category == SensorCategory::Network && d.unit == SensorUnit::Gigabyte {
-                    ValueStatus::Neutral
-                } else if d.category == SensorCategory::Storage && d.id.starts_with("storage.vol.") {
-                    if has_max {
-                        let frac = v / d.max_expected;
-                        if d.id.ends_with(".used_gb") {
-                            if frac >= 0.90 {
-                                ValueStatus::Bad
-                            } else if frac >= 0.80 {
-                                ValueStatus::Warn
-                            } else if frac < 0.50 {
-                                ValueStatus::Cool
-                            } else {
-                                ValueStatus::Ok
-                            }
-                        } else if d.id.ends_with(".free_gb") {
-                            if frac <= 0.10 {
-                                ValueStatus::Bad
-                            } else if frac <= 0.20 {
-                                ValueStatus::Warn
-                            } else {
-                                ValueStatus::Ok
-                            }
-                        } else {
-                            ValueStatus::Neutral
-                        }
-                    } else {
-                        ValueStatus::Neutral
-                    }
-                } else if d.id.ends_with(".total_mb")
+                if (d.category == SensorCategory::Network && d.unit == SensorUnit::Gigabyte)
+                    || d.id.ends_with(".total_mb")
                     || d.id.ends_with(".total_gb")
                     || d.category == SensorCategory::Storage
                 {
@@ -997,19 +1068,27 @@ mod tests {
         p.favorites.insert("cpu.0.temp.package".into());
         p.hidden.insert("mb.0.volt.0".into());
         p.collapsed_groups.insert("Storage|NVMe".into());
+        p.group_order = vec!["Gpu|RTX".into(), "Cpu|Ryzen".into()];
+        p.item_order.insert("Gpu|RTX".into(), vec!["gpu.0.temp.core".into(), "gpu.0.load.core".into()]);
         p.alerts.insert("cpu.0.temp.package".into(), AlertThreshold { warn: Some(75.0), crit: Some(90.0) });
         p.alerts.insert("gpu.0.temp.core".into(), AlertThreshold { warn: None, crit: Some(88.0) });
         p.interval_ms = 500;
         p.widget_alpha = 180;
         p.widget_horizontal = true;
+        p.show_sensor_ids = true;
         p.set_theme(ThemeChoice::System).unwrap();
         let loaded = parse(&std::fs::read(dir.join("ui.json")).unwrap());
         assert_eq!(loaded.theme, ThemeChoice::System);
         assert_eq!(loaded.favorites, p.favorites);
         assert_eq!(loaded.hidden, p.hidden);
         assert_eq!(loaded.collapsed_groups, p.collapsed_groups);
+        assert_eq!(loaded.group_order, p.group_order);
+        assert_eq!(loaded.item_order, p.item_order);
         assert_eq!(loaded.alerts, p.alerts);
-        assert_eq!((loaded.interval_ms, loaded.widget_alpha, loaded.widget_horizontal), (500, 180, true));
+        assert_eq!(
+            (loaded.interval_ms, loaded.widget_alpha, loaded.widget_horizontal, loaded.show_sensor_ids),
+            (500, 180, true, true)
+        );
         assert!(!dir.join("ui.json.tmp").exists());
         let _ = std::fs::remove_dir_all(&dir);
         for bad in [&b""[..], b"{", b"[]", br#"{"theme":"neon"}"#, br#"{"theme":3,"auto_record":"yes"}"#] {
@@ -1019,10 +1098,11 @@ mod tests {
                 (ThemeChoice::Dark, true, true, false)
             );
             assert_eq!(
-                (d.interval_ms, d.widget_alpha, d.widget_horizontal),
-                (hwax_protocol::DEFAULT_INTERVAL_MS, DEFAULT_WIDGET_ALPHA, false)
+                (d.interval_ms, d.widget_alpha, d.widget_horizontal, d.show_sensor_ids),
+                (hwax_protocol::DEFAULT_INTERVAL_MS, DEFAULT_WIDGET_ALPHA, false, false)
             );
         }
+        assert!(!parse(br#"{"show_sensor_ids":"yes"}"#).show_sensor_ids);
         // Backward-compatible legacy numeric alerts + new object alerts + invalid entries filtered out.
         let l = parse(
             br#"{"theme":"light","close_to_tray":false,"notify_alerts":false,"auto_record":true,"tray_sensor":"","alerts":{"a":90,"b":"x","c":{"warn":70,"crit":85},"d":{"warn":null,"crit":"bad"},"e":{"crit":95}}}"#,
@@ -1055,6 +1135,45 @@ mod tests {
         let hi = parse(br#"{"interval_ms":999999,"widget_alpha":999}"#);
         assert_eq!(hi.interval_ms, hwax_protocol::MAX_INTERVAL_MS);
         assert_eq!(hi.widget_alpha, 255);
+
+        // Order deduplication and caps.
+        let dup = parse(
+            br#"{"group_order":["g1","","g2","g1",42],"item_order":{"":["a"],"empty":[],"G":["s1","s1","","s2",9]}}"#,
+        );
+        assert_eq!(dup.group_order, vec!["g1", "g2"]);
+        assert_eq!(dup.item_order.len(), 1);
+        assert_eq!(dup.item_order.get("G"), Some(&vec!["s1".to_string(), "s2".to_string()]));
+        let many_groups: String = (0..(MAX_ITEM_ORDER_GROUPS + 10))
+            .map(|i| format!(r#""g{i}":[{}]"#, many(MAX_ITEM_ORDER_PER_GROUP + 5)))
+            .collect::<Vec<_>>()
+            .join(",");
+        let order_cap = parse(
+            format!(r#"{{"group_order":[{}],"item_order":{{{many_groups}}}}}"#, many(MAX_GROUP_ORDER + 10)).as_bytes(),
+        );
+        assert_eq!(order_cap.group_order.len(), MAX_GROUP_ORDER);
+        assert_eq!(order_cap.item_order.len(), MAX_ITEM_ORDER_GROUPS);
+        assert!(order_cap.item_order.values().all(|v| v.len() == MAX_ITEM_ORDER_PER_GROUP));
+    }
+
+    #[test]
+    fn order_apply_and_reorder_preserving() {
+        let mut groups = vec!["Cpu|A", "Gpu|B", "Storage|C", "Memory|D"];
+        apply_order(&mut groups, &["Gpu|B".into(), "Storage|C".into()], |g| g);
+        assert_eq!(groups, vec!["Gpu|B", "Storage|C", "Cpu|A", "Memory|D"]);
+
+        let cur = vec!["Cpu|A".to_string(), "Gpu|B".to_string(), "Storage|C".to_string()];
+        let existing = vec!["Disconnected|Z".to_string(), "Gpu|B".to_string()];
+        assert_eq!(reorder_keys_preserving(&cur, &existing, "Gpu|B", "Gpu|B", 10), None);
+        assert_eq!(reorder_keys_preserving(&cur, &existing, "Missing", "Cpu|A", 10), None);
+        assert_eq!(reorder_keys_preserving(&cur, &existing, "Cpu|A", "Missing", 10), None);
+        assert_eq!(
+            reorder_keys_preserving(&cur, &existing, "Gpu|B", "Cpu|A", 10),
+            Some(vec!["Gpu|B".into(), "Cpu|A".into(), "Storage|C".into(), "Disconnected|Z".into()])
+        );
+        assert_eq!(
+            reorder_keys_preserving(&cur, &existing, "Cpu|A", "Storage|C", 3),
+            Some(vec!["Gpu|B".into(), "Storage|C".into(), "Cpu|A".into()])
+        );
     }
 
     #[test]
@@ -1187,9 +1306,6 @@ mod tests {
             ("storage.0.crit_warn", SensorCategory::Storage, SensorUnit::Count, SensorIcon::Health),
             ("storage.0.media_errors", SensorCategory::Storage, SensorUnit::Count, SensorIcon::Health),
             ("storage.0.unsafe_shutdowns", SensorCategory::Storage, SensorUnit::Count, SensorIcon::Health),
-            ("storage.vol.C.used_pct", SensorCategory::Storage, SensorUnit::Percent, SensorIcon::Storage),
-            ("storage.vol.C.used_gb", SensorCategory::Storage, SensorUnit::Gigabyte, SensorIcon::Storage),
-            ("storage.vol.C.free_gb", SensorCategory::Storage, SensorUnit::Gigabyte, SensorIcon::Storage),
             ("net.0.rx_gb", SensorCategory::Network, SensorUnit::Gigabyte, SensorIcon::NetDown),
             ("net.0.tx_gb", SensorCategory::Network, SensorUnit::Gigabyte, SensorIcon::NetUp),
             ("cpu.0.throttle.thermal", SensorCategory::Cpu, SensorUnit::Count, SensorIcon::Throttle),
@@ -1375,20 +1491,6 @@ mod tests {
             assert_eq!(value_status(&d, 0.0, None), ValueStatus::Ok);
             assert_eq!(value_status(&d, 1.0, None), ValueStatus::Bad);
         }
-        let vol_pct = mk_desc("storage.vol.C.used_pct", SensorCategory::Storage, SensorUnit::Percent, 100.0);
-        assert_eq!(value_status(&vol_pct, 40.0, None), ValueStatus::Cool);
-        assert_eq!(value_status(&vol_pct, 60.0, None), ValueStatus::Ok);
-        assert_eq!(value_status(&vol_pct, 80.0, None), ValueStatus::Warn);
-        assert_eq!(value_status(&vol_pct, 90.0, None), ValueStatus::Bad);
-        let vol_used = mk_desc("storage.vol.C.used_gb", SensorCategory::Storage, SensorUnit::Gigabyte, 100.0);
-        assert_eq!(value_status(&vol_used, 40.0, None), ValueStatus::Cool);
-        assert_eq!(value_status(&vol_used, 60.0, None), ValueStatus::Ok);
-        assert_eq!(value_status(&vol_used, 80.0, None), ValueStatus::Warn);
-        assert_eq!(value_status(&vol_used, 90.0, None), ValueStatus::Bad);
-        let vol_free = mk_desc("storage.vol.C.free_gb", SensorCategory::Storage, SensorUnit::Gigabyte, 100.0);
-        assert_eq!(value_status(&vol_free, 10.0, None), ValueStatus::Bad);
-        assert_eq!(value_status(&vol_free, 20.0, None), ValueStatus::Warn);
-        assert_eq!(value_status(&vol_free, 50.0, None), ValueStatus::Ok);
         assert_eq!(
             value_status(&mk_desc("net.0.rx_gb", SensorCategory::Network, SensorUnit::Gigabyte, 100.0), 50.0, None),
             ValueStatus::Neutral

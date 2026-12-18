@@ -46,6 +46,36 @@ struct Editing {
     focus: bool,
 }
 
+#[derive(Clone, PartialEq, Eq)]
+enum DragKind {
+    Group(String),
+    Item { group_key: String, item_key: String },
+}
+
+struct DragState {
+    kind: DragKind,
+    orig_group_order: Vec<String>,
+    orig_item_order: Option<(String, Vec<String>)>,
+    moved: bool,
+    grab_x: f32,
+    grab_offset_y: f32,
+    ghost_y: f32,
+    line_y: Option<f32>,
+    started_at: Instant,
+    last_frame: Instant,
+}
+
+enum DragGhost<'a> {
+    Group { accent: Color32, badge: &'static str, name: &'a str, count: usize },
+    Item {
+        accent: Color32,
+        icon: model::SensorIcon,
+        icon_col: Color32,
+        name: &'a str,
+        val: Option<(String, &'static str, Color32)>,
+    },
+}
+
 enum LabelAction {
     Start(String, String),
     Set(String, String),
@@ -54,6 +84,10 @@ enum LabelAction {
     ToggleFavorite(String),
     ToggleHidden(String),
     ToggleChart(String),
+    MoveGroup(String, String),
+    MoveItem(String, String, String),
+    ResetGroupOrder,
+    ResetItemOrder(String),
     Cancel,
 }
 
@@ -68,6 +102,8 @@ fn sensor_key(id: &str) -> String {
 const ALERT_WARN_PREFIX: &str = "alert_warn:";
 const ALERT_CRIT_PREFIX: &str = "alert_crit:";
 const REFRESH_COOLDOWN: Duration = Duration::from_secs(3);
+const SETTLE_FLASH_DUR: Duration = Duration::from_millis(320);
+const DRAG_LIFT_SECS: f32 = 0.10;
 const CHART_PANEL_H: f32 = 190.0;
 const INTERVAL_CHOICES: [(u64, &str); 4] = [(250, "250 ms"), (500, "500 ms"), (1000, "1 s"), (2000, "2 s")];
 const OPACITY_CHOICES: [(u8, &str); 4] = [(179, "70%"), (217, "85%"), (235, "92%"), (255, "100%")];
@@ -117,7 +153,7 @@ struct Group {
 enum Row {
     Group { g: usize, n: usize, open: bool },
     Series { g: usize, it: usize, n: usize, open: bool },
-    Sensor { i: usize, depth: u8 },
+    Sensor { g: usize, it: usize, i: usize, depth: u8 },
 }
 
 struct App {
@@ -173,6 +209,8 @@ struct App {
     chart_sensors: Vec<SensorId>,
     chart_history: HashMap<SensorId, VecDeque<(f64, f64)>>,
     chart_epoch: Instant,
+    dragging: Option<DragState>,
+    settle_flash: Option<(DragKind, Instant)>,
 }
 
 const WIDGET_W: f64 = 256.0;
@@ -237,6 +275,8 @@ impl App {
             chart_sensors: Vec::new(),
             chart_history: HashMap::new(),
             chart_epoch: Instant::now(),
+            dragging: None,
+            settle_flash: None,
         }
     }
 
@@ -716,6 +756,7 @@ impl App {
             }
             g.items = items;
         }
+        self.apply_custom_order();
         self.visible.clear();
         self.visible_mask = vec![false; self.sensors.len()];
         self.list_ok = true;
@@ -724,6 +765,116 @@ impl App {
         self.refresh_tray();
         self.refresh_search();
         self.compute_view();
+    }
+
+    fn apply_custom_order(&mut self) {
+        model::apply_order(&mut self.groups, &self.prefs.group_order, |g| g.key.as_str());
+        let sensors = &self.sensors;
+        for g in &mut self.groups {
+            if let Some(order) = self.prefs.item_order.get(&g.key) {
+                if !order.is_empty() && g.items.len() >= 2 {
+                    g.items.sort_by_key(|it| {
+                        let k = item_order_key(sensors, it);
+                        order.iter().position(|o| o == k).unwrap_or(usize::MAX)
+                    });
+                }
+            }
+        }
+    }
+
+    fn sort_groups_default(&mut self) {
+        self.groups.sort_by(|a, b| {
+            (a.cat.map_or(0u8, |c| model::category_rank(c) + 1), a.device.as_str())
+                .cmp(&(b.cat.map_or(0u8, |c| model::category_rank(c) + 1), b.device.as_str()))
+        });
+    }
+
+    fn sort_group_items_default(&mut self, group_key: &str) {
+        if let Some(g) = self.groups.iter_mut().find(|g| g.key == group_key) {
+            g.items.sort_by_key(|it| match it {
+                Item::One(i) => *i,
+                Item::Series { sensors, .. } => sensors.first().copied().unwrap_or(usize::MAX),
+            });
+        }
+    }
+
+    fn apply_move_group(&mut self, src: &str, dst: &str) -> bool {
+        let cur: Vec<String> = self.groups.iter().map(|g| g.key.clone()).collect();
+        if let Some(next) =
+            model::reorder_keys_preserving(&cur, &self.prefs.group_order, src, dst, model::MAX_GROUP_ORDER)
+        {
+            self.prefs.group_order = next;
+            self.apply_custom_order();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn apply_move_item(&mut self, group_key: &str, src: &str, dst: &str) -> bool {
+        if !self.prefs.item_order.contains_key(group_key)
+            && self.prefs.item_order.len() >= model::MAX_ITEM_ORDER_GROUPS
+        {
+            return false;
+        }
+        let Some(g) = self.groups.iter().find(|g| g.key == group_key) else { return false };
+        let cur: Vec<String> = g.items.iter().map(|it| item_order_key(&self.sensors, it).to_owned()).collect();
+        let existing = self.prefs.item_order.get(group_key).map_or(&[][..], Vec::as_slice);
+        if let Some(next) =
+            model::reorder_keys_preserving(&cur, existing, src, dst, model::MAX_ITEM_ORDER_PER_GROUP)
+        {
+            self.prefs.item_order.insert(group_key.to_owned(), next);
+            self.apply_custom_order();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn move_group(&mut self, src: &str, dst: &str) {
+        if self.apply_move_group(src, dst) {
+            self.settle_flash = Some((DragKind::Group(src.to_owned()), Instant::now()));
+            self.schedule_prefs_save();
+        }
+    }
+
+    fn move_item(&mut self, group_key: &str, src: &str, dst: &str) {
+        if self.apply_move_item(group_key, src, dst) {
+            self.settle_flash = Some((
+                DragKind::Item { group_key: group_key.to_owned(), item_key: src.to_owned() },
+                Instant::now(),
+            ));
+            self.schedule_prefs_save();
+        }
+    }
+
+    fn cancel_drag(&mut self, drag: DragState) {
+        self.prefs.group_order = drag.orig_group_order;
+        if self.prefs.group_order.is_empty() {
+            self.sort_groups_default();
+        }
+        if let Some((gk, orig)) = drag.orig_item_order {
+            if orig.is_empty() {
+                self.prefs.item_order.remove(&gk);
+                self.sort_group_items_default(&gk);
+            } else {
+                self.prefs.item_order.insert(gk, orig);
+            }
+        }
+        self.apply_custom_order();
+    }
+
+    fn reset_group_order(&mut self) {
+        self.prefs.group_order.clear();
+        self.sort_groups_default();
+        self.schedule_prefs_save();
+    }
+
+    fn reset_item_order(&mut self, group_key: &str) {
+        if self.prefs.item_order.remove(group_key).is_some() {
+            self.sort_group_items_default(group_key);
+            self.schedule_prefs_save();
+        }
     }
 
     fn refresh_virtual_labels(&mut self) {
@@ -781,7 +932,7 @@ impl App {
                     Item::One(i) if self.matches(*i, &q) => {
                         n += 1;
                         if open {
-                            rows.push(Row::Sensor { i: *i, depth: 0 });
+                            rows.push(Row::Sensor { g, it, i: *i, depth: 0 });
                             visible.push(*i);
                         }
                     }
@@ -796,7 +947,7 @@ impl App {
                         if open {
                             rows.push(Row::Series { g, it, n: m.len(), open: s_open });
                             if s_open {
-                                rows.extend(m.iter().map(|&i| Row::Sensor { i, depth: 1 }));
+                                rows.extend(m.iter().map(|&i| Row::Sensor { g, it, i, depth: 1 }));
                                 visible.extend(m);
                             }
                         }
@@ -991,6 +1142,16 @@ impl App {
                     if theme::refresh_button(ui, can_refresh).on_hover_text(r_tip).clicked() {
                         self.request_refresh(now);
                     }
+                    let n_hidden = self.prefs.hidden.len();
+                    let h_tip = match (self.show_hidden, n_hidden > 0) {
+                        (true, true) => (t.hide_hidden_n)(n_hidden),
+                        (true, false) => t.hide_hidden.into(),
+                        (false, true) => (t.show_hidden_n)(n_hidden),
+                        (false, false) => t.show_hidden.into(),
+                    };
+                    if theme::hidden_button(ui, self.show_hidden, n_hidden).on_hover_text(h_tip).clicked() {
+                        self.show_hidden = !self.show_hidden;
+                    }
                     let rec_label = match &self.rec {
                         Some(r) => RichText::new(format!("{}  {}", t.rec_stop, hms(r.since.elapsed().as_secs())))
                             .color(pal().bad),
@@ -1123,7 +1284,6 @@ impl App {
             });
         });
         let mut pick: Option<Option<String>> = None;
-        let mut show_hidden_flip = false;
         let mut pick_interval: Option<u64> = None;
         let mut pick_alpha: Option<u8> = None;
         let mut pick_horiz: Option<bool> = None;
@@ -1133,9 +1293,6 @@ impl App {
             });
             theme::setting_row(ui, false, t.auto_record, &[(t.auto_record_sub, dim)], 42.0, |ui| {
                 flip[3] = theme::toggle(ui, self.prefs.auto_record, "", true).clicked();
-            });
-            theme::setting_row(ui, false, t.show_hidden, &[(t.show_hidden_sub, dim)], 42.0, |ui| {
-                show_hidden_flip = theme::toggle(ui, self.show_hidden, "", true).clicked();
             });
             theme::setting_row(ui, false, t.interval, &[(t.interval_sub, dim)], 270.0, |ui| {
                 for &(ms, label) in INTERVAL_CHOICES.iter().rev() {
@@ -1184,9 +1341,6 @@ impl App {
                 }
             });
         });
-        if show_hidden_flip {
-            self.show_hidden = !self.show_hidden;
-        }
         if let Some(ms) = pick_interval {
             self.prefs.interval_ms = hwax_protocol::clamp_interval(ms);
             if let Err(e) = self.prefs.save() {
@@ -1277,12 +1431,22 @@ impl App {
             self.send_settings(set.0, set.1);
         }
         let mut export = false;
+        let mut show_ids_flip = false;
         theme::card(ui, t.sections[4], |ui| {
             let hint = diag::dir().map(|d| d.display().to_string()).unwrap_or_default();
             theme::setting_row(ui, true, t.log_export, &[(t.log_export_sub, dim), (&hint, dim)], 120.0, |ui| {
                 export = ui.button(t.log_export_btn).clicked();
             });
+            theme::setting_row(ui, false, t.show_sensor_ids, &[(t.show_sensor_ids_sub, dim)], 42.0, |ui| {
+                show_ids_flip = theme::toggle(ui, self.prefs.show_sensor_ids, "", true).clicked();
+            });
         });
+        if show_ids_flip {
+            self.prefs.show_sensor_ids = !self.prefs.show_sensor_ids;
+            if let Err(e) = self.prefs.save() {
+                self.last_error = Some(e);
+            }
+        }
         if export && !cfg!(test) {
             match diag::export() {
                 Ok(p) => {
@@ -1446,6 +1610,37 @@ impl App {
     fn table(&mut self, ui: &mut Ui, view: &[Row]) {
         let (spark, tx) = (self.sparkline, tr());
         let show_stats = ui.available_width() >= if spark { STATS_SPARK_MIN_W } else { STATS_MIN_W };
+        let ctx = ui.ctx().clone();
+        let now = Instant::now();
+        let (pointer_pos, primary_released, primary_down, esc) = ui.input(|i| {
+            (
+                i.pointer.latest_pos().or_else(|| i.pointer.interact_pos()),
+                i.pointer.any_released(),
+                i.pointer.primary_down(),
+                i.key_pressed(egui::Key::Escape),
+            )
+        });
+        let table_rect = ui.max_rect();
+        let table_x_range = table_rect.x_range();
+        if esc {
+            if let Some(drag) = self.dragging.take() {
+                self.cancel_drag(drag);
+            }
+        }
+        let active_flash: Option<(DragKind, f32)> = match &self.settle_flash {
+            Some((k, at)) => {
+                let elapsed = now.saturating_duration_since(*at);
+                if elapsed >= SETTLE_FLASH_DUR {
+                    self.settle_flash = None;
+                    None
+                } else {
+                    let t = 1.0 - (elapsed.as_secs_f32() / SETTLE_FLASH_DUR.as_secs_f32()).clamp(0.0, 1.0);
+                    ctx.request_repaint_after(Duration::from_millis(16));
+                    Some((k.clone(), t * t))
+                }
+            }
+            None => None,
+        };
         let mut tb = TableBuilder::new(ui)
             .id_salt(("sensors", show_stats, spark))
             .striped(false)
@@ -1473,7 +1668,26 @@ impl App {
         let ncols = hdrs.len();
         let mut toggle_group: Option<String> = None;
         let mut toggle_series: Option<String> = None;
-        let (groups, sensors, history, labels, alerts, favorites, hidden, chart_sensors) = (
+        let active_drag = self.dragging.as_ref().map(|d| d.kind.clone());
+        let mut drag_start: Option<(DragKind, f32, f32)> = None;
+        let mut drop_group_idx: Option<usize> = None;
+        let mut drop_item_target: Option<(usize, usize)> = None;
+        let mut group_y_bounds: Vec<(usize, f32, f32)> = Vec::new();
+        let mut item_y_bounds: Vec<(usize, usize, f32, f32)> = Vec::new();
+        let mut ghost: Option<(DragGhost<'_>, f32)> = None;
+        let (
+            groups,
+            sensors,
+            history,
+            labels,
+            alerts,
+            favorites,
+            hidden,
+            chart_sensors,
+            group_order,
+            item_order,
+            show_sensor_ids,
+        ) = (
             &self.groups,
             &self.sensors,
             &self.history,
@@ -1482,12 +1696,49 @@ impl App {
             &self.prefs.favorites,
             &self.prefs.hidden,
             &self.chart_sensors,
+            &self.prefs.group_order,
+            &self.prefs.item_order,
+            self.prefs.show_sensor_ids,
         );
+        let has_custom_group_order = !group_order.is_empty();
         let widget_set: HashSet<usize> = self.widget_indices().into_iter().collect();
         let widget_full = widget_set.len() >= model::MAX_WIDGET_SENSORS;
         let chart_full = chart_sensors.len() >= MAX_CHART_SENSORS;
         let mut editing = self.editing.take();
         let mut acts: Vec<LabelAction> = Vec::new();
+        let mut record_drag_bounds = |g: usize, it: Option<usize>, top: f32, bottom: f32| {
+            let Some(drag) = active_drag.as_ref() else { return };
+            match drag {
+                DragKind::Group(src) => {
+                    if let Some(b) = group_y_bounds.iter_mut().find(|x| x.0 == g) {
+                        b.1 = b.1.min(top);
+                        b.2 = b.2.max(bottom);
+                    } else {
+                        group_y_bounds.push((g, top, bottom));
+                    }
+                    if groups[g].key != *src && pointer_pos.is_some_and(|p| p.y >= top && p.y <= bottom) {
+                        drop_group_idx = Some(g);
+                    }
+                }
+                DragKind::Item { group_key, item_key } => {
+                    let Some(it) = it else { return };
+                    if groups[g].key != *group_key {
+                        return;
+                    }
+                    if let Some(b) = item_y_bounds.iter_mut().find(|x| x.0 == g && x.1 == it) {
+                        b.2 = b.2.min(top);
+                        b.3 = b.3.max(bottom);
+                    } else {
+                        item_y_bounds.push((g, it, top, bottom));
+                    }
+                    let cur_key = item_order_key(sensors, &groups[g].items[it]);
+                    if cur_key != item_key.as_str() && pointer_pos.is_some_and(|p| p.y >= top && p.y <= bottom) {
+                        drop_item_target = Some((g, it));
+                    }
+                }
+            }
+        };
+        let mut table_painter: Option<egui::Painter> = None;
         tb.header(28.0, |mut h| {
             for &(t, is_val) in &hdrs {
                 h.col(|ui| {
@@ -1512,6 +1763,7 @@ impl App {
             h.col(|_| {});
         })
         .body(|mut body| {
+            table_painter = Some(body.ui_mut().painter().clone());
             let mut stripe = false;
             for row in view {
                 match *row {
@@ -1522,23 +1774,57 @@ impl App {
                         let dkey = device_key(&grp.key);
                         let label = labels.get(&dkey);
                         let is_edit = editing.as_ref().is_some_and(|e| e.key == dkey);
+                        let is_drag_src = matches!(active_drag.as_ref(), Some(DragKind::Group(k)) if k == &grp.key);
+                        let flash_t = match active_flash.as_ref() {
+                            Some((DragKind::Group(k), t)) if k == &grp.key => *t,
+                            _ => 0.0,
+                        };
+                        let content_dim = if is_drag_src { 0.35 } else { 1.0 };
+                        let can_drag = !is_edit && groups.len() > 1;
+                        if is_drag_src {
+                            ghost = Some((
+                                DragGhost::Group {
+                                    accent: color,
+                                    badge,
+                                    name: label.unwrap_or(&grp.device),
+                                    count: n,
+                                },
+                                GROUP_H,
+                            ));
+                        }
                         stripe = false;
                         body.row(GROUP_H, |mut r| {
                             for k in 0..=ncols {
                                 let (_, resp) = r.col(|ui| {
                                     let rect = ui.max_rect().expand2(vec2(4.0, 0.0));
                                     ui.painter().rect_filled(rect, 0.0, pal().surface);
+                                    paint_row_fx(ui, rect, color, is_drag_src, flash_t);
                                     if k > 0 {
                                         return;
                                     }
+                                    record_drag_bounds(g, None, rect.top(), rect.bottom());
                                     ui.painter().rect_filled(
                                         Rect::from_min_size(rect.min + vec2(4.0, 6.0), vec2(3.0, rect.height() - 12.0)),
                                         2.0,
-                                        color,
+                                        color.gamma_multiply(content_dim),
                                     );
-                                    ui.add_space(12.0);
+                                    ui.add_space(8.0);
+                                    if can_drag {
+                                        let grip = theme::drag_grip(ui, pal().text_faint.gamma_multiply(content_dim), is_drag_src)
+                                            .on_hover_text(tx.drag_reorder_tip)
+                                            .on_hover_cursor(egui::CursorIcon::Grab);
+                                        if grip.drag_started() {
+                                            drag_start = Some((DragKind::Group(grp.key.clone()), rect.top(), GROUP_H));
+                                        }
+                                    } else {
+                                        ui.add_space(10.0);
+                                    }
                                     collapse_icon(ui, open);
-                                    ui.label(RichText::new(badge.to_uppercase()).font(semibold(11.5)).color(color));
+                                    ui.label(
+                                        RichText::new(badge.to_uppercase())
+                                            .font(semibold(11.5))
+                                            .color(color.gamma_multiply(content_dim)),
+                                    );
                                     if let Some(ed) = editing.as_mut().filter(|_| is_edit) {
                                         label_editor(ui, ed, "", &mut acts);
                                         return;
@@ -1546,19 +1832,25 @@ impl App {
                                     ui.label(
                                         RichText::new(label.unwrap_or(&grp.device))
                                             .font(semibold(13.5))
-                                            .color(pal().text),
+                                            .color(pal().text.gamma_multiply(content_dim)),
                                     );
-                                    ui.label(RichText::new(n.to_string()).size(11.5).color(pal().text_faint));
+                                    ui.label(
+                                        RichText::new(n.to_string())
+                                            .size(11.5)
+                                            .color(pal().text_faint.gamma_multiply(content_dim)),
+                                    );
                                 });
                                 // Cells sense clicks via `TableBuilder::sense`; `Response::interact` here would
                                 // re-register the cell with last frame's (empty on frame 1) rect and kill hit-testing.
                                 if !is_edit {
                                     let mut resp = resp;
-                                    if resp.clicked() {
+                                    if resp.clicked() && active_drag.is_none() && drag_start.is_none() {
                                         toggle_group = Some(grp.key.clone());
                                     }
-                                    if k == 0 {
-                                        resp = resp.on_hover_text(name_hint(&grp.device, None, label.is_some()));
+                                    if k == 0 && active_drag.is_none() {
+                                        resp = resp.on_hover_ui(|ui| {
+                                            show_row_tooltip(ui, &grp.device, None, label.is_some(), show_sensor_ids);
+                                        });
                                     }
                                     resp.context_menu(|ui| {
                                         label_menu(
@@ -1569,7 +1861,24 @@ impl App {
                                             label.is_some(),
                                             None,
                                             &mut acts,
-                                        )
+                                        );
+                                        let (prev, next) = group_neighbors(view, g);
+                                        order_menu(
+                                            ui,
+                                            OrderMenu {
+                                                up: prev.map(|pg| {
+                                                    LabelAction::MoveGroup(grp.key.clone(), groups[pg].key.clone())
+                                                }),
+                                                down: next.map(|ng| {
+                                                    LabelAction::MoveGroup(grp.key.clone(), groups[ng].key.clone())
+                                                }),
+                                                reset_group: has_custom_group_order,
+                                                reset_items: item_order
+                                                    .contains_key(&grp.key)
+                                                    .then_some(grp.key.as_str()),
+                                            },
+                                            &mut acts,
+                                        );
                                     });
                                 }
                             }
@@ -1579,31 +1888,115 @@ impl App {
                         let Item::Series { key, label, sensors: series_sensors } = &groups[g].items[it] else {
                             continue;
                         };
+                        let gkey = &groups[g].key;
+                        let gcolor = accent(groups[g].cat);
+                        let is_drag_grp = matches!(active_drag.as_ref(), Some(DragKind::Group(k)) if k == gkey);
+                        let is_drag_item = matches!(
+                            active_drag.as_ref(),
+                            Some(DragKind::Item { group_key, item_key }) if group_key == gkey && item_key == key
+                        );
+                        let is_drag_src = is_drag_grp || is_drag_item;
+                        let flash_t = match active_flash.as_ref() {
+                            Some((DragKind::Group(k), t)) if k == gkey => *t,
+                            Some((DragKind::Item { group_key, item_key }, t))
+                                if group_key == gkey && item_key == key =>
+                            {
+                                *t
+                            }
+                            _ => 0.0,
+                        };
+                        let content_dim = if is_drag_src { 0.35 } else { 1.0 };
+                        let can_drag = groups[g].items.len() > 1;
+                        if is_drag_item {
+                            let icon = series_sensors.first().map_or(model::SensorIcon::Load, |&fi| sensors[fi].icon);
+                            ghost = Some((
+                                DragGhost::Item {
+                                    accent: gcolor,
+                                    icon,
+                                    icon_col: theme::icon_color(pal(), icon),
+                                    name: label.as_str(),
+                                    val: None,
+                                },
+                                ROW_H,
+                            ));
+                        }
                         stripe = !stripe;
                         body.row(ROW_H, |mut r| {
                             for k in 0..=ncols {
                                 let (_, resp) = r.col(|ui| {
                                     paint_stripe(ui, stripe);
+                                    let rect = ui.max_rect().expand2(vec2(4.0, 0.0));
+                                    paint_row_fx(ui, rect, gcolor, is_drag_src, flash_t);
                                     if k > 0 {
                                         return;
                                     }
-                                    ui.add_space(24.0);
+                                    record_drag_bounds(g, Some(it), rect.top(), rect.bottom());
+                                    ui.add_space(12.0);
+                                    if can_drag {
+                                        let grip =
+                                            theme::drag_grip(ui, pal().text_faint.gamma_multiply(content_dim), is_drag_item)
+                                                .on_hover_text(tx.drag_reorder_tip)
+                                                .on_hover_cursor(egui::CursorIcon::Grab);
+                                        if grip.drag_started() {
+                                            drag_start = Some((
+                                                DragKind::Item { group_key: gkey.clone(), item_key: key.clone() },
+                                                rect.top(),
+                                                ROW_H,
+                                            ));
+                                        }
+                                    } else {
+                                        ui.add_space(10.0);
+                                    }
                                     collapse_icon(ui, open);
                                     if let Some(&first) = series_sensors.first() {
                                         let icon = sensors[first].icon;
-                                        theme::sensor_icon(ui, icon, theme::icon_color(pal(), icon));
+                                        theme::sensor_icon(
+                                            ui,
+                                            icon,
+                                            theme::icon_color(pal(), icon).gamma_multiply(content_dim),
+                                        );
                                     }
-                                    ui.label(RichText::new(label).color(pal().text_dim));
-                                    ui.label(RichText::new((tx.n_sensors)(n)).size(11.5).color(pal().text_faint));
+                                    ui.label(RichText::new(label).color(pal().text_dim.gamma_multiply(content_dim)));
+                                    ui.label(
+                                        RichText::new((tx.n_sensors)(n))
+                                            .size(11.5)
+                                            .color(pal().text_faint.gamma_multiply(content_dim)),
+                                    );
                                 });
-                                if resp.clicked() {
+                                if resp.clicked() && active_drag.is_none() && drag_start.is_none() {
                                     toggle_series = Some(key.clone());
                                 }
+                                resp.context_menu(|ui| {
+                                    let (prev, next) = item_neighbors(view, g, it);
+                                    order_menu(
+                                        ui,
+                                        OrderMenu {
+                                            up: prev.map(|pit| {
+                                                LabelAction::MoveItem(
+                                                    gkey.clone(),
+                                                    key.clone(),
+                                                    item_order_key(sensors, &groups[g].items[pit]).to_owned(),
+                                                )
+                                            }),
+                                            down: next.map(|nit| {
+                                                LabelAction::MoveItem(
+                                                    gkey.clone(),
+                                                    key.clone(),
+                                                    item_order_key(sensors, &groups[g].items[nit]).to_owned(),
+                                                )
+                                            }),
+                                            reset_group: false,
+                                            reset_items: item_order.contains_key(gkey).then_some(gkey.as_str()),
+                                        },
+                                        &mut acts,
+                                    );
+                                });
                             }
                         });
                     }
-                    Row::Sensor { i, depth } => {
+                    Row::Sensor { g, it, i, depth } => {
                         let s = &sensors[i];
+                        let gkey = &groups[g].key;
                         let skey = sensor_key(&s.d.id);
                         let wkey = format!("{ALERT_WARN_PREFIX}{}", s.d.id);
                         let ckey = format!("{ALERT_CRIT_PREFIX}{}", s.d.id);
@@ -1611,17 +2004,81 @@ impl App {
                         let thr = alerts.get(&s.d.id).copied();
                         let is_fav = favorites.contains(&s.d.id);
                         let is_hidden = hidden.contains(&s.d.id);
+                        let in_widget = widget_set.contains(&i);
                         let in_chart = chart_sensors.iter().any(|c| c == &s.d.id);
                         let cur_status =
                             s.stats.cur.map_or(model::ValueStatus::Neutral, |v| model::value_status(&s.d, v, thr));
                         let is_edit =
                             editing.as_ref().is_some_and(|e| e.key == skey || e.key == wkey || e.key == ckey);
-                        let dim = if is_hidden { 0.45 } else { 1.0 };
+                        let gcolor = accent(groups[g].cat);
+                        let is_drag_grp = matches!(active_drag.as_ref(), Some(DragKind::Group(k)) if k == gkey);
+                        let is_drag_item = depth == 0
+                            && matches!(
+                                active_drag.as_ref(),
+                                Some(DragKind::Item { group_key, item_key }) if group_key == gkey && item_key == &s.d.id
+                            );
+                        let is_drag_src = is_drag_grp || is_drag_item;
+                        let flash_t = match active_flash.as_ref() {
+                            Some((DragKind::Group(k), t)) if k == gkey => *t,
+                            Some((DragKind::Item { group_key, item_key }, t))
+                                if depth == 0 && group_key == gkey && item_key == &s.d.id =>
+                            {
+                                *t
+                            }
+                            _ => 0.0,
+                        };
+                        let can_drag = depth == 0 && !is_edit && groups[g].items.len() > 1;
+                        let dim = (if is_hidden { 0.45 } else { 1.0 }) * (if is_drag_src { 0.35 } else { 1.0 });
+                        if is_drag_item {
+                            let icon_col = match cur_status {
+                                model::ValueStatus::Bad => pal().bad,
+                                model::ValueStatus::Warn => pal().warn,
+                                _ => theme::icon_color(pal(), s.icon),
+                            };
+                            let val = s.stats.cur.map(|v| {
+                                let (n, u) = model::format_parts(v, s.d.unit);
+                                (n, u, theme::status_color(pal(), cur_status))
+                            });
+                            ghost = Some((
+                                DragGhost::Item {
+                                    accent: gcolor,
+                                    icon: s.icon,
+                                    icon_col,
+                                    name: label.unwrap_or(&s.d.name),
+                                    val,
+                                },
+                                ROW_H,
+                            ));
+                        }
                         stripe = !stripe;
                         body.row(ROW_H, |mut r| {
                             let (_, resp) = r.col(|ui| {
                                 paint_stripe(ui, stripe);
-                                ui.add_space(if depth == 0 { 22.0 } else { 42.0 });
+                                let rect = ui.max_rect().expand2(vec2(4.0, 0.0));
+                                paint_row_fx(ui, rect, gcolor, is_drag_src, flash_t);
+                                record_drag_bounds(g, Some(it), rect.top(), rect.bottom());
+                                if depth == 0 {
+                                    ui.add_space(10.0);
+                                    if can_drag {
+                                        let grip = theme::drag_grip(ui, pal().text_faint.gamma_multiply(dim), is_drag_item)
+                                            .on_hover_text(tx.drag_reorder_tip)
+                                            .on_hover_cursor(egui::CursorIcon::Grab);
+                                        if grip.drag_started() {
+                                            drag_start = Some((
+                                                DragKind::Item {
+                                                    group_key: gkey.clone(),
+                                                    item_key: s.d.id.clone(),
+                                                },
+                                                rect.top(),
+                                                ROW_H,
+                                            ));
+                                        }
+                                    } else {
+                                        ui.add_space(10.0);
+                                    }
+                                } else {
+                                    ui.add_space(42.0);
+                                }
                                 let icon_color = match cur_status {
                                     model::ValueStatus::Bad => pal().bad,
                                     model::ValueStatus::Warn => pal().warn,
@@ -1647,6 +2104,10 @@ impl App {
                                 let color =
                                     if label.is_some() { pal().text } else { pal().text_soft }.gamma_multiply(dim);
                                 ui.label(RichText::new(label.unwrap_or(&s.d.name)).color(color));
+                                if in_widget {
+                                    theme::widget_badge_icon(ui, accent(Some(SensorCategory::Cpu)).gamma_multiply(dim))
+                                        .on_hover_text(tx.in_widget_tip);
+                                }
                                 if let Some(w) = thr.and_then(|t| t.warn) {
                                     let (n, u) = model::format_parts(w, s.d.unit);
                                     theme::dot(ui, pal().warn.gamma_multiply(dim));
@@ -1672,8 +2133,19 @@ impl App {
                                 if resp.double_clicked() {
                                     acts.push(LabelAction::Start(skey.clone(), label.unwrap_or(&s.d.name).to_owned()));
                                 }
-                                let resp = resp.on_hover_text(name_hint(&s.d.name, Some(&s.d.id), label.is_some()));
-                                let in_widget = widget_set.contains(&i);
+                                let resp = if active_drag.is_none() {
+                                    resp.on_hover_ui(|ui| {
+                                        show_row_tooltip(
+                                            ui,
+                                            &s.d.name,
+                                            Some(&s.d.id),
+                                            label.is_some(),
+                                            show_sensor_ids,
+                                        );
+                                    })
+                                } else {
+                                    resp
+                                };
                                 resp.context_menu(|ui| {
                                     label_menu(
                                         ui,
@@ -1694,18 +2166,45 @@ impl App {
                                             full: widget_full,
                                         }),
                                         &mut acts,
-                                    )
+                                    );
+                                    if depth == 0 {
+                                        let (prev, next) = item_neighbors(view, g, it);
+                                        order_menu(
+                                            ui,
+                                            OrderMenu {
+                                                up: prev.map(|pit| {
+                                                    LabelAction::MoveItem(
+                                                        gkey.clone(),
+                                                        s.d.id.clone(),
+                                                        item_order_key(sensors, &groups[g].items[pit]).to_owned(),
+                                                    )
+                                                }),
+                                                down: next.map(|nit| {
+                                                    LabelAction::MoveItem(
+                                                        gkey.clone(),
+                                                        s.d.id.clone(),
+                                                        item_order_key(sensors, &groups[g].items[nit]).to_owned(),
+                                                    )
+                                                }),
+                                                reset_group: false,
+                                                reset_items: item_order.contains_key(gkey).then_some(gkey.as_str()),
+                                            },
+                                            &mut acts,
+                                        );
+                                    }
                                 });
                             }
                             r.col(|ui| {
                                 paint_stripe(ui, stripe);
+                                paint_row_fx(ui, ui.max_rect().expand2(vec2(4.0, 0.0)), gcolor, is_drag_src, flash_t);
                                 if s.d.unit == SensorUnit::Percent {
                                     if let Some(v) = s.stats.cur {
                                         let bar_color = match cur_status {
                                             model::ValueStatus::Bad => pal().bad,
                                             model::ValueStatus::Warn => pal().warn,
                                             _ => accent(Some(s.d.category)),
-                                        };
+                                        }
+                                        .gamma_multiply(dim);
                                         level_bar(
                                             ui,
                                             (v - s.d.min_expected) / (s.d.max_expected - s.d.min_expected),
@@ -1713,7 +2212,13 @@ impl App {
                                         );
                                     }
                                 }
-                                value_cell(ui, s.stats.cur, s.d.unit, true, theme::status_color(pal(), cur_status));
+                                value_cell(
+                                    ui,
+                                    s.stats.cur,
+                                    s.d.unit,
+                                    true,
+                                    theme::status_color(pal(), cur_status).gamma_multiply(dim),
+                                );
                             });
                             if show_stats {
                                 for (col_idx, v) in [s.stats.min(), s.stats.max(), s.stats.avg()].into_iter().enumerate()
@@ -1726,9 +2231,17 @@ impl App {
                                         }
                                     } else {
                                         pal().text_dim
-                                    };
+                                    }
+                                    .gamma_multiply(dim);
                                     r.col(|ui| {
                                         paint_stripe(ui, stripe);
+                                        paint_row_fx(
+                                            ui,
+                                            ui.max_rect().expand2(vec2(4.0, 0.0)),
+                                            gcolor,
+                                            is_drag_src,
+                                            flash_t,
+                                        );
                                         value_cell(ui, v, s.d.unit, false, col_color);
                                     });
                                 }
@@ -1738,18 +2251,240 @@ impl App {
                                     accent(None)
                                 } else {
                                     accent(Some(s.d.category))
-                                };
+                                }
+                                .gamma_multiply(dim);
                                 r.col(|ui| {
                                     paint_stripe(ui, stripe);
+                                    paint_row_fx(
+                                        ui,
+                                        ui.max_rect().expand2(vec2(4.0, 0.0)),
+                                        gcolor,
+                                        is_drag_src,
+                                        flash_t,
+                                    );
                                     sparkline(ui, i, history.get(&i), color);
                                 });
                             }
-                            r.col(|ui| paint_stripe(ui, stripe));
+                            r.col(|ui| {
+                                paint_stripe(ui, stripe);
+                                paint_row_fx(ui, ui.max_rect().expand2(vec2(4.0, 0.0)), gcolor, is_drag_src, flash_t);
+                            });
                         });
                     }
                 }
             }
         });
+        let mut live_swap_group: Option<(String, String)> = None;
+        let mut live_swap_item: Option<(String, String, String)> = None;
+        let mut pending_move_group: Option<(String, String)> = None;
+        let mut pending_move_item: Option<(String, String, String)> = None;
+        if let Some(drag) = active_drag.as_ref() {
+            ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+            let mut drop_bar: Option<(f32, Color32)> = None;
+            if let Some(pos) = pointer_pos {
+                match drag {
+                    DragKind::Group(src) => {
+                        if let (Some(src_g), Some(tg)) = (groups.iter().position(|g| g.key == *src), drop_group_idx) {
+                            let src_h = group_y_bounds
+                                .iter()
+                                .find(|x| x.0 == src_g)
+                                .map_or(GROUP_H, |&(_, t, b)| b - t);
+                            if let Some(&(_, dst_top, dst_bot)) = group_y_bounds.iter().find(|x| x.0 == tg) {
+                                let dst_h = dst_bot - dst_top;
+                                let threshold = src_h.min(dst_h);
+                                let in_swap = if src_g > tg {
+                                    pos.y <= dst_top + threshold
+                                } else {
+                                    pos.y >= dst_bot - threshold
+                                };
+                                if in_swap {
+                                    live_swap_group = Some((src.clone(), groups[tg].key.clone()));
+                                } else {
+                                    let y = if src_g > tg { dst_top } else { dst_bot };
+                                    drop_bar = Some((y, accent(groups[tg].cat)));
+                                    pending_move_group = Some((src.clone(), groups[tg].key.clone()));
+                                }
+                            }
+                        }
+                    }
+                    DragKind::Item { group_key, item_key } => {
+                        if let Some((tg, tit)) = drop_item_target {
+                            if groups[tg].key == *group_key {
+                                if let Some(src_it) = groups[tg]
+                                    .items
+                                    .iter()
+                                    .position(|it| item_order_key(sensors, it) == item_key.as_str())
+                                {
+                                    let src_h = item_y_bounds
+                                        .iter()
+                                        .find(|x| x.0 == tg && x.1 == src_it)
+                                        .map_or(ROW_H, |&(_, _, t, b)| b - t);
+                                    if let Some(&(_, _, dst_top, dst_bot)) =
+                                        item_y_bounds.iter().find(|x| x.0 == tg && x.1 == tit)
+                                    {
+                                        let dst_h = dst_bot - dst_top;
+                                        let threshold = src_h.min(dst_h);
+                                        let in_swap = if src_it > tit {
+                                            pos.y <= dst_top + threshold
+                                        } else {
+                                            pos.y >= dst_bot - threshold
+                                        };
+                                        let dst_key =
+                                            item_order_key(sensors, &groups[tg].items[tit]).to_owned();
+                                        if in_swap {
+                                            live_swap_item =
+                                                Some((group_key.clone(), item_key.clone(), dst_key));
+                                        } else {
+                                            let y = if src_it > tit { dst_top } else { dst_bot };
+                                            drop_bar = Some((y, accent(groups[tg].cat)));
+                                            pending_move_item =
+                                                Some((group_key.clone(), item_key.clone(), dst_key));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(d) = self.dragging.as_mut() {
+                let dt = now.saturating_duration_since(d.last_frame).as_secs_f32().clamp(0.001, 0.05);
+                if live_swap_group.is_some() || live_swap_item.is_some() {
+                    d.line_y = None;
+                } else if let Some((target_y, col)) = drop_bar {
+                    let alpha = 1.0 - (-24.0 * dt).exp();
+                    let ly = d.line_y.map_or(target_y, |cur| cur + (target_y - cur) * alpha);
+                    d.line_y = Some(ly);
+                    if let Some(painter) = table_painter.as_ref() {
+                        let x0 = table_x_range.min + 4.0;
+                        let x1 = table_x_range.max - 4.0;
+                        painter.hline(x0..=x1, ly, egui::Stroke::new(2.5, col));
+                        painter.circle_filled(egui::pos2(x0, ly), 3.5, col);
+                        painter.circle_filled(egui::pos2(x1, ly), 3.5, col);
+                    }
+                    if (ly - target_y).abs() > 0.5 {
+                        ctx.request_repaint_after(Duration::from_millis(16));
+                    }
+                } else {
+                    d.line_y = None;
+                }
+                if let (Some((ghost_data, row_h)), Some(pos)) = (ghost, pointer_pos) {
+                    let target_y =
+                        (pos.y - d.grab_offset_y).clamp(table_rect.top(), (table_rect.bottom() - row_h).max(table_rect.top()));
+                    let alpha = 1.0 - (-28.0 * dt).exp();
+                    d.ghost_y += (target_y - d.ghost_y) * alpha;
+                    let lift = (now.saturating_duration_since(d.started_at).as_secs_f32() / DRAG_LIFT_SECS).clamp(0.0, 1.0);
+                    let card_x = table_x_range.min + 14.0 + ((pos.x - d.grab_x) * 0.10).clamp(-14.0, 14.0);
+                    let card_w = (table_rect.width() - 28.0).clamp(180.0, 560.0);
+                    let g_accent = match &ghost_data {
+                        DragGhost::Group { accent, .. } | DragGhost::Item { accent, .. } => *accent,
+                    };
+                    let frame = egui::Frame::new()
+                        .fill(pal().surface_hi)
+                        .stroke(egui::Stroke::new(1.2, g_accent.gamma_multiply(0.85 * lift)))
+                        .corner_radius(CornerRadius::same(7))
+                        .shadow(egui::Shadow {
+                            offset: [0, 4],
+                            blur: 10,
+                            spread: 0,
+                            color: Color32::from_black_alpha((95.0 * lift) as u8),
+                        })
+                        .inner_margin(Margin::symmetric(10, 5));
+                    egui::Area::new(egui::Id::unique("drag_ghost"))
+                        .order(egui::Order::Foreground)
+                        .interactable(false)
+                        .fixed_pos(egui::pos2(card_x, d.ghost_y))
+                        .show(&ctx, |ui| {
+                            frame.show(ui, |ui| {
+                                ui.set_min_width(card_w);
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    theme::drag_grip(ui, pal().text_dim, true);
+                                    match &ghost_data {
+                                        DragGhost::Group { accent, badge, name, count } => {
+                                            ui.label(
+                                                RichText::new(badge.to_uppercase()).font(semibold(11.5)).color(*accent),
+                                            );
+                                            ui.label(RichText::new(*name).font(semibold(13.5)).color(pal().text));
+                                            ui.label(
+                                                RichText::new(count.to_string()).size(11.5).color(pal().text_faint),
+                                            );
+                                        }
+                                        DragGhost::Item { icon, icon_col, name, val, .. } => {
+                                            theme::sensor_icon(ui, *icon, *icon_col);
+                                            ui.label(RichText::new(*name).color(pal().text));
+                                            if let Some((num, u, col)) = val {
+                                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                                    ui.spacing_mut().item_spacing.x = 4.0;
+                                                    if !u.is_empty() {
+                                                        ui.label(
+                                                            RichText::new(*u).size(11.5).color(pal().text_faint),
+                                                        );
+                                                    }
+                                                    ui.label(RichText::new(num).font(semibold(13.0)).color(*col));
+                                                });
+                                            }
+                                        }
+                                    }
+                                });
+                            });
+                        });
+                    if lift < 1.0 || (d.ghost_y - target_y).abs() > 0.5 {
+                        ctx.request_repaint_after(Duration::from_millis(16));
+                    }
+                }
+                d.last_frame = now;
+            }
+        }
+        if let Some((kind, row_top, row_h)) = drag_start {
+            let orig_item_order = match &kind {
+                DragKind::Group(_) => None,
+                DragKind::Item { group_key, .. } => {
+                    Some((group_key.clone(), self.prefs.item_order.get(group_key).cloned().unwrap_or_default()))
+                }
+            };
+            let pos = pointer_pos.unwrap_or_else(|| egui::pos2(table_x_range.min + 14.0, row_top + row_h * 0.5));
+            self.dragging = Some(DragState {
+                kind,
+                orig_group_order: self.prefs.group_order.clone(),
+                orig_item_order,
+                moved: false,
+                grab_x: pos.x,
+                grab_offset_y: (pos.y - row_top).clamp(0.0, row_h),
+                ghost_y: row_top,
+                line_y: None,
+                started_at: now,
+                last_frame: now,
+            });
+            ctx.request_repaint_after(Duration::from_millis(16));
+        } else if primary_released || !primary_down {
+            if let Some(mut drag) = self.dragging.take() {
+                if let Some((src, dst)) = pending_move_group {
+                    drag.moved |= self.apply_move_group(&src, &dst);
+                } else if let Some((gk, src, dst)) = pending_move_item {
+                    drag.moved |= self.apply_move_item(&gk, &src, &dst);
+                }
+                if drag.moved {
+                    self.settle_flash = Some((drag.kind, now));
+                    self.schedule_prefs_save();
+                    ctx.request_repaint_after(Duration::from_millis(16));
+                }
+            }
+        } else if let Some((src, dst)) = live_swap_group {
+            if self.apply_move_group(&src, &dst) {
+                if let Some(d) = self.dragging.as_mut() {
+                    d.moved = true;
+                }
+                ctx.request_repaint_after(Duration::from_millis(16));
+            }
+        } else if let Some((gk, src, dst)) = live_swap_item {
+            if self.apply_move_item(&gk, &src, &dst) {
+                if let Some(d) = self.dragging.as_mut() {
+                    d.moved = true;
+                }
+                ctx.request_repaint_after(Duration::from_millis(16));
+            }
+        }
         self.editing = editing;
         for a in acts {
             match a {
@@ -1760,6 +2495,10 @@ impl App {
                 LabelAction::ToggleFavorite(id) => self.toggle_favorite(&id),
                 LabelAction::ToggleHidden(id) => self.toggle_hidden(&id),
                 LabelAction::ToggleChart(id) => self.toggle_chart_sensor(&id),
+                LabelAction::MoveGroup(src, dst) => self.move_group(&src, &dst),
+                LabelAction::MoveItem(gk, src, dst) => self.move_item(&gk, &src, &dst),
+                LabelAction::ResetGroupOrder => self.reset_group_order(),
+                LabelAction::ResetItemOrder(gk) => self.reset_item_order(&gk),
                 LabelAction::Set(key, v) => {
                     if self.editing.as_ref().is_some_and(|e| e.key == key) {
                         self.editing = None;
@@ -1799,6 +2538,89 @@ impl App {
 const UNIT_W: f32 = 34.0;
 const VAL_W: f32 = 104.0;
 
+fn item_order_key<'a>(sensors: &'a [Sensor], item: &'a Item) -> &'a str {
+    match item {
+        Item::One(i) => &sensors[*i].d.id,
+        Item::Series { key, .. } => key.as_str(),
+    }
+}
+
+fn group_neighbors(view: &[Row], g: usize) -> (Option<usize>, Option<usize>) {
+    let (mut prev, mut seen) = (None, false);
+    for row in view {
+        if let Row::Group { g: cur, .. } = *row {
+            if seen {
+                return (prev, Some(cur));
+            }
+            if cur == g {
+                seen = true;
+            } else {
+                prev = Some(cur);
+            }
+        }
+    }
+    (prev, None)
+}
+
+fn item_neighbors(view: &[Row], g: usize, it: usize) -> (Option<usize>, Option<usize>) {
+    let (mut prev, mut seen) = (None, false);
+    for row in view {
+        let cur_it = match *row {
+            Row::Series { g: rg, it: rit, .. } if rg == g => Some(rit),
+            Row::Sensor { g: rg, it: rit, depth: 0, .. } if rg == g => Some(rit),
+            _ => None,
+        };
+        if let Some(cur) = cur_it {
+            if seen {
+                return (prev, Some(cur));
+            }
+            if cur == it {
+                seen = true;
+            } else {
+                prev = Some(cur);
+            }
+        }
+    }
+    (prev, None)
+}
+
+struct OrderMenu<'a> {
+    up: Option<LabelAction>,
+    down: Option<LabelAction>,
+    reset_group: bool,
+    reset_items: Option<&'a str>,
+}
+
+fn order_menu(ui: &mut Ui, m: OrderMenu<'_>, acts: &mut Vec<LabelAction>) {
+    if m.up.is_none() && m.down.is_none() && !m.reset_group && m.reset_items.is_none() {
+        return;
+    }
+    let t = tr();
+    ui.separator();
+    if let Some(a) = m.up {
+        if ui.button(t.move_up).clicked() {
+            acts.push(a);
+            ui.close();
+        }
+    }
+    if let Some(a) = m.down {
+        if ui.button(t.move_down).clicked() {
+            acts.push(a);
+            ui.close();
+        }
+    }
+    if m.reset_group && ui.button(t.reset_group_order).clicked() {
+        acts.push(LabelAction::ResetGroupOrder);
+        ui.close();
+    }
+    if let Some(gk) = m.reset_items {
+        if ui.button(t.reset_sensor_order).clicked() {
+            acts.push(LabelAction::ResetItemOrder(gk.to_owned()));
+            ui.close();
+        }
+    }
+}
+
 fn sensor_matches_pill(s: &Sensor, p: Pill) -> bool {
     if model::is_virtual_sensor(&s.d.id) {
         p == Pill::All
@@ -1807,20 +2629,35 @@ fn sensor_matches_pill(s: &Sensor, p: Pill) -> bool {
     }
 }
 
-fn name_hint(original: &str, id: Option<&str>, renamed: bool) -> String {
-    let t = tr();
-    let mut s = if renamed { (t.original_name)(original) } else { original.to_owned() };
-    match id {
-        Some(id) => {
-            if let Some(desc) = t.sensor_desc(id) {
-                s.push('\n');
-                s.push_str(desc);
-            }
-            s.push_str(&format!("\n{id}\n{}", t.hint_sensor));
-        }
-        None => s.push_str(&format!("\n{}", t.hint_group)),
+fn paint_row_fx(ui: &Ui, rect: Rect, color: Color32, is_drag_src: bool, flash_t: f32) {
+    let p = ui.painter();
+    if is_drag_src {
+        p.rect_filled(rect, 0.0, color.gamma_multiply(0.10));
+        let border = egui::Stroke::new(1.0, color.gamma_multiply(0.45));
+        p.hline(rect.x_range(), rect.top() + 0.5, border);
+        p.hline(rect.x_range(), rect.bottom() - 0.5, border);
+    } else if flash_t > 0.0 {
+        p.rect_filled(rect, 0.0, color.gamma_multiply(0.22 * flash_t));
     }
-    s
+}
+
+fn show_row_tooltip(ui: &mut Ui, original: &str, id: Option<&str>, renamed: bool, show_id: bool) {
+    let t = tr();
+    ui.set_max_width(320.0);
+    ui.spacing_mut().item_spacing.y = 3.0;
+    let title = if renamed { (t.original_name)(original) } else { original.to_owned() };
+    ui.label(RichText::new(title).font(semibold(12.5)).color(pal().text));
+    if let Some(id) = id {
+        if let Some(desc) = t.sensor_desc(id, original) {
+            ui.add(egui::Label::new(RichText::new(desc).size(12.0).color(pal().text_soft)).wrap());
+        }
+        if show_id {
+            ui.label(RichText::new(id).font(FontId::monospace(11.0)).color(pal().text_faint));
+        }
+        ui.label(RichText::new(t.hint_sensor).size(11.0).color(pal().text_faint));
+    } else {
+        ui.label(RichText::new(t.hint_group).size(11.0).color(pal().text_faint));
+    }
 }
 
 struct SensorMenu<'a> {
@@ -2410,6 +3247,8 @@ mod tests {
         let ctx = egui::Context::default();
         theme::install(&ctx);
         let mut app = App::new(std::sync::Arc::new(|| {}));
+        app.prefs = Prefs::default();
+        app.collapsed.clear();
         app.labels = model::Labels::default();
         let d = |id: &str| SensorDescriptor {
             id: id.into(),
@@ -2733,5 +3572,207 @@ mod tests {
             ..Default::default()
         };
         ctx.run_ui(input, |ui| shell::App::ui(&mut app, ui)).textures_delta.clear();
+    }
+
+    #[test]
+    fn toolbar_hidden_button_toggles_show_hidden() {
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        SCREEN.set(vec2(980.0, 680.0));
+        let mut app = App::new(std::sync::Arc::new(|| {}));
+        (app.prefs, app.labels) = (Prefs::default(), model::Labels::default());
+        app.collapsed.clear();
+        app.set_sensors(["a", "b"].map(|i| desc(i, SensorCategory::Cpu)).to_vec());
+        app.prefs.widget_sensors = Some(vec!["a".into()]);
+        app.toggle_hidden("b");
+        app.compute_view();
+        assert_eq!(app.visible.len(), 1);
+        frame(&ctx, &mut app, vec![]);
+        // Toolbar right-to-left (980px viewport): gear (~954), widget (~918), refresh (~882), hidden (~846).
+        let pos = (14..36).step_by(4).find_map(|y| {
+            let p = Pos2::new(846.0, y as f32);
+            click(&ctx, &mut app, p, PointerButton::Primary);
+            app.show_hidden.then_some(p)
+        });
+        let pos = pos.expect("toolbar hidden button must toggle show_hidden on");
+        app.compute_view();
+        assert_eq!(app.visible.len(), 2);
+        click(&ctx, &mut app, pos, PointerButton::Primary);
+        assert!(!app.show_hidden, "clicking hidden button again must toggle show_hidden off");
+        app.compute_view();
+        assert_eq!(app.visible.len(), 1);
+    }
+
+    #[test]
+    fn group_and_sensor_reordering_persists_and_resets() {
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        SCREEN.set(vec2(980.0, 680.0));
+        let mut app = App::new(std::sync::Arc::new(|| {}));
+        (app.prefs, app.labels) = (Prefs::default(), model::Labels::default());
+        app.collapsed.clear();
+        let mk = |id: &str, dev: &str, name: &str, cat: SensorCategory| SensorDescriptor {
+            id: id.into(),
+            device: dev.into(),
+            name: name.into(),
+            category: cat,
+            unit: SensorUnit::Celsius,
+            min_expected: 0.0,
+            max_expected: 100.0,
+        };
+        let list = vec![
+            mk("cpu.0.temp", "CPU0", "Pkg", SensorCategory::Cpu),
+            mk("cpu.0.t0", "CPU0", "Core #0", SensorCategory::Cpu),
+            mk("cpu.0.t1", "CPU0", "Core #1", SensorCategory::Cpu),
+            mk("cpu.0.t2", "CPU0", "Core #2", SensorCategory::Cpu),
+            mk("cpu.0.t3", "CPU0", "Core #3", SensorCategory::Cpu),
+            mk("cpu.0.extra", "CPU0", "Extra", SensorCategory::Cpu),
+            mk("gpu.0.temp", "GPU0", "Core", SensorCategory::Gpu),
+            mk("storage.0.temp", "NVMe0", "Temp", SensorCategory::Storage),
+        ];
+        app.set_sensors(list.clone());
+        app.prefs.widget_sensors = Some(vec!["gpu.0.temp".into()]);
+        assert_eq!(app.groups.iter().map(|g| g.key.as_str()).collect::<Vec<_>>(), vec![
+            "Cpu|CPU0",
+            "Gpu|GPU0",
+            "Storage|NVMe0"
+        ]);
+        // Move GPU before CPU.
+        app.move_group("Gpu|GPU0", "Cpu|CPU0");
+        assert_eq!(app.groups.iter().map(|g| g.key.as_str()).collect::<Vec<_>>(), vec![
+            "Gpu|GPU0",
+            "Cpu|CPU0",
+            "Storage|NVMe0"
+        ]);
+        // Reorder items inside CPU group (move Extra before Pkg, and Series before Extra).
+        app.move_item("Cpu|CPU0", "cpu.0.extra", "cpu.0.temp");
+        assert_eq!(item_order_key(&app.sensors, &app.groups[1].items[0]), "cpu.0.extra");
+        let series_key = item_order_key(&app.sensors, &app.groups[1].items[2]).to_owned();
+        assert!(series_key.contains("Core"));
+        app.move_item("Cpu|CPU0", &series_key, "cpu.0.extra");
+        assert_eq!(item_order_key(&app.sensors, &app.groups[1].items[0]), series_key);
+        // Verify compute_view() reflects new group & item ordering and renders cleanly with widget badge.
+        let view = app.compute_view();
+        assert!(matches!(view[0], Row::Group { g: 0, .. }));
+        assert_eq!(app.groups[0].key, "Gpu|GPU0");
+        frame(&ctx, &mut app, vec![]);
+        // Reload sensors via set_sensors(): custom group and item ordering must persist.
+        app.set_sensors(list);
+        assert_eq!(app.groups.iter().map(|g| g.key.as_str()).collect::<Vec<_>>(), vec![
+            "Gpu|GPU0",
+            "Cpu|CPU0",
+            "Storage|NVMe0"
+        ]);
+        assert_eq!(item_order_key(&app.sensors, &app.groups[1].items[0]), series_key);
+        // Reset item order and group order back to defaults.
+        app.reset_item_order("Cpu|CPU0");
+        assert_eq!(item_order_key(&app.sensors, &app.groups[1].items[0]), "cpu.0.temp");
+        app.reset_group_order();
+        assert_eq!(app.groups.iter().map(|g| g.key.as_str()).collect::<Vec<_>>(), vec![
+            "Cpu|CPU0",
+            "Gpu|GPU0",
+            "Storage|NVMe0"
+        ]);
+    }
+
+    #[test]
+    fn drag_cancel_restores_original_order_and_settle_flash() {
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        SCREEN.set(vec2(980.0, 680.0));
+        let mut app = App::new(std::sync::Arc::new(|| {}));
+        (app.prefs, app.labels) = (Prefs::default(), model::Labels::default());
+        app.collapsed.clear();
+        let mk = |id: &str, dev: &str, name: &str, cat: SensorCategory| SensorDescriptor {
+            id: id.into(),
+            device: dev.into(),
+            name: name.into(),
+            category: cat,
+            unit: SensorUnit::Celsius,
+            min_expected: 0.0,
+            max_expected: 100.0,
+        };
+        app.set_sensors(vec![
+            mk("cpu.0.temp", "CPU0", "Pkg", SensorCategory::Cpu),
+            mk("cpu.0.extra", "CPU0", "Extra", SensorCategory::Cpu),
+            mk("gpu.0.temp", "GPU0", "Core", SensorCategory::Gpu),
+            mk("storage.0.temp", "NVMe0", "Temp", SensorCategory::Storage),
+        ]);
+        app.on_message(ServerMessage::Tick {
+            ts_ms: 0,
+            values: [("cpu.0.extra".to_string(), 55.0)].into(),
+        });
+        let now = Instant::now();
+        // Group drag: live swap then cancel restores default empty group_order.
+        let gdrag = DragState {
+            kind: DragKind::Group("Gpu|GPU0".into()),
+            orig_group_order: Vec::new(),
+            orig_item_order: None,
+            moved: true,
+            grab_x: 100.0,
+            grab_offset_y: 12.0,
+            ghost_y: 160.0,
+            line_y: None,
+            started_at: now,
+            last_frame: now,
+        };
+        let p_down = |pos| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed: true,
+            modifiers: Default::default(),
+        };
+        assert!(app.apply_move_group("Gpu|GPU0", "Cpu|CPU0"));
+        assert_eq!(app.groups[0].key, "Gpu|GPU0");
+        app.dragging = Some(gdrag);
+        frame(&ctx, &mut app, vec![p_down(Pos2::new(100.0, 160.0)), Event::PointerMoved(Pos2::new(110.0, 140.0))]);
+        let taken = app.dragging.take().expect("drag stays active while primary button is down");
+        app.cancel_drag(taken);
+        assert!(app.prefs.group_order.is_empty());
+        assert_eq!(app.groups.iter().map(|g| g.key.as_str()).collect::<Vec<_>>(), vec![
+            "Cpu|CPU0",
+            "Gpu|GPU0",
+            "Storage|NVMe0"
+        ]);
+        // Item drag: live swap then cancel restores default item order and removes empty key.
+        let idrag = DragState {
+            kind: DragKind::Item { group_key: "Cpu|CPU0".into(), item_key: "cpu.0.extra".into() },
+            orig_group_order: Vec::new(),
+            orig_item_order: Some(("Cpu|CPU0".into(), Vec::new())),
+            moved: true,
+            grab_x: 100.0,
+            grab_offset_y: 10.0,
+            ghost_y: 140.0,
+            line_y: None,
+            started_at: now,
+            last_frame: now,
+        };
+        assert!(app.apply_move_item("Cpu|CPU0", "cpu.0.extra", "cpu.0.temp"));
+        assert_eq!(item_order_key(&app.sensors, &app.groups[0].items[0]), "cpu.0.extra");
+        app.dragging = Some(idrag);
+        frame(&ctx, &mut app, vec![Event::PointerMoved(Pos2::new(120.0, 130.0))]);
+        let taken = app.dragging.take().expect("item drag stays active while primary button is down");
+        app.cancel_drag(taken);
+        assert!(!app.prefs.item_order.contains_key("Cpu|CPU0"));
+        assert_eq!(item_order_key(&app.sensors, &app.groups[0].items[0]), "cpu.0.temp");
+        // Context-menu move sets settle_flash; rendering with active glow succeeds without panic.
+        app.move_group("Gpu|GPU0", "Cpu|CPU0");
+        assert!(matches!(app.settle_flash, Some((DragKind::Group(_), _))));
+        frame(&ctx, &mut app, vec![]);
+        app.move_item("Cpu|CPU0", "cpu.0.extra", "cpu.0.temp");
+        assert!(matches!(app.settle_flash, Some((DragKind::Item { .. }, _))));
+        frame(&ctx, &mut app, vec![]);
+        // Rich tooltip renders cleanly with show_sensor_ids false and true.
+        for show_id in [false, true] {
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400.0, 200.0))),
+                ..Default::default()
+            };
+            ctx.run_ui(input, |ui| {
+                show_row_tooltip(ui, "GPU Core Load", Some("gpu.0.load.core"), false, show_id);
+            })
+            .textures_delta
+            .clear();
+        }
     }
 }

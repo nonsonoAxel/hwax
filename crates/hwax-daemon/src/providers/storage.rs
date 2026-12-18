@@ -1,5 +1,5 @@
 use super::pdh::{Counter, Query};
-use super::{desc, from_wide, wide, GIB, MIB};
+use super::{desc, wide, MIB};
 use crate::provider::{HardwareProvider, Readings};
 use anyhow::Result;
 use hwax_protocol::{SensorCategory::Storage as Cat, SensorDescriptor, SensorId, SensorUnit as U};
@@ -9,17 +9,14 @@ use std::time::{Duration, Instant};
 use tracing::warn;
 use windows_sys::Win32::Foundation::{CloseHandle, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Storage::FileSystem::{
-    BusTypeAta, BusTypeSata, CreateFileW, GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDrives,
-    GetVolumeInformationW, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    BusTypeAta, BusTypeSata, CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
 };
 use windows_sys::Win32::System::Ioctl::*;
 use windows_sys::Win32::System::IO::DeviceIoControl;
 
 const MAX_DISKS: u32 = 32;
-const DRIVE_FIXED: u32 = 3;
 const TEMP_MIN_INTERVAL: Duration = Duration::from_millis(5000);
 const HEALTH_MIN_INTERVAL: Duration = Duration::from_secs(60);
-const VOL_MIN_INTERVAL: Duration = Duration::from_secs(10);
 const NVME_LOG_MIN_LEN: usize = 176;
 const HEALTH: [(&str, &str, U, f64); 7] = [
     ("crit_warn", "Critical Warning", U::Count, 255.0),
@@ -60,14 +57,6 @@ struct AtaSmart {
     temp: Option<f64>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct VolSpace {
-    used_pct: f64,
-    used_gb: f64,
-    free_gb: f64,
-    total_gb: f64,
-}
-
 struct Disk {
     handle: HANDLE,
     temp_cache: Option<(Instant, Option<f64>)>,
@@ -93,7 +82,6 @@ struct IoQuery {
 pub struct Storage {
     disks: BTreeMap<u32, Disk>,
     io: Option<IoQuery>,
-    volumes: BTreeMap<char, (Instant, Option<VolSpace>)>,
 }
 
 fn open_disk(n: u32, access: u32) -> Option<HANDLE> {
@@ -295,59 +283,6 @@ fn parse_ata_smart(page: &[u8]) -> Option<AtaSmart> {
     (health.iter().any(Option::is_some) || temp.is_some()).then_some(AtaSmart { health, temp })
 }
 
-fn calc_volume_space(total_bytes: u64, free_bytes: u64) -> Option<VolSpace> {
-    if total_bytes == 0 {
-        return None;
-    }
-    let used_bytes = total_bytes.saturating_sub(free_bytes);
-    let total_gb = total_bytes as f64 / GIB;
-    let used_gb = used_bytes as f64 / GIB;
-    let free_gb = free_bytes as f64 / GIB;
-    let used_pct = (used_bytes as f64 / total_bytes as f64 * 100.0).clamp(0.0, 100.0);
-    Some(VolSpace { used_pct, used_gb, free_gb, total_gb })
-}
-
-fn read_volume_space(letter: char) -> Option<VolSpace> {
-    let root = wide(&format!(r"{}:\", letter.to_ascii_uppercase()));
-    let mut total = 0u64;
-    let mut free = 0u64;
-    // SAFETY: `root` is a valid NUL-terminated UTF-16 drive root; `total` and `free` are writable stack u64s.
-    let ok = unsafe { GetDiskFreeSpaceExW(root.as_ptr(), null_mut(), &mut total, &mut free) };
-    if ok == 0 {
-        return None;
-    }
-    calc_volume_space(total, free)
-}
-
-fn read_volume_label(letter: char) -> Option<String> {
-    let root = wide(&format!(r"{}:\", letter.to_ascii_uppercase()));
-    let mut buf = [0u16; 261];
-    // SAFETY: `root` is NUL-terminated UTF-16; `buf` holds `buf.len()` UTF-16 code units; optional outputs are null.
-    let ok = unsafe {
-        GetVolumeInformationW(
-            root.as_ptr(),
-            buf.as_mut_ptr(),
-            buf.len() as u32,
-            null_mut(),
-            null_mut(),
-            null_mut(),
-            null_mut(),
-            0,
-        )
-    };
-    if ok == 0 {
-        return None;
-    }
-    Some(from_wide(&buf)).filter(|s| !s.is_empty())
-}
-
-fn volume_device_name(upper: char, label: Option<&str>) -> String {
-    match label.filter(|s| !s.is_empty()) {
-        Some(l) => format!("{l} ({upper}:)"),
-        None => format!("Local Disk ({upper}:)"),
-    }
-}
-
 /// PhysicalDisk instance names look like "0 C:" or "1 D: E:".
 fn disk_index(instance: &str) -> Option<u32> {
     instance.split_whitespace().next()?.parse().ok()
@@ -428,46 +363,6 @@ impl HardwareProvider for Storage {
             }
             Err(e) => warn!(error = %e, "disk activity counters unavailable"),
         }
-        // SAFETY: GetLogicalDrives takes no pointers and returns a bitmask of valid drive letters.
-        let mask = unsafe { GetLogicalDrives() };
-        let now = Instant::now();
-        for bit in 0..26u32 {
-            if mask & (1u32 << bit) == 0 {
-                continue;
-            }
-            let upper = (b'A' + bit as u8) as char;
-            let lower = (b'a' + bit as u8) as char;
-            let root = wide(&format!(r"{upper}:\"));
-            // SAFETY: `root` is a valid NUL-terminated UTF-16 drive root path.
-            if unsafe { GetDriveTypeW(root.as_ptr()) } != DRIVE_FIXED {
-                continue;
-            }
-            let Some(space) = read_volume_space(lower) else {
-                continue;
-            };
-            let label = read_volume_label(lower);
-            let dev = volume_device_name(upper, label.as_deref());
-            out.push(desc(format!("storage.vol.{lower}.used_pct"), &dev, "Space Used %", Cat, U::Percent, 0.0, 100.0));
-            out.push(desc(
-                format!("storage.vol.{lower}.used_gb"),
-                &dev,
-                "Space Used",
-                Cat,
-                U::Gigabyte,
-                0.0,
-                space.total_gb,
-            ));
-            out.push(desc(
-                format!("storage.vol.{lower}.free_gb"),
-                &dev,
-                "Space Free",
-                Cat,
-                U::Gigabyte,
-                0.0,
-                space.total_gb,
-            ));
-            self.volumes.insert(lower, (now, Some(space)));
-        }
         Ok(out)
     }
 
@@ -492,37 +387,6 @@ impl HardwareProvider for Storage {
         }
         let now = Instant::now();
         for id in requested {
-            if let Some(rest) = id.strip_prefix("storage.vol.") {
-                let Some((l, key)) = rest.split_once('.') else {
-                    continue;
-                };
-                if l.len() != 1 {
-                    continue;
-                }
-                let Some(ch) = l.chars().next() else {
-                    continue;
-                };
-                let Some(entry) = self.volumes.get_mut(&ch) else {
-                    continue;
-                };
-                let space = if now.duration_since(entry.0) < VOL_MIN_INTERVAL {
-                    entry.1
-                } else {
-                    let s = read_volume_space(ch);
-                    *entry = (now, s);
-                    s
-                };
-                if let Some(s) = space {
-                    let val = match key {
-                        "used_pct" => s.used_pct,
-                        "used_gb" => s.used_gb,
-                        "free_gb" => s.free_gb,
-                        _ => continue,
-                    };
-                    out.insert(id.clone(), val);
-                }
-                continue;
-            }
             let Some((n, key)) = id.strip_prefix("storage.").and_then(|r| r.split_once('.')) else {
                 continue;
             };
@@ -664,25 +528,6 @@ mod tests {
         set_ata_attr(&mut page, 1, 190, 200);
         finish_ata_checksum(&mut page);
         assert_eq!(parse_ata_smart(&page), None);
-    }
-
-    #[test]
-    fn volume_space_calc() {
-        assert_eq!(calc_volume_space(0, 0), None);
-        assert_eq!(calc_volume_space(0, 100), None);
-
-        let total = 1000 * (GIB as u64);
-        let free = 250 * (GIB as u64);
-        let s = calc_volume_space(total, free).unwrap();
-        assert!((s.total_gb - 1000.0).abs() < 1e-6);
-        assert!((s.free_gb - 250.0).abs() < 1e-6);
-        assert!((s.used_gb - 750.0).abs() < 1e-6);
-        assert!((s.used_pct - 75.0).abs() < 1e-6);
-
-        // free > total saturates used_bytes and used_pct to 0.
-        let s = calc_volume_space(total, total + 4096).unwrap();
-        assert_eq!(s.used_gb, 0.0);
-        assert_eq!(s.used_pct, 0.0);
     }
 }
 
