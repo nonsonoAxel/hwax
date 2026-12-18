@@ -33,7 +33,8 @@ use tray::{Level, TrayState};
 
 const ROW_H: f32 = 26.0;
 const TOOL_H: f32 = 30.0;
-const SEARCH_W: f32 = 220.0;
+const SEARCH_MIN_W: f32 = 180.0;
+const SEARCH_MAX_W: f32 = 260.0;
 const GROUP_H: f32 = 32.0;
 const SERIES_MIN: usize = 4;
 const MAX_QUERY_CHARS: usize = 64;
@@ -169,8 +170,7 @@ struct App {
     index: HashMap<SensorId, usize>,
     groups: Vec<Group>,
     collapsed: HashSet<String>,
-    /// Width of the right-hand toolbar controls in the previous frame (pills wrap before them).
-    tool_right: f32,
+    /// Width of the category pills in the previous frame (search box wraps below them when tight).
     pills_w: f32,
     open_series: HashSet<String>,
     query: String,
@@ -237,7 +237,6 @@ impl App {
             index: HashMap::new(),
             groups: Vec::new(),
             collapsed,
-            tool_right: 340.0,
             pills_w: 0.0,
             open_series: HashSet::new(),
             query: String::new(),
@@ -1090,8 +1089,21 @@ impl App {
         }
     }
 
+    fn search_box(&mut self, ui: &mut Ui, width: f32) {
+        let edit = egui::TextEdit::singleline(&mut self.query)
+            .hint_text(tr().search_hint)
+            .desired_width(width)
+            .char_limit(MAX_QUERY_CHARS)
+            .margin(Margin { left: 28, right: 8, top: 5, bottom: 5 });
+        let r = ui.add(edit);
+        theme::search_icon(
+            ui,
+            r.rect.left_center() + vec2(14.0, -1.5),
+            if r.has_focus() { pal().text } else { pal().text_faint },
+        );
+    }
+
     fn toolbar(&mut self, ui: &mut Ui) {
-        let t = tr();
         let q = self.query.trim().to_lowercase();
         let counts: Vec<usize> = Pill::ALL
             .iter()
@@ -1107,81 +1119,25 @@ impl App {
             })
             .collect();
         let avail = ui.available_width();
-        // One row when everything fits (decided from last frame's widths), else search + controls, then pills.
-        let one_row = SEARCH_W + self.pills_w + self.tool_right + 24.0 <= avail;
-        ui.allocate_ui_with_layout(vec2(avail, TOOL_H), Layout::left_to_right(Align::Center), |ui| {
-            ui.set_height(TOOL_H);
-            let sw = if one_row { SEARCH_W } else { (avail - self.tool_right - 16.0).clamp(140.0, 420.0) };
-            let edit = egui::TextEdit::singleline(&mut self.query)
-                .hint_text(t.search_hint)
-                .desired_width(sw)
-                .char_limit(MAX_QUERY_CHARS)
-                .margin(Margin { left: 28, right: 8, top: 5, bottom: 5 });
-            let r = ui.add(edit);
-            theme::search_icon(
-                ui,
-                r.rect.left_center() + vec2(14.0, -1.5),
-                if r.has_focus() { pal().text } else { pal().text_faint },
-            );
-            if one_row {
-                ui.add_space(6.0);
+        let one_row = self.pills_w + SEARCH_MIN_W + 16.0 <= avail;
+        if one_row {
+            ui.allocate_ui_with_layout(vec2(avail, TOOL_H), Layout::left_to_right(Align::Center), |ui| {
+                ui.set_height(TOOL_H);
                 self.pills_w = self.pills(ui, &counts);
-            }
-            self.tool_right = ui
-                .with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if theme::gear_button(ui, self.settings_open).on_hover_text(t.settings).clicked() {
-                        self.settings_open = !self.settings_open;
-                    }
-                    if theme::widget_button(ui, self.compact).on_hover_text(t.widget_tip).clicked() {
-                        self.compact = !self.compact;
-                        self.settings_open = false;
-                    }
-                    let now = Instant::now();
-                    let can_refresh = self.can_refresh(now);
-                    let r_tip = if can_refresh { t.refresh_tip } else { t.refresh_busy };
-                    if theme::refresh_button(ui, can_refresh).on_hover_text(r_tip).clicked() {
-                        self.request_refresh(now);
-                    }
-                    let n_hidden = self.prefs.hidden.len();
-                    let h_tip = match (self.show_hidden, n_hidden > 0) {
-                        (true, true) => (t.hide_hidden_n)(n_hidden),
-                        (true, false) => t.hide_hidden.into(),
-                        (false, true) => (t.show_hidden_n)(n_hidden),
-                        (false, false) => t.show_hidden.into(),
-                    };
-                    if theme::hidden_button(ui, self.show_hidden, n_hidden).on_hover_text(h_tip).clicked() {
-                        self.show_hidden = !self.show_hidden;
-                    }
-                    let rec_label = match &self.rec {
-                        Some(r) => RichText::new(format!("{}  {}", t.rec_stop, hms(r.since.elapsed().as_secs())))
-                            .color(pal().bad),
-                        None => RichText::new(t.rec_start),
-                    };
-                    let can_rec = self.rec.is_some() || (self.list_ok && !self.sensors.is_empty());
-                    if ui.add_enabled(can_rec, egui::Button::new(rec_label)).on_hover_text(t.rec_tip).clicked() {
-                        self.toggle_recording();
-                    }
-                    if let Some(p) = self.last_csv.as_ref().filter(|_| self.rec.is_none()) {
-                        if ui.button(t.open_folder).on_hover_text(p.display().to_string()).clicked() {
-                            update::exec("explorer.exe", Some(&format!("/select,\"{}\"", p.display())));
-                        }
-                    }
-                    if ui.button(t.reset).on_hover_text(t.reset_tip).clicked() {
-                        self.sensors.iter_mut().for_each(|s| s.stats.reset());
-                    }
-                    ui.add_space(4.0);
-                    if theme::switch(ui, &mut self.sparkline, "Sparkline").changed() && !self.sparkline {
-                        self.history = HashMap::new();
-                    }
-                    ui.min_rect().width()
-                })
-                .inner;
-        });
-        if !one_row {
-            ui.add_space(6.0);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let sw = (ui.available_width() - 8.0).clamp(SEARCH_MIN_W, SEARCH_MAX_W);
+                    self.search_box(ui, sw);
+                });
+            });
+        } else {
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.y = 6.0;
                 self.pills_w = self.pills(ui, &counts);
+            });
+            ui.add_space(6.0);
+            ui.allocate_ui_with_layout(vec2(avail, TOOL_H), Layout::left_to_right(Align::Center), |ui| {
+                ui.set_height(TOOL_H);
+                self.search_box(ui, avail.clamp(140.0, 420.0));
             });
         }
     }
@@ -1459,42 +1415,101 @@ impl App {
 
     fn status_bar(&mut self, ui: &mut Ui) {
         let t = tr();
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 6.0;
-            let small = |t: String| RichText::new(t).size(12.0).color(pal().text_dim);
-            match &self.conn {
-                Conn::Connecting => {
-                    theme::dot(ui, pal().text_faint);
-                    ui.label(small(t.connecting.into()));
-                }
-                Conn::Connected => {
-                    theme::dot(ui, pal().ok);
-                    ui.label(small(t.connected.into())).on_hover_text(net::ws_url());
-                }
-                Conn::Retry { at, error } => {
-                    let secs = at.saturating_duration_since(Instant::now()).as_secs_f32().ceil();
-                    theme::dot(ui, pal().bad);
-                    ui.label(small((t.retry)(secs as u64))).on_hover_text(error);
-                }
+        let avail = ui.available_width();
+        let top = ui.max_rect().top() - 6.0;
+        let x0 = ui.max_rect().left() - 12.0;
+        let x1 = ui.max_rect().right() + 12.0;
+        ui.painter().hline(x0..=x1, top + 0.5, egui::Stroke::new(1.0, pal().line));
+        ui.allocate_ui_with_layout(vec2(avail, TOOL_H), Layout::right_to_left(Align::Center), |ui| {
+            if theme::gear_button(ui, self.settings_open).on_hover_text(t.settings).clicked() {
+                self.settings_open = !self.settings_open;
             }
-            if let Some(v) = &self.version {
-                ui.label(small(format!("· daemon v{v}")));
+            if theme::widget_button(ui, self.compact).on_hover_text(t.widget_tip).clicked() {
+                self.compact = !self.compact;
+                self.settings_open = false;
             }
-            let subscribed = self.sent.as_ref().map_or(0, Vec::len);
-            ui.label(small((t.sensors_read)(self.sensors.len(), subscribed))).on_hover_text(t.read_tip);
+            let now = Instant::now();
+            let can_refresh = self.can_refresh(now);
+            let r_tip = if can_refresh { t.refresh_tip } else { t.refresh_busy };
+            if theme::refresh_button(ui, can_refresh).on_hover_text(r_tip).clicked() {
+                self.request_refresh(now);
+            }
             let n_hidden = self.prefs.hidden.len();
-            if n_hidden > 0 {
-                let col = if self.show_hidden { accent(Some(SensorCategory::Cpu)) } else { pal().text_faint };
-                let resp = ui
-                    .add(egui::Label::new(RichText::new((t.hidden_count)(n_hidden)).size(12.0).color(col)).sense(Sense::click()))
-                    .on_hover_text(t.show_hidden);
-                if resp.clicked() {
-                    self.show_hidden = !self.show_hidden;
+            let h_tip = match (self.show_hidden, n_hidden > 0) {
+                (true, true) => (t.hide_hidden_n)(n_hidden),
+                (true, false) => t.hide_hidden.into(),
+                (false, true) => (t.show_hidden_n)(n_hidden),
+                (false, false) => t.show_hidden.into(),
+            };
+            if theme::hidden_button(ui, self.show_hidden, n_hidden).on_hover_text(h_tip).clicked() {
+                self.show_hidden = !self.show_hidden;
+            }
+            let rec_label = match &self.rec {
+                Some(r) => RichText::new(format!("{}  {}", t.rec_stop, hms(r.since.elapsed().as_secs())))
+                    .color(pal().bad),
+                None => RichText::new(t.rec_start),
+            };
+            let can_rec = self.rec.is_some() || (self.list_ok && !self.sensors.is_empty());
+            if ui.add_enabled(can_rec, egui::Button::new(rec_label)).on_hover_text(t.rec_tip).clicked() {
+                self.toggle_recording();
+            }
+            if let Some(p) = self.last_csv.as_ref().filter(|_| self.rec.is_none()) {
+                if ui.button(t.open_folder).on_hover_text(p.display().to_string()).clicked() {
+                    update::exec("explorer.exe", Some(&format!("/select,\"{}\"", p.display())));
                 }
             }
-            if let Some(e) = &self.last_error {
-                ui.label(RichText::new(e).size(12.0).color(pal().bad));
+            if ui.button(t.reset).on_hover_text(t.reset_tip).clicked() {
+                self.sensors.iter_mut().for_each(|s| s.stats.reset());
             }
+            ui.add_space(4.0);
+            if theme::switch(ui, &mut self.sparkline, "Sparkline").changed() && !self.sparkline {
+                self.history = HashMap::new();
+            }
+            ui.add_space(8.0);
+            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                let small = |t: String| RichText::new(t).size(12.0).color(pal().text_dim);
+                match &self.conn {
+                    Conn::Connecting => {
+                        theme::dot(ui, pal().text_faint);
+                        ui.label(small(t.connecting.into()));
+                    }
+                    Conn::Connected => {
+                        theme::dot(ui, pal().ok);
+                        ui.label(small(t.connected.into())).on_hover_text(net::ws_url());
+                    }
+                    Conn::Retry { at, error } => {
+                        let secs = at.saturating_duration_since(Instant::now()).as_secs_f32().ceil();
+                        theme::dot(ui, pal().bad);
+                        ui.label(small((t.retry)(secs as u64))).on_hover_text(error);
+                    }
+                }
+                if avail >= 820.0 {
+                    if let Some(v) = &self.version {
+                        ui.label(small(format!("· daemon v{v}")));
+                    }
+                }
+                if avail >= 700.0 {
+                    let subscribed = self.sent.as_ref().map_or(0, Vec::len);
+                    ui.label(small((t.sensors_read)(self.sensors.len(), subscribed))).on_hover_text(t.read_tip);
+                }
+                if n_hidden > 0 {
+                    let col = if self.show_hidden { accent(Some(SensorCategory::Cpu)) } else { pal().text_faint };
+                    let resp = ui
+                        .add(
+                            egui::Label::new(RichText::new((t.hidden_count)(n_hidden)).size(12.0).color(col))
+                                .sense(Sense::click()),
+                        )
+                        .on_hover_text(t.show_hidden);
+                    if resp.clicked() {
+                        self.show_hidden = !self.show_hidden;
+                    }
+                }
+                if let Some(e) = &self.last_error {
+                    ui.add(egui::Label::new(RichText::new(e).size(12.0).color(pal().bad)).truncate())
+                        .on_hover_text(e);
+                }
+            });
         });
     }
 
@@ -3073,11 +3088,11 @@ impl shell::App for App {
             self.banner(ui);
             self.update_banner(ui);
             egui::Frame::new()
-                .inner_margin(Margin { left: 12, right: 12, top: 10, bottom: 10 })
+                .inner_margin(Margin { left: 12, right: 12, top: 8, bottom: 8 })
                 .show(ui, |ui| self.toolbar(ui));
         });
         egui::Panel::bottom("status")
-            .frame(egui::Frame::new().fill(pal().bg).inner_margin(Margin::symmetric(12, 5)))
+            .frame(egui::Frame::new().fill(pal().bg).inner_margin(Margin::symmetric(12, 6)))
             .show(ui, |ui| self.status_bar(ui));
         if !self.chart_sensors.is_empty() {
             egui::Panel::bottom("chart")
@@ -3196,10 +3211,11 @@ mod tests {
         assert_eq!(app.visible.len(), 3);
 
         // Settings modal: gear opens it, switches send SettingsSet with the daemon's value flipped.
+        SCREEN.set(vec2(980.0, 680.0));
         app.conn = Conn::Connected;
         app.daemon = Some(DaemonSettings { external_access: true, pawnio_enabled: true });
         frame(&ctx, &mut app, vec![]);
-        let open = (14..36).step_by(4).any(|y| {
+        let open = (642..676).step_by(4).any(|y| {
             click(&ctx, &mut app, Pos2::new(954.0, y as f32), PointerButton::Primary);
             app.settings_open
         });
@@ -3246,6 +3262,7 @@ mod tests {
     fn table_rows_take_clicks_and_context_menu() {
         let ctx = egui::Context::default();
         theme::install(&ctx);
+        SCREEN.set(vec2(980.0, 680.0));
         let mut app = App::new(std::sync::Arc::new(|| {}));
         app.prefs = Prefs::default();
         app.collapsed.clear();
@@ -3261,7 +3278,7 @@ mod tests {
         };
         app.set_sensors(["a", "b", "#0", "#1", "#2", "#3"].map(d).to_vec());
         frame(&ctx, &mut app, vec![]);
-        let y = (90..300).step_by(4).map(|y| y as f32).find(|&y| {
+        let y = (56..300).step_by(4).map(|y| y as f32).find(|&y| {
             click(&ctx, &mut app, Pos2::new(150.0, y), PointerButton::Primary);
             !app.collapsed.is_empty()
         });
@@ -3320,6 +3337,7 @@ mod tests {
     fn compact_widget_toggle_restore_and_subscription() {
         let ctx = egui::Context::default();
         theme::install(&ctx);
+        SCREEN.set(vec2(980.0, 680.0));
         let mut app = App::new(std::sync::Arc::new(|| {}));
         let (tx, sent) = std::sync::mpsc::channel();
         (app.tx, app.rx, app.prefs, app.labels) =
@@ -3331,8 +3349,8 @@ mod tests {
         ]);
         app.conn = Conn::Connected;
         frame(&ctx, &mut app, vec![]);
-        // Toolbar widget button (left of gear at x=954 in 980px viewport)
-        let entered = (14..36).step_by(4).any(|y| {
+        // Bottom status bar widget button (left of gear at x=954 in 980px viewport)
+        let entered = (642..676).step_by(4).any(|y| {
             click(&ctx, &mut app, Pos2::new(918.0, y as f32), PointerButton::Primary);
             app.compact
         });
@@ -3588,8 +3606,8 @@ mod tests {
         app.compute_view();
         assert_eq!(app.visible.len(), 1);
         frame(&ctx, &mut app, vec![]);
-        // Toolbar right-to-left (980px viewport): gear (~954), widget (~918), refresh (~882), hidden (~846).
-        let pos = (14..36).step_by(4).find_map(|y| {
+        // Bottom status bar right-to-left (980px viewport): gear (~954), widget (~918), refresh (~882), hidden (~846).
+        let pos = (642..676).step_by(4).find_map(|y| {
             let p = Pos2::new(846.0, y as f32);
             click(&ctx, &mut app, p, PointerButton::Primary);
             app.show_hidden.then_some(p)

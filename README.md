@@ -2,7 +2,7 @@
 
 # HWAX
 
-Ultra-light hardware monitor for Windows 10/11 x64 (hardware from 2016 on): a background service that reads CPU, GPU, RAM, storage, network and motherboard sensors and serves them over a local WebSocket to a minimal desktop UI and an Elgato Stream Deck plugin.
+Ultra-light hardware monitor for Windows 10/11 x64 (hardware from 2016 on): a background service that reads CPU, GPU, RAM, storage, network, motherboard and battery sensors and serves them over a local WebSocket to a minimal desktop UI and an Elgato Stream Deck plugin.
 
 - **Light:** the service uses ~6–8 MB private memory and polls a sensor only while some client is subscribed to it.
 - **Local only:** everything talks over `ws://127.0.0.1:17321/ws`; browser pages from other origins are refused.
@@ -12,9 +12,9 @@ Ultra-light hardware monitor for Windows 10/11 x64 (hardware from 2016 on): a ba
 
 | Source | Sensors |
 |---|---|
-| Windows (user mode) | CPU load per thread, clocks, RAM, GPU (D3DKMT; NVIDIA board power, memory junction and hot spot temperature via NVAPI where the GPU exposes them), storage temperature and throughput, NVMe health (life remaining, available spare, data written), SATA SMART (power-on hours, reallocated, pending and uncorrectable sectors; service only), network |
-| PawnIO, AMD Zen 2–5 | Tctl/Tdie, CCD temperatures, package power, per-core effective clock and power |
-| PawnIO, Intel | Package temperature and power, per-core clock and temperature (untested) |
+| Windows (user mode) | CPU load per thread, clocks, RAM (including virtual commit usage), GPU (D3DKMT; NVIDIA NVAPI, AMD ADLX and Intel IGCL for board power, hot spot/VRAM temperature, fan speed and NVIDIA/Intel throttling where exposed), storage temperature (with SATA SMART fallback), throughput and activity %, extended NVMe health (`crit_warn`, life remaining, available spare, data written, power-on hours, unsafe shutdowns, media errors), SATA SMART (power-on hours, reallocated, pending and uncorrectable sectors; service only), network rates and session totals, laptop battery (charge, health, power, voltage, remaining runtime) |
+| PawnIO, AMD Zen 2–5 | Tctl/Tdie, CCD temperatures, package power, per-core effective clock and power, thermal throttling |
+| PawnIO, Intel | Package temperature and power, per-core clock and temperature, thermal/power throttling (untested) |
 | PawnIO, Super I/O | Nuvoton NCT6687D (MSI boards): fans, voltages, board temperatures. Nuvoton NCT6791D–NCT6799D and ITE IT86xx/IT87xx (register maps from LibreHardwareMonitor / Linux hwmon, untested on hardware): fans, temperatures, chip-internal voltages; other inputs as raw "Voltage #N" |
 | PawnIO, AMD FCH SMBus | DDR5 module temperatures (SPD5118 hub sensor), strictly read-only |
 
@@ -70,14 +70,17 @@ From the UI (gear icon):
 - **PawnIO driver:** on/off.
 - **Close to tray:** the window close button hides HWAX in the notification area.
 - **Start with Windows:** opens HWAX hidden in the notification area when you sign in (the installer offers the same option).
-- **Alert notifications:** right-click a sensor → "Avvisami sopra…" to get a Windows notification when it goes above a value (re-armed after it drops 3 % below, at most one every 5 minutes).
-- **Recording:** "Registra" in the toolbar writes every sensor once per update to `Documents\HWAX\hwax-<date>-<time>.csv` (separator and decimal mark follow the Windows regional settings, so Excel opens it directly), also while the window is hidden.
+- **Alert notifications:** right-click a sensor to set separate warning and critical thresholds ("Avvisami sopra…" / "Soglia critica…") with Windows notifications (re-armed after dropping 3 % below, at most one every 5 minutes).
+- **Favorites, hidden sensors & custom order:** star sensors into the Favorites filter, hide unused sensors (toggle visibility anytime from the eye button in the bottom bar), and reorder groups or top-level sensors with animated drag-and-drop or the context menu (`Move up` / `Move down` / reset).
+- **Compact layout & multi-sensor chart:** category pills and search sit on one row at the top; controls (`Sparkline`, `Reset`, `Registra`, hidden toggle, `F5` hardware refresh, mini widget, settings) sit on the right of the bottom status bar. Right-click up to 4 sensors to open the live bottom chart panel with stats and threshold lines.
+- **Refresh interval:** configurable polling interval (`250 ms`–`2 s`) from Settings.
+- **Recording:** "Registra" writes every sensor once per update to `Documents\HWAX\hwax-<date>-<time>.csv` (separator and decimal mark follow the Windows regional settings, so Excel opens it directly), also while the window is hidden.
 - **Value in the tray icon:** show a live number (default: CPU temperature) instead of the logo.
 - **Min / Max / Avg:** every sensor keeps its minimum, maximum and average since HWAX started; "Reset" clears them. Hidden in narrow windows.
 - **Total power (estimated):** CPU package power plus GPU board power, usable in the tray icon and recordings.
-- **Mini widget:** the toolbar or tray button turns the window into a small always-on-top panel with up to 6 sensors (right-click a sensor → "Show in widget"); drag it anywhere, double-click or × to go back.
+- **Mini widget:** the widget or tray button turns the window into an always-on-top panel with up to 6 sensors (badged in the main table); supports colored row icons, vertical/horizontal layout toggle and configurable opacity. Drag it anywhere, double-click or × to go back.
 - **Record gaming sessions automatically** (off by default): starts a recording when GPU load stays at 70 % or more for 60 s, stops it after 120 s below 30 %. Manual recordings are never stopped.
-- **Diagnostics → Export log:** bundles the service and UI logs into `Documents\HWAX\hwax-log-<date>-<time>.txt` and shows it in Explorer, ready to attach to a bug report.
+- **Diagnostics:** "Export log" bundles the service and UI logs into `Documents\HWAX\hwax-log-<date>-<time>.txt` and shows it in Explorer. Optional "Show technical IDs in tooltips" reveals internal sensor IDs (e.g. `gpu.0.load.core`) alongside localized sensor descriptions.
 - **Check for updates:** once a day the UI asks GitHub (`api.github.com`) for the latest release; nothing else is sent. This is the only network request HWAX makes. "Installa" downloads the installer from the GitHub release, checks its SHA-256 against the digest GitHub publishes and runs it (UAC prompt), then HWAX reopens.
 
 ## License
