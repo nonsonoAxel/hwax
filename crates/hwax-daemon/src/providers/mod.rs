@@ -1,3 +1,4 @@
+mod battery;
 mod cpu;
 mod dimm;
 #[cfg(not(feature = "nvml"))]
@@ -41,6 +42,7 @@ pub fn all(pawnio_enabled: bool) -> Vec<Box<dyn HardwareProvider>> {
         Box::<gpu::GpuKmt>::default(),
         Box::<storage::Storage>::default(),
         Box::<network::Network>::default(),
+        Box::<battery::Battery>::default(),
     ];
     if pawnio_enabled {
         v.splice(1..1, PAWNIO_PROVIDERS.iter().filter_map(|n| pawnio(n)));
