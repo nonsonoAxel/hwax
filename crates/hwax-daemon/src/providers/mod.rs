@@ -1,7 +1,11 @@
+#[cfg(not(feature = "nvml"))]
+mod adlx;
 mod cpu;
 mod dimm;
 #[cfg(not(feature = "nvml"))]
 mod gpu;
+#[cfg(not(feature = "nvml"))]
+mod igcl;
 mod memory;
 mod network;
 #[cfg(feature = "nvml")]

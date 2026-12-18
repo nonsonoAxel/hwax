@@ -33,6 +33,13 @@ const THERMAL_VER: u32 = (2 << 16) | (THERMAL_BUF_SIZE as u32);
 const THERMAL_TEMPS_OFF: usize = 4 + 4 + 8 * 4;
 const THERMAL_TEMP_COUNT: usize = 32;
 
+/// NV_GPU_PERF_STATUS_V1: version (u32 @0), flags (u32 @4), timer (u64 @8), limits (u32 @16).
+const PERF_STATUS_SIZE: usize = 0x550;
+const PERF_STATUS_VER: u32 = (1 << 16) | (PERF_STATUS_SIZE as u32);
+const PERF_LIMITS_OFF: usize = 16;
+const PERF_LIMIT_POWER: u32 = 0x01;
+const PERF_LIMIT_THERMAL: u32 = 0x02;
+
 /// Byte buffer with the alignment of the NVAPI structs it stands for (they hold u32/i32 fields).
 #[repr(C, align(8))]
 struct Aligned<const N: usize>([u8; N]);
@@ -76,6 +83,11 @@ fn thermal_indices(arch_id: Option<u32>) -> (Option<usize>, Option<usize>) {
     }
 }
 
+fn parse_perf_limits(buf: &[u8]) -> Option<(bool, bool)> {
+    let limits = u32::from_le_bytes(buf.get(PERF_LIMITS_OFF..PERF_LIMITS_OFF + 4)?.try_into().ok()?);
+    Some(((limits & PERF_LIMIT_THERMAL) != 0, (limits & PERF_LIMIT_POWER) != 0))
+}
+
 struct PowerPart {
     meas: BufFn,
     mode: usize,
@@ -91,6 +103,11 @@ struct ThermalPart {
     buf: Aligned<THERMAL_BUF_SIZE>,
 }
 
+struct ThrottlePart {
+    get: BufFn,
+    buf: Aligned<PERF_STATUS_SIZE>,
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 pub struct GpuThermals {
     pub hotspot: Option<f64>,
@@ -102,6 +119,7 @@ pub struct NvGpu {
     pub bus: u32,
     power: Option<PowerPart>,
     thermals: Option<ThermalPart>,
+    throttle: Option<ThrottlePart>,
 }
 
 // SAFETY: the GPU handle is an opaque NVAPI token, used from one thread at a time.
@@ -140,6 +158,8 @@ impl NvGpu {
             let thermal_fn = (!thermal_p.is_null()).then(|| std::mem::transmute::<*const c_void, BufFn>(thermal_p));
             let arch_p = q(0xD826_5D24);
             let arch_fn = (!arch_p.is_null()).then(|| std::mem::transmute::<*const c_void, BufFn>(arch_p));
+            let throttle_p = q(0x3D35_8A0C);
+            let throttle_fn = (!throttle_p.is_null()).then(|| std::mem::transmute::<*const c_void, BufFn>(throttle_p));
 
             let (mut gpus, mut n) = ([std::ptr::null_mut(); 64], 0u32);
             if enumg(&mut gpus, &mut n) != 0 {
@@ -153,7 +173,9 @@ impl NvGpu {
                     let power = power_fns.and_then(|(info, meas)| Self::probe_power(g, info, meas));
                     let arch = arch_fn.and_then(|f| Self::query_arch(g, f));
                     let thermals = thermal_fn.and_then(|f| Self::probe_thermals(g, f, arch));
-                    (power.is_some() || thermals.is_some()).then_some(NvGpu { gpu: g, bus: b, power, thermals })
+                    let throttle = throttle_fn.and_then(|f| Self::probe_throttle(g, f));
+                    (power.is_some() || thermals.is_some() || throttle.is_some())
+                        .then_some(NvGpu { gpu: g, bus: b, power, thermals, throttle })
                 })
                 .collect()
         }
@@ -225,6 +247,12 @@ impl NvGpu {
         (part.hotspot_idx.is_some() || part.memory_idx.is_some()).then_some(part)
     }
 
+    unsafe fn probe_throttle(gpu: *mut c_void, get: BufFn) -> Option<ThrottlePart> {
+        let mut part = ThrottlePart { get, buf: Aligned([0u8; PERF_STATUS_SIZE]) };
+        part.read(gpu)?;
+        Some(part)
+    }
+
     pub fn power_limit_w(&self) -> Option<f64> {
         self.power.as_ref().map(|p| p.limit_w)
     }
@@ -237,6 +265,10 @@ impl NvGpu {
         self.thermals.as_ref().is_some_and(|t| t.memory_idx.is_some())
     }
 
+    pub fn has_throttle(&self) -> bool {
+        self.throttle.is_some()
+    }
+
     /// Board power in watts.
     pub fn read_power(&mut self) -> Option<f64> {
         self.power.as_mut()?.read_raw(self.gpu).map(|(_, mw)| f64::from(mw) / 1000.0).filter(|w| *w > 0.0)
@@ -245,6 +277,11 @@ impl NvGpu {
     /// Hot spot and memory junction temperatures in °C.
     pub fn read_thermals(&mut self) -> Option<GpuThermals> {
         self.thermals.as_mut()?.read(self.gpu)
+    }
+
+    /// Current throttling flags: `(thermal, power)`.
+    pub fn read_throttle(&mut self) -> Option<(bool, bool)> {
+        self.throttle.as_mut()?.read(self.gpu)
     }
 }
 
@@ -280,6 +317,18 @@ impl ThermalPart {
     }
 }
 
+impl ThrottlePart {
+    fn read(&mut self, gpu: *mut c_void) -> Option<(bool, bool)> {
+        self.buf.fill(0);
+        self.buf[..4].copy_from_slice(&PERF_STATUS_VER.to_le_bytes());
+        // SAFETY: self.buf is 0x550 bytes (8-byte aligned), matching NV_GPU_PERF_STATUS_V1.
+        if unsafe { (self.get)(gpu, self.buf.as_mut_ptr()) } != 0 {
+            return None;
+        }
+        parse_perf_limits(&self.buf[..])
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -304,6 +353,32 @@ mod tests {
         assert_eq!(thermal_indices(Some(ARCH_ADA)), (Some(1), Some(7)));
         assert_eq!(thermal_indices(Some(0x170)), (Some(1), Some(9)));
         assert_eq!(thermal_indices(None), (Some(1), Some(9)));
+    }
+
+    #[test]
+    fn perf_limits_decoding() {
+        let mut buf = [0u8; PERF_STATUS_SIZE];
+        assert_eq!(parse_perf_limits(&buf), Some((false, false)));
+        buf[PERF_LIMITS_OFF..PERF_LIMITS_OFF + 4].copy_from_slice(&0x01u32.to_le_bytes());
+        assert_eq!(parse_perf_limits(&buf), Some((false, true)));
+        buf[PERF_LIMITS_OFF..PERF_LIMITS_OFF + 4].copy_from_slice(&0x02u32.to_le_bytes());
+        assert_eq!(parse_perf_limits(&buf), Some((true, false)));
+        buf[PERF_LIMITS_OFF..PERF_LIMITS_OFF + 4].copy_from_slice(&0x03u32.to_le_bytes());
+        assert_eq!(parse_perf_limits(&buf), Some((true, true)));
+        buf[PERF_LIMITS_OFF..PERF_LIMITS_OFF + 4].copy_from_slice(&0xFCu32.to_le_bytes());
+        assert_eq!(parse_perf_limits(&buf), Some((false, false)));
+        assert_eq!(parse_perf_limits(&buf[..PERF_LIMITS_OFF + 3]), None);
+    }
+
+    #[test]
+    #[ignore = "needs an NVIDIA GPU; prints throttling status"]
+    fn throttle_dump() {
+        let mut g = NvGpu::probe();
+        println!("gpus {}", g.len());
+        for p in &mut g {
+            let (bus, has, throttle) = (p.bus, p.has_throttle(), p.read_throttle());
+            println!("bus {bus} has_throttle {has} throttle {throttle:?}");
+        }
     }
 
     #[test]
