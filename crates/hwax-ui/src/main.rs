@@ -2191,7 +2191,8 @@ impl App {
                         let wkey = format!("{ALERT_WARN_PREFIX}{}", s.d.id);
                         let ckey = format!("{ALERT_CRIT_PREFIX}{}", s.d.id);
                         let label = labels.get(&skey);
-                        let display = label.map_or_else(|| tx.sensor_name(&s.d.id, &s.d.name), Cow::Borrowed);
+                        let default_name = tx.sensor_name(&s.d.id, &s.d.name);
+                        let display = label.map_or_else(|| default_name.clone(), Cow::Borrowed);
                         let thr = alerts.get(&s.d.id).copied();
                         let is_fav = favorites.contains(&s.d.id);
                         let is_hidden = hidden.contains(&s.d.id);
@@ -2342,7 +2343,7 @@ impl App {
                                         ui,
                                         &skey,
                                         display.as_ref(),
-                                        display.as_ref(),
+                                        default_name.as_ref(),
                                         label.is_some(),
                                         Some(SensorMenu {
                                             wkey: &wkey,
