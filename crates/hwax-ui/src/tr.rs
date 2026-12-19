@@ -1,5 +1,6 @@
 //! UI translations: `Tr` holds every user-visible string, `IT`/`EN` are its two instances, `tr()` the active one.
 //! The active language is process-wide (worker threads format their errors with it too); `set` resolves `Lang::Auto` once.
+use std::borrow::Cow;
 use std::sync::atomic::{AtomicBool, Ordering};
 use windows_sys::Win32::Globalization::GetUserDefaultUILanguage;
 
@@ -161,7 +162,8 @@ pub struct Tr {
     pub autostart_failed: fn(&str) -> String,
     pub alert_warn_chip: fn(&str, &str) -> String,
     pub alert_crit_chip: fn(&str, &str) -> String,
-    pub alert_tip: &'static str,
+    pub alert_warn_tip: &'static str,
+    pub alert_crit_tip: &'static str,
     pub alert_warn_hint: fn(&str) -> String,
     pub alert_crit_hint: fn(&str) -> String,
     pub balloon_body: fn(&str, &str, &str) -> String,
@@ -267,6 +269,165 @@ impl Tr {
 
     pub fn reason(&self, r: &str) -> String {
         REASON_KEYS.iter().position(|k| r.starts_with(k)).map_or_else(|| r.to_owned(), |i| self.reasons[i].to_owned())
+    }
+
+    /// Localized sensor display name. In English (or for unknown names / electrical rails) returns `raw` zero-alloc.
+    pub fn sensor_name<'a>(&self, _id: &str, raw: &'a str) -> Cow<'a, str> {
+        if std::ptr::eq(self, &EN) {
+            return Cow::Borrowed(raw);
+        }
+        let is_digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+        let static_it = match raw {
+            // CPU
+            "CPU Total Load" => Some("Carico totale CPU"),
+            "CPU Base Clock" => Some("Frequenza base CPU"),
+            "CPU Effective Clock" => Some("Frequenza effettiva CPU"),
+            "CPU Temperature (Tctl/Tdie)" => Some("Temperatura CPU (Tctl/Tdie)"),
+            "CPU Package Temperature" => Some("Temperatura package CPU"),
+            "CPU Package Power" => Some("Potenza package CPU"),
+            "CPU Thermal Throttling" => Some("Throttling termico CPU"),
+            "CPU Power Throttling" => Some("Throttling potenza CPU"),
+            // GPU
+            "GPU Core Temperature" => Some("Temperatura core GPU"),
+            "GPU Hot Spot Temperature" => Some("Temperatura Hot Spot GPU"),
+            "GPU Memory Junction Temperature" => Some("Temperatura memoria GPU"),
+            "GPU Core Load" => Some("Carico core GPU"),
+            "GPU Memory Controller Load" => Some("Carico controller memoria GPU"),
+            "VRAM Used" => Some("VRAM utilizzata"),
+            "VRAM Total" => Some("VRAM totale"),
+            "GPU Core Clock" => Some("Frequenza core GPU"),
+            "GPU Memory Clock" => Some("Frequenza memoria GPU"),
+            "GPU Power" => Some("Potenza GPU"),
+            "GPU Power (% TDP)" => Some("Potenza GPU (% TDP)"),
+            "GPU Fan Speed" => Some("Velocità ventola GPU"),
+            "GPU Thermal Throttling" => Some("Throttling termico GPU"),
+            "GPU Power Throttling" => Some("Throttling potenza GPU"),
+            // RAM/DIMM
+            "Memory Load" => Some("Utilizzo memoria"),
+            "Memory Used" => Some("Memoria utilizzata"),
+            "Memory Available" => Some("Memoria disponibile"),
+            "Memory Total" => Some("Memoria totale"),
+            "Memory Commit Load" => Some("Utilizzo memoria virtuale"),
+            "Memory Committed" => Some("Memoria virtuale impegnata"),
+            // Storage
+            "Drive Temperature" => Some("Temperatura disco"),
+            "Read Rate" => Some("Velocità lettura"),
+            "Write Rate" => Some("Velocità scrittura"),
+            "Disk Activity" => Some("Attività disco"),
+            "Critical Warning" => Some("Avviso critico SMART"),
+            "Available Spare" => Some("Blocchi di riserva"),
+            "Life Remaining" => Some("Vita residua SSD"),
+            "Data Written" => Some("Dati scritti"),
+            "Power-On Hours" => Some("Ore di accensione"),
+            "Unsafe Shutdowns" => Some("Spegnimenti improvvisi"),
+            "Media Errors" => Some("Errori supporto"),
+            "Reallocated Sectors" => Some("Settori riallocati"),
+            "Pending Sectors" => Some("Settori pendenti"),
+            "Uncorrectable Sectors" => Some("Settori non correggibili"),
+            // Network
+            "Download" => Some("Download"),
+            "Upload" => Some("Upload"),
+            "Session Downloaded" => Some("Scaricati (sessione)"),
+            "Session Uploaded" => Some("Caricati (sessione)"),
+            // Battery
+            "Battery Charge" => Some("Carica batteria"),
+            "AC Power" => Some("Alimentazione esterna (AC)"),
+            "Battery Remaining" => Some("Autonomia residua"),
+            "Battery Health" => Some("Salute batteria"),
+            "Battery Power" => Some("Potenza batteria"),
+            "Battery Voltage" => Some("Tensione batteria"),
+            // Motherboard (superio.rs)
+            "CPU Temperature" => Some("Temperatura CPU"),
+            "System Temperature" => Some("Temperatura sistema"),
+            "MOS Temperature" => Some("Temperatura MOS"),
+            "VR Temperature" => Some("Temperatura VRM"),
+            "Chipset A Temperature" => Some("Temperatura Chipset A"),
+            "Chipset B Temperature" => Some("Temperatura Chipset B"),
+            "M.2 Temperature" => Some("Temperatura M.2"),
+            "System (SYSTIN)" => Some("Sistema (SYSTIN)"),
+            "CPU (CPUTIN)" => Some("CPU (CPUTIN)"),
+            "CPU Fan" => Some("Ventola CPU"),
+            "Pump Fan" => Some("Ventola pompa"),
+            _ => None,
+        };
+        if let Some(s) = static_it {
+            return Cow::Borrowed(s);
+        }
+        // Dynamic numbered names
+        if let Some(n) = raw.strip_prefix("CPU Thread #").and_then(|s| s.strip_suffix(" Load")) {
+            if is_digits(n) {
+                return Cow::Owned(format!("Carico thread CPU #{n}"));
+            }
+        }
+        if let Some(n) = raw.strip_prefix("CPU CCD").and_then(|s| s.strip_suffix(" Temperature")) {
+            if is_digits(n) {
+                return Cow::Owned(format!("Temperatura CPU CCD{n}"));
+            }
+        }
+        if let Some(rest) = raw.strip_prefix("Core #") {
+            if let Some(n) = rest.strip_suffix(" Effective Clock").filter(|n| is_digits(n)) {
+                return Cow::Owned(format!("Core #{n} — Frequenza effettiva"));
+            }
+            if let Some(n) = rest.strip_suffix(" Clock").filter(|n| is_digits(n)) {
+                return Cow::Owned(format!("Core #{n} — Frequenza"));
+            }
+            if let Some(n) = rest.strip_suffix(" Power").filter(|n| is_digits(n)) {
+                return Cow::Owned(format!("Core #{n} — Potenza"));
+            }
+            if let Some(n) = rest.strip_suffix(" Temperature").filter(|n| is_digits(n)) {
+                return Cow::Owned(format!("Core #{n} — Temperatura"));
+            }
+        }
+        if let Some(rest) = raw.strip_prefix("GPU Fan #") {
+            if let Some(f) = rest.strip_suffix(" Speed").filter(|f| is_digits(f)) {
+                return Cow::Owned(format!("Velocità ventola GPU #{f}"));
+            }
+            if is_digits(rest) {
+                return Cow::Owned(format!("Ventola GPU #{rest}"));
+            }
+        }
+        if let Some(rest) = raw.strip_prefix("DIMM #") {
+            if let Some(k) = rest.strip_suffix(" Temperature").filter(|k| is_digits(k)) {
+                return Cow::Owned(format!("Temperatura DIMM #{k}"));
+            }
+        }
+        if let Some(rest) = raw.strip_prefix("DIMM ") {
+            if let Some(k) = rest.strip_suffix(" Temperature").filter(|k| is_digits(k)) {
+                return Cow::Owned(format!("Temperatura DIMM {k}"));
+            }
+        }
+        if let Some(k) = raw.strip_prefix("Temperature #").filter(|k| is_digits(k)) {
+            return Cow::Owned(format!("Temperatura #{k}"));
+        }
+        if let Some(k) = raw.strip_prefix("System Fan ").filter(|k| is_digits(k)) {
+            return Cow::Owned(format!("Ventola sistema {k}"));
+        }
+        if let Some(k) = raw.strip_prefix("Fan ").filter(|k| is_digits(k)) {
+            return Cow::Owned(format!("Ventola {k}"));
+        }
+        if let Some(k) = raw.strip_prefix("Voltage #").filter(|k| is_digits(k)) {
+            return Cow::Owned(format!("Tensione #{k}"));
+        }
+        Cow::Borrowed(raw)
+    }
+
+    /// Localized series group label from the canonical English template.
+    pub fn series_label<'a>(&self, raw: &'a str) -> &'a str {
+        if std::ptr::eq(self, &EN) {
+            return raw;
+        }
+        match raw {
+            "CPU Thread Load" => "Carico thread CPU",
+            "Core Effective Clock" => "Frequenza effettiva core",
+            "Core Clock" => "Frequenza core",
+            "Core Power" => "Potenza core",
+            "Core Temperature" => "Temperatura core",
+            "GPU Fan" => "Ventola GPU",
+            "GPU Fan Speed" => "Velocità ventola GPU",
+            "Temperature" => "Temperature",
+            "Voltage" => "Tensioni",
+            _ => raw,
+        }
     }
 
     /// Concise 1-line localized technical explanation for every known HWAX sensor (zero allocations).
@@ -634,15 +795,16 @@ pub static IT: Tr = Tr {
     autostart_failed: |e| format!("avvio con Windows: {e}"),
     alert_warn_chip: |n, u| format!("avviso > {n} {u}"),
     alert_crit_chip: |n, u| format!("critico > {n} {u}"),
-    alert_tip: "Notifica quando il valore supera la soglia",
-    alert_warn_hint: |u| format!("Avviso sopra (in {u})"),
-    alert_crit_hint: |u| format!("Critico sopra (in {u})"),
+    alert_warn_tip: "Evidenzia il valore in giallo e invia una notifica di avviso quando supera la soglia",
+    alert_crit_tip: "Evidenzia il valore in rosso e invia una notifica critica prioritaria quando supera la soglia",
+    alert_warn_hint: |u| format!("Avviso (giallo) sopra (in {u})"),
+    alert_crit_hint: |u| format!("Critico (rosso) sopra (in {u})"),
     balloon_body: |d, t, u| format!("{d} — soglia avviso {t} {u}"),
     alert_crit_body: |d, t, u| format!("{d} — SOGLIA CRITICA {t} {u}"),
     rename: "Rinomina…",
     restore: |o| format!("Ripristina \"{o}\""),
-    alert_warn_above: "Avvisami sopra…",
-    alert_crit_above: "Soglia critica…",
+    alert_warn_above: "Soglia di avviso (giallo)…",
+    alert_crit_above: "Soglia critica (rosso)…",
     alert_remove_all: "Rimuovi soglie",
     interval: "Intervallo di aggiornamento",
     interval_sub: "Frequenza di lettura dei sensori dal daemon.",
@@ -669,7 +831,7 @@ pub static IT: Tr = Tr {
     check_updates: "Controlla aggiornamenti",
     check_updates_sub: "Cerca nuove versioni su GitHub all'avvio e ogni 24 ore. Non scarica né installa nulla da solo.",
     notify_alerts: "Notifiche avvisi",
-    notify_alerts_sub: "Mostra una notifica di Windows quando un sensore supera la soglia impostata (clic destro su un sensore → Avvisami sopra…).",
+    notify_alerts_sub: "Mostra una notifica di Windows quando un sensore supera la soglia impostata (clic destro su un sensore → Soglia di avviso (giallo)… o Soglia critica (rosso)…).",
     auto_record: "Registra automaticamente le sessioni di gioco",
     auto_record_sub: "Avvia il CSV con GPU ≥ 70% per 60 s e lo ferma sotto 30% per 120 s. Non ferma mai registrazioni manuali.",
     autostart: "Avvia con Windows",
@@ -820,15 +982,16 @@ pub static EN: Tr = Tr {
     autostart_failed: |e| format!("start with Windows: {e}"),
     alert_warn_chip: |n, u| format!("warn > {n} {u}"),
     alert_crit_chip: |n, u| format!("crit > {n} {u}"),
-    alert_tip: "Notifies when the value exceeds the threshold",
-    alert_warn_hint: |u| format!("Alert above (in {u})"),
-    alert_crit_hint: |u| format!("Critical above (in {u})"),
+    alert_warn_tip: "Highlights the value in amber and sends a warning notification when exceeded",
+    alert_crit_tip: "Highlights the value in red and sends a priority critical notification when exceeded",
+    alert_warn_hint: |u| format!("Warning (amber) above (in {u})"),
+    alert_crit_hint: |u| format!("Critical (red) above (in {u})"),
     balloon_body: |d, t, u| format!("{d} — warning threshold {t} {u}"),
     alert_crit_body: |d, t, u| format!("{d} — CRITICAL threshold {t} {u}"),
     rename: "Rename…",
     restore: |o| format!("Restore \"{o}\""),
-    alert_warn_above: "Alert above…",
-    alert_crit_above: "Critical above…",
+    alert_warn_above: "Warning threshold (amber)…",
+    alert_crit_above: "Critical threshold (red)…",
     alert_remove_all: "Remove thresholds",
     interval: "Refresh interval",
     interval_sub: "How often the daemon samples sensor values.",
@@ -855,7 +1018,7 @@ pub static EN: Tr = Tr {
     check_updates: "Check for updates",
     check_updates_sub: "Looks for new versions on GitHub at startup and every 24 hours. Never downloads or installs anything on its own.",
     notify_alerts: "Alert notifications",
-    notify_alerts_sub: "Shows a Windows notification when a sensor exceeds its threshold (right-click a sensor → Alert above…).",
+    notify_alerts_sub: "Shows a Windows notification when a sensor exceeds its threshold (right-click a sensor → Warning threshold (amber)… or Critical threshold (red)…).",
     auto_record: "Record gaming sessions automatically",
     auto_record_sub: "Starts CSV at GPU ≥ 70% for 60 s and stops below 30% for 120 s. Never stops manual recordings.",
     autostart: "Start with Windows",
@@ -978,6 +1141,8 @@ mod tests {
                 t.show_sensor_ids_sub,
                 t.alert_warn_above,
                 t.alert_crit_above,
+                t.alert_warn_tip,
+                t.alert_crit_tip,
                 t.alert_remove_all,
                 t.interval,
                 t.interval_sub,
@@ -1102,5 +1267,135 @@ mod tests {
         }
         assert_ne!(IT.settings, EN.settings);
         assert_ne!(IT.sensor_desc("cpu.0.temp.tctl", "Tctl"), EN.sensor_desc("cpu.0.temp.tctl", "Tctl"));
+        assert_ne!(IT.alert_warn_tip, EN.alert_warn_tip);
+        assert_ne!(IT.alert_crit_tip, EN.alert_crit_tip);
+        assert_ne!(IT.alert_warn_above, IT.alert_crit_above);
+        assert_ne!(EN.alert_warn_above, EN.alert_crit_above);
+    }
+
+    #[test]
+    fn sensor_name_and_series_label_translations() {
+        // Static + dynamic IT translations
+        for (raw, expected_it) in [
+            ("CPU Total Load", "Carico totale CPU"),
+            ("CPU Base Clock", "Frequenza base CPU"),
+            ("CPU Effective Clock", "Frequenza effettiva CPU"),
+            ("CPU Temperature (Tctl/Tdie)", "Temperatura CPU (Tctl/Tdie)"),
+            ("CPU Package Temperature", "Temperatura package CPU"),
+            ("CPU Package Power", "Potenza package CPU"),
+            ("CPU Thermal Throttling", "Throttling termico CPU"),
+            ("CPU Power Throttling", "Throttling potenza CPU"),
+            ("CPU Thread #12 Load", "Carico thread CPU #12"),
+            ("CPU CCD2 Temperature", "Temperatura CPU CCD2"),
+            ("Core #3 Effective Clock", "Core #3 — Frequenza effettiva"),
+            ("Core #3 Clock", "Core #3 — Frequenza"),
+            ("Core #3 Power", "Core #3 — Potenza"),
+            ("Core #3 Temperature", "Core #3 — Temperatura"),
+            ("GPU Core Temperature", "Temperatura core GPU"),
+            ("GPU Hot Spot Temperature", "Temperatura Hot Spot GPU"),
+            ("GPU Memory Junction Temperature", "Temperatura memoria GPU"),
+            ("GPU Core Load", "Carico core GPU"),
+            ("GPU Memory Controller Load", "Carico controller memoria GPU"),
+            ("VRAM Used", "VRAM utilizzata"),
+            ("VRAM Total", "VRAM totale"),
+            ("GPU Core Clock", "Frequenza core GPU"),
+            ("GPU Memory Clock", "Frequenza memoria GPU"),
+            ("GPU Power", "Potenza GPU"),
+            ("GPU Power (% TDP)", "Potenza GPU (% TDP)"),
+            ("GPU Fan Speed", "Velocità ventola GPU"),
+            ("GPU Thermal Throttling", "Throttling termico GPU"),
+            ("GPU Power Throttling", "Throttling potenza GPU"),
+            ("GPU Fan #1 Speed", "Velocità ventola GPU #1"),
+            ("GPU Fan #1", "Ventola GPU #1"),
+            ("Memory Load", "Utilizzo memoria"),
+            ("Memory Used", "Memoria utilizzata"),
+            ("Memory Available", "Memoria disponibile"),
+            ("Memory Total", "Memoria totale"),
+            ("Memory Commit Load", "Utilizzo memoria virtuale"),
+            ("Memory Committed", "Memoria virtuale impegnata"),
+            ("DIMM 2 Temperature", "Temperatura DIMM 2"),
+            ("DIMM #1 Temperature", "Temperatura DIMM #1"),
+            ("Drive Temperature", "Temperatura disco"),
+            ("Read Rate", "Velocità lettura"),
+            ("Write Rate", "Velocità scrittura"),
+            ("Disk Activity", "Attività disco"),
+            ("Critical Warning", "Avviso critico SMART"),
+            ("Available Spare", "Blocchi di riserva"),
+            ("Life Remaining", "Vita residua SSD"),
+            ("Data Written", "Dati scritti"),
+            ("Power-On Hours", "Ore di accensione"),
+            ("Unsafe Shutdowns", "Spegnimenti improvvisi"),
+            ("Media Errors", "Errori supporto"),
+            ("Reallocated Sectors", "Settori riallocati"),
+            ("Pending Sectors", "Settori pendenti"),
+            ("Uncorrectable Sectors", "Settori non correggibili"),
+            ("Download", "Download"),
+            ("Upload", "Upload"),
+            ("Session Downloaded", "Scaricati (sessione)"),
+            ("Session Uploaded", "Caricati (sessione)"),
+            ("Battery Charge", "Carica batteria"),
+            ("AC Power", "Alimentazione esterna (AC)"),
+            ("Battery Remaining", "Autonomia residua"),
+            ("Battery Health", "Salute batteria"),
+            ("Battery Power", "Potenza batteria"),
+            ("Battery Voltage", "Tensione batteria"),
+            ("CPU Temperature", "Temperatura CPU"),
+            ("System Temperature", "Temperatura sistema"),
+            ("MOS Temperature", "Temperatura MOS"),
+            ("VR Temperature", "Temperatura VRM"),
+            ("Chipset A Temperature", "Temperatura Chipset A"),
+            ("Chipset B Temperature", "Temperatura Chipset B"),
+            ("M.2 Temperature", "Temperatura M.2"),
+            ("System (SYSTIN)", "Sistema (SYSTIN)"),
+            ("CPU (CPUTIN)", "CPU (CPUTIN)"),
+            ("Temperature #4", "Temperatura #4"),
+            ("CPU Fan", "Ventola CPU"),
+            ("Pump Fan", "Ventola pompa"),
+            ("System Fan 3", "Ventola sistema 3"),
+            ("Fan 2", "Ventola 2"),
+            ("Voltage #2", "Tensione #2"),
+        ] {
+            assert_eq!(IT.sensor_name("id", raw).as_ref(), expected_it, "IT {raw}");
+            let en = EN.sensor_name("id", raw);
+            assert!(matches!(en, Cow::Borrowed(_)), "EN should borrow {raw}");
+            assert_eq!(en.as_ref(), raw);
+        }
+        // Electrical rails & unknown names stay unchanged (borrowed)
+        for rail in [
+            "Vcore",
+            "+12V",
+            "+5V",
+            "+3.3V",
+            "3VSB",
+            "VBAT",
+            "CPU NB/SoC",
+            "CPU VDDIO",
+            "+3.3V (3VCC)",
+            "AVSB",
+            "Custom Mystery Sensor",
+        ] {
+            let it = IT.sensor_name("mb.0.volt.0", rail);
+            assert!(matches!(it, Cow::Borrowed(_)), "rail should borrow {rail}");
+            assert_eq!(it.as_ref(), rail);
+        }
+        // Non-numeric tokens do not trigger dynamic rules
+        assert_eq!(IT.sensor_name("x", "Fan foo").as_ref(), "Fan foo");
+        assert_eq!(IT.sensor_name("x", "DIMM abc Temperature").as_ref(), "DIMM abc Temperature");
+        // Series labels
+        for (raw, expected_it) in [
+            ("CPU Thread Load", "Carico thread CPU"),
+            ("Core Effective Clock", "Frequenza effettiva core"),
+            ("Core Clock", "Frequenza core"),
+            ("Core Power", "Potenza core"),
+            ("Core Temperature", "Temperatura core"),
+            ("GPU Fan", "Ventola GPU"),
+            ("GPU Fan Speed", "Velocità ventola GPU"),
+            ("Temperature", "Temperature"),
+            ("Voltage", "Tensioni"),
+            ("Unknown Series", "Unknown Series"),
+        ] {
+            assert_eq!(IT.series_label(raw), expected_it, "IT series {raw}");
+            assert_eq!(EN.series_label(raw), raw, "EN series {raw}");
+        }
     }
 }

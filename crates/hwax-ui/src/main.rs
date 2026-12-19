@@ -25,6 +25,7 @@ use model::{
     MAX_CHART_SENSORS, TOTAL_POWER_ID,
 };
 use net::NetEvent;
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender};
@@ -74,7 +75,7 @@ enum DragGhost<'a> {
         accent: Color32,
         icon: model::SensorIcon,
         icon_col: Color32,
-        name: &'a str,
+        name: Cow<'a, str>,
         val: Option<(String, &'static str, Color32)>,
     },
 }
@@ -387,9 +388,9 @@ impl App {
         shell::CompactSpec { size, pos: self.prefs.widget_pos, alpha: self.prefs.widget_alpha.clamp(140, 255) }
     }
 
-    fn display_name(&self, i: usize) -> &str {
+    fn display_name(&self, i: usize) -> Cow<'_, str> {
         let s = &self.sensors[i];
-        self.labels.get(&sensor_key(&s.d.id)).unwrap_or(&s.d.name)
+        self.labels.get(&sensor_key(&s.d.id)).map_or_else(|| tr().sensor_name(&s.d.id, &s.d.name), Cow::Borrowed)
     }
 
     /// Severity level for the tray icon, matching the table's semantic value status and alert threshold.
@@ -930,6 +931,7 @@ impl App {
     }
 
     fn refresh_search(&mut self) {
+        let t = tr();
         for s in &mut self.sensors {
             let gkey = if model::is_virtual_sensor(&s.d.id) {
                 "Virtual|Power".to_owned()
@@ -937,8 +939,17 @@ impl App {
                 format!("{:?}|{}", s.d.category, s.d.device)
             };
             let dk = device_key(&gkey);
-            let ls: Vec<&str> =
-                [self.labels.get(&dk), self.labels.get(&sensor_key(&s.d.id))].into_iter().flatten().collect();
+            let loc = t.sensor_name(&s.d.id, &s.d.name);
+            let mut ls: Vec<&str> = Vec::with_capacity(3);
+            if let Some(l) = self.labels.get(&dk) {
+                ls.push(l);
+            }
+            if let Some(l) = self.labels.get(&sensor_key(&s.d.id)) {
+                ls.push(l);
+            }
+            if loc != s.d.name {
+                ls.push(loc.as_ref());
+            }
             s.search = model::search_key(&s.d, &ls);
         }
     }
@@ -1356,7 +1367,7 @@ impl App {
                 let cur = match self.prefs.tray_sensor.as_deref() {
                     None => t.tray_auto.to_owned(),
                     Some("") => t.tray_none.to_owned(),
-                    Some(id) => self.index.get(id).map_or_else(|| id.to_owned(), |&i| self.display_name(i).to_owned()),
+                    Some(id) => self.index.get(id).map_or_else(|| id.to_owned(), |&i| self.display_name(i).into_owned()),
                 };
                 egui::ComboBox::from_id_salt("tray_sensor").selected_text(cur).width(220.0).show_ui(ui, |ui| {
                     egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
@@ -1366,8 +1377,8 @@ impl App {
                                 pick = Some(v.map(str::to_owned));
                             }
                         }
-                        for s in &self.sensors {
-                            let label = format!("{} — {}", s.d.device, s.d.name);
+                        for (i, s) in self.sensors.iter().enumerate() {
+                            let label = format!("{} — {}", s.d.device, self.display_name(i));
                             if ui.selectable_label(sel == Some(s.d.id.as_str()), label).clicked() {
                                 pick = Some(Some(s.d.id.clone()));
                             }
@@ -1719,7 +1730,7 @@ impl App {
                             .show(ui, |ui| {
                                 ui.spacing_mut().item_spacing.x = 4.0;
                                 theme::dot(ui, col);
-                                ui.label(RichText::new(name).font(semibold(11.5)).color(p.text))
+                                ui.label(RichText::new(name.as_ref()).font(semibold(11.5)).color(p.text))
                                     .on_hover_text(stats_txt.clone());
                                 ui.label(RichText::new(stats_txt).size(11.0).color(p.text_dim));
                                 let (xr, xresp) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::click());
@@ -1753,8 +1764,8 @@ impl App {
                             let col = colors[ci % colors.len()];
                             if let Some(buf) = self.chart_history.get(id) {
                                 let pts: PlotPoints = buf.iter().map(|&(tx, vy)| [tx, vy]).collect();
-                                let label = self.index.get(id).map_or(id.as_str(), |&idx| self.display_name(idx));
-                                plot_ui.line(Line::new(label, pts).width(1.8).color(col));
+                                let label = self.index.get(id).map_or(Cow::Borrowed(id.as_str()), |&idx| self.display_name(idx));
+                                plot_ui.line(Line::new(label.as_ref(), pts).width(1.8).color(col));
                             }
                             if let Some(thr) = self.prefs.alerts.get(id) {
                                 if let Some(w) = thr.warn.filter(|v| v.is_finite()) {
@@ -2068,6 +2079,7 @@ impl App {
                         };
                         let gkey = &groups[g].key;
                         let gcolor = accent(groups[g].cat);
+                        let series_disp = tx.series_label(label);
                         let is_drag_grp = matches!(active_drag.as_ref(), Some(DragKind::Group(k)) if k == gkey);
                         let is_drag_item = matches!(
                             active_drag.as_ref(),
@@ -2092,7 +2104,7 @@ impl App {
                                     accent: gcolor,
                                     icon,
                                     icon_col: theme::icon_color(pal(), icon),
-                                    name: label.as_str(),
+                                    name: Cow::Borrowed(series_disp),
                                     val: None,
                                 },
                                 ROW_H,
@@ -2134,7 +2146,7 @@ impl App {
                                             theme::icon_color(pal(), icon).gamma_multiply(content_dim),
                                         );
                                     }
-                                    ui.label(RichText::new(label).color(pal().text_dim.gamma_multiply(content_dim)));
+                                    ui.label(RichText::new(series_disp).color(pal().text_dim.gamma_multiply(content_dim)));
                                     ui.label(
                                         RichText::new((tx.n_sensors)(n))
                                             .size(11.5)
@@ -2179,6 +2191,7 @@ impl App {
                         let wkey = format!("{ALERT_WARN_PREFIX}{}", s.d.id);
                         let ckey = format!("{ALERT_CRIT_PREFIX}{}", s.d.id);
                         let label = labels.get(&skey);
+                        let display = label.map_or_else(|| tx.sensor_name(&s.d.id, &s.d.name), Cow::Borrowed);
                         let thr = alerts.get(&s.d.id).copied();
                         let is_fav = favorites.contains(&s.d.id);
                         let is_hidden = hidden.contains(&s.d.id);
@@ -2222,7 +2235,7 @@ impl App {
                                     accent: gcolor,
                                     icon: s.icon,
                                     icon_col,
-                                    name: label.unwrap_or(&s.d.name),
+                                    name: display.clone(),
                                     val,
                                 },
                                 ROW_H,
@@ -2281,7 +2294,7 @@ impl App {
                                 }
                                 let color =
                                     if label.is_some() { pal().text } else { pal().text_soft }.gamma_multiply(dim);
-                                ui.label(RichText::new(label.unwrap_or(&s.d.name)).color(color));
+                                ui.label(RichText::new(display.as_ref()).color(color));
                                 if in_widget {
                                     theme::widget_badge_icon(ui, accent(Some(SensorCategory::Cpu)).gamma_multiply(dim))
                                         .on_hover_text(tx.in_widget_tip);
@@ -2294,7 +2307,7 @@ impl App {
                                             .size(11.5)
                                             .color(pal().text_faint.gamma_multiply(dim)),
                                     )
-                                    .on_hover_text(tx.alert_tip);
+                                    .on_hover_text(tx.alert_warn_tip);
                                 }
                                 if let Some(c) = thr.and_then(|t| t.crit) {
                                     let (n, u) = model::format_parts(c, s.d.unit);
@@ -2304,12 +2317,12 @@ impl App {
                                             .size(11.5)
                                             .color(pal().text_faint.gamma_multiply(dim)),
                                     )
-                                    .on_hover_text(tx.alert_tip);
+                                    .on_hover_text(tx.alert_crit_tip);
                                 }
                             });
                             if !is_edit {
                                 if resp.double_clicked() {
-                                    acts.push(LabelAction::Start(skey.clone(), label.unwrap_or(&s.d.name).to_owned()));
+                                    acts.push(LabelAction::Start(skey.clone(), display.as_ref().to_owned()));
                                 }
                                 let resp = if active_drag.is_none() {
                                     resp.on_hover_ui(|ui| {
@@ -2328,8 +2341,8 @@ impl App {
                                     label_menu(
                                         ui,
                                         &skey,
-                                        label.unwrap_or(&s.d.name),
-                                        &s.d.name,
+                                        display.as_ref(),
+                                        display.as_ref(),
                                         label.is_some(),
                                         Some(SensorMenu {
                                             wkey: &wkey,
@@ -2590,7 +2603,7 @@ impl App {
                                         }
                                         DragGhost::Item { icon, icon_col, name, val, .. } => {
                                             theme::sensor_icon(ui, *icon, *icon_col);
-                                            ui.label(RichText::new(*name).color(pal().text));
+                                            ui.label(RichText::new(name.as_ref()).color(pal().text));
                                             if let Some((num, u, col)) = val {
                                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                                     ui.spacing_mut().item_spacing.x = 4.0;
@@ -2823,7 +2836,8 @@ fn show_row_tooltip(ui: &mut Ui, original: &str, id: Option<&str>, renamed: bool
     let t = tr();
     ui.set_max_width(320.0);
     ui.spacing_mut().item_spacing.y = 3.0;
-    let title = if renamed { (t.original_name)(original) } else { original.to_owned() };
+    let display = id.map_or(Cow::Borrowed(original), |id| t.sensor_name(id, original));
+    let title = if renamed { (t.original_name)(display.as_ref()) } else { display.into_owned() };
     ui.label(RichText::new(title).font(semibold(12.5)).color(pal().text));
     if let Some(id) = id {
         if let Some(desc) = t.sensor_desc(id, original) {
@@ -2894,12 +2908,12 @@ fn label_menu(
         ui.close();
     }
     ui.separator();
-    if ui.button(t.alert_warn_above).clicked() {
+    if ui.button(t.alert_warn_above).on_hover_text(t.alert_warn_tip).clicked() {
         let cur = s.thr.and_then(|a| a.warn).map_or_else(String::new, |v| v.to_string());
         acts.push(LabelAction::Start(s.wkey.to_owned(), cur));
         ui.close();
     }
-    if ui.button(t.alert_crit_above).clicked() {
+    if ui.button(t.alert_crit_above).on_hover_text(t.alert_crit_tip).clicked() {
         let cur = s.thr.and_then(|a| a.crit).map_or_else(String::new, |v| v.to_string());
         acts.push(LabelAction::Start(s.ckey.to_owned(), cur));
         ui.close();
@@ -3046,13 +3060,13 @@ impl App {
                                 let (num, u) = model::format_parts(v, s.d.unit);
                                 let col = theme::status_color(p, st);
                                 ui.label(RichText::new(num).font(semibold(12.5)).color(col))
-                                    .on_hover_text(self.display_name(*i));
+                                    .on_hover_text(self.display_name(*i).as_ref());
                                 if !u.is_empty() {
                                     ui.label(RichText::new(u).size(10.5).color(p.text_faint));
                                 }
                             } else {
                                 ui.label(RichText::new("—").size(12.0).color(p.text_faint))
-                                    .on_hover_text(self.display_name(*i));
+                                    .on_hover_text(self.display_name(*i).as_ref());
                             }
                             ui.add_space(4.0);
                         }
@@ -3148,7 +3162,8 @@ impl App {
                                     ui.spacing_mut().item_spacing.x = 5.0;
                                     theme::sensor_icon(ui, s.icon, icon_col);
                                     ui.add(
-                                        egui::Label::new(RichText::new(name).size(12.5).color(p.text_soft)).truncate(),
+                                        egui::Label::new(RichText::new(name.as_ref()).size(12.5).color(p.text_soft))
+                                            .truncate(),
                                     );
                                 });
                             },
@@ -4168,5 +4183,80 @@ mod tests {
         app.init_changelog(cur);
         assert!(!app.changelog_open);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn localized_display_name_rename_precedence_search_and_series_key() {
+        struct LangGuard(bool);
+        impl Drop for LangGuard {
+            fn drop(&mut self) {
+                tr::set(if self.0 { Lang::En } else { Lang::It });
+            }
+        }
+        let _guard = LangGuard(std::ptr::eq(tr(), &tr::EN));
+
+        let mut app = App::new(std::sync::Arc::new(|| {}));
+        (app.prefs, app.labels) = (Prefs::default(), model::Labels::default());
+        let mk = |id: &str, dev: &str, name: &str, cat: SensorCategory| SensorDescriptor {
+            id: id.into(),
+            device: dev.into(),
+            name: name.into(),
+            category: cat,
+            unit: SensorUnit::Percent,
+            min_expected: 0.0,
+            max_expected: 100.0,
+        };
+        app.set_sensors(vec![
+            mk("cpu.0.load.total", "Ryzen", "CPU Total Load", SensorCategory::Cpu),
+            mk("cpu.0.load.core.0", "Ryzen", "CPU Thread #0 Load", SensorCategory::Cpu),
+            mk("cpu.0.load.core.1", "Ryzen", "CPU Thread #1 Load", SensorCategory::Cpu),
+            mk("cpu.0.load.core.2", "Ryzen", "CPU Thread #2 Load", SensorCategory::Cpu),
+            mk("cpu.0.load.core.3", "Ryzen", "CPU Thread #3 Load", SensorCategory::Cpu),
+        ]);
+        let total_idx = app.index["cpu.0.load.total"];
+        let series_key_before = app.groups[0]
+            .items
+            .iter()
+            .find_map(|it| match it {
+                Item::Series { key, .. } => Some(key.clone()),
+                _ => None,
+            })
+            .expect("expected CPU Thread series");
+        assert_eq!(series_key_before, "Cpu|Ryzen|CPU Thread Load");
+
+        // Switch IT -> EN -> IT
+        tr::set(Lang::It);
+        app.refresh_virtual_labels();
+        assert_eq!(app.display_name(total_idx).as_ref(), "Carico totale CPU");
+        assert!(app.sensors[total_idx].search.contains("carico totale cpu"));
+        assert!(app.sensors[total_idx].search.contains("cpu total load"));
+        assert_eq!(tr().series_label("CPU Thread Load"), "Carico thread CPU");
+
+        tr::set(Lang::En);
+        app.refresh_virtual_labels();
+        assert_eq!(app.display_name(total_idx).as_ref(), "CPU Total Load");
+        assert!(!app.sensors[total_idx].search.contains("carico totale cpu"));
+        assert!(app.sensors[total_idx].search.contains("cpu total load"));
+        assert_eq!(tr().series_label("CPU Thread Load"), "CPU Thread Load");
+
+        // User rename takes precedence over automatic translation in both languages
+        app.labels.set(&sensor_key("cpu.0.load.total"), "Il mio carico").unwrap();
+        tr::set(Lang::It);
+        app.refresh_virtual_labels();
+        assert_eq!(app.display_name(total_idx).as_ref(), "Il mio carico");
+        tr::set(Lang::En);
+        app.refresh_virtual_labels();
+        assert_eq!(app.display_name(total_idx).as_ref(), "Il mio carico");
+
+        // Series canonical key remains unchanged across language switches
+        let series_key_after = app.groups[0]
+            .items
+            .iter()
+            .find_map(|it| match it {
+                Item::Series { key, .. } => Some(key.clone()),
+                _ => None,
+            })
+            .expect("expected CPU Thread series after lang switch");
+        assert_eq!(series_key_after, series_key_before);
     }
 }
