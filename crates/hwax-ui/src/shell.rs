@@ -191,7 +191,7 @@ impl<A: App> Shell<A> {
                 g.window.set_decorations(false);
                 g.window.set_resizable(false);
                 g.window.set_window_level(WindowLevel::AlwaysOnTop);
-                g.window.set_min_inner_size(Some(LogicalSize::new(160.0, 52.0)));
+                g.window.set_min_inner_size(Some(LogicalSize::new(160.0, 32.0)));
                 let _ = g.window.request_inner_size(LogicalSize::new(spec.size[0], spec.size[1]));
                 let sf = g.window.scale_factor();
                 let phys = [(spec.size[0] * sf).round() as u32, (spec.size[1] * sf).round() as u32];

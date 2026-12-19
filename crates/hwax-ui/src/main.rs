@@ -211,6 +211,8 @@ struct App {
     balloons: Vec<(String, String)>,
     tray_idx: Option<usize>,
     compact: bool,
+    widget_horiz_w: Option<f64>,
+    widget_horiz_sig: Vec<usize>,
     drag_requested: bool,
     prefs_save_at: Option<Instant>,
     refresh_cooldown_until: Option<Instant>,
@@ -224,6 +226,19 @@ struct App {
 const WIDGET_W: f64 = 256.0;
 const WIDGET_ROW_H: f32 = 24.0;
 const WIDGET_HORIZ_H: f64 = 34.0;
+
+fn horiz_sensor_width(unit: SensorUnit) -> f64 {
+    match unit {
+        SensorUnit::Percent => 66.0,
+        SensorUnit::Celsius | SensorUnit::Watt => 68.0,
+        SensorUnit::Hour => 70.0,
+        SensorUnit::Volt | SensorUnit::Gigabyte => 72.0,
+        SensorUnit::Mhz | SensorUnit::Rpm | SensorUnit::Megabyte => 78.0,
+        SensorUnit::Kbps => 80.0,
+        SensorUnit::Mbps => 88.0,
+        SensorUnit::Count => 48.0,
+    }
+}
 
 const SYS_THEME_EVERY: Duration = Duration::from_secs(3);
 
@@ -281,6 +296,8 @@ impl App {
             balloons: Vec::new(),
             tray_idx: None,
             compact: false,
+            widget_horiz_w: None,
+            widget_horiz_sig: Vec::new(),
             drag_requested: false,
             prefs_save_at: None,
             refresh_cooldown_until: None,
@@ -378,12 +395,17 @@ impl App {
     }
 
     fn compact_spec(&self) -> shell::CompactSpec {
-        let count = self.widget_indices().len().max(1) as f64;
+        let ids = self.widget_indices();
         let size = if self.prefs.widget_horizontal {
-            let w = (118.0 + count * 108.0).clamp(240.0, 960.0);
+            let est = if ids.is_empty() {
+                180.0
+            } else {
+                (106.0 + ids.iter().map(|&i| horiz_sensor_width(self.sensors[i].d.unit)).sum::<f64>()).clamp(160.0, 960.0)
+            };
+            let w = self.widget_horiz_w.filter(|_| self.widget_horiz_sig == ids).unwrap_or(est).clamp(160.0, 960.0);
             [w, WIDGET_HORIZ_H]
         } else {
-            [WIDGET_W, 44.0 + count * (f64::from(WIDGET_ROW_H) + 2.0)]
+            [WIDGET_W, 44.0 + ids.len().max(1) as f64 * (f64::from(WIDGET_ROW_H) + 2.0)]
         };
         shell::CompactSpec { size, pos: self.prefs.widget_pos, alpha: self.prefs.widget_alpha.clamp(140, 255) }
     }
@@ -1417,6 +1439,8 @@ impl App {
         }
         if let Some(h) = pick_horiz {
             self.prefs.widget_horizontal = h;
+            self.widget_horiz_w = None;
+            self.widget_horiz_sig.clear();
             if let Err(e) = self.prefs.save() {
                 self.last_error = Some(e);
             }
@@ -1596,11 +1620,19 @@ impl App {
         ui.painter().hline(x0..=x1, top + 0.5, egui::Stroke::new(1.0, pal().line));
         ui.allocate_ui_with_layout(vec2(avail, TOOL_H), Layout::right_to_left(Align::Center), |ui| {
             if theme::gear_button(ui, self.settings_open).on_hover_text(t.settings).clicked() {
-                self.settings_open = !self.settings_open;
+                let opening = !self.settings_open;
+                self.settings_open = opening;
+                if opening && !cfg!(test) {
+                    self.pawnio_installed = pawnio_mgr::is_installed();
+                }
             }
             if theme::widget_button(ui, self.compact).on_hover_text(t.widget_tip).clicked() {
                 self.compact = !self.compact;
                 self.settings_open = false;
+                if !self.compact {
+                    self.widget_horiz_w = None;
+                    self.widget_horiz_sig.clear();
+                }
             }
             let now = Instant::now();
             let can_refresh = self.can_refresh(now);
@@ -3042,11 +3074,12 @@ impl App {
                     vec2(ui.available_width(), ui.available_height().max(22.0)),
                     Layout::left_to_right(Align::Center),
                     |ui| {
-                        ui.spacing_mut().item_spacing.x = 6.0;
+                        ui.spacing_mut().item_spacing.x = 4.0;
                         let (dr, _) = ui.allocate_exact_size(vec2(7.0, 14.0), Sense::hover());
                         ui.painter().circle_filled(dr.center(), 3.0, dot_col);
                         ui.label(RichText::new("HWAX").font(semibold(11.0)).color(p.text_dim));
-                        for i in &ids {
+                        ui.add_space(4.0);
+                        for (idx_pos, i) in ids.iter().enumerate() {
                             let s = &self.sensors[*i];
                             let st = s.stats.cur.map_or(model::ValueStatus::Neutral, |v| {
                                 model::value_status(&s.d, v, self.prefs.alerts.get(&s.d.id).copied())
@@ -3069,7 +3102,23 @@ impl App {
                                 ui.label(RichText::new("—").size(12.0).color(p.text_faint))
                                     .on_hover_text(self.display_name(*i).as_ref());
                             }
-                            ui.add_space(4.0);
+                            if idx_pos + 1 < ids.len() {
+                                ui.add_space(8.0);
+                            }
+                        }
+                        let content_w = f64::from((ui.cursor().left() - ui.max_rect().left()).max(0.0));
+                        let needed = (content_w + 8.0 + 40.0 + 18.0).clamp(160.0, 960.0);
+                        if self.widget_horiz_sig != ids {
+                            self.widget_horiz_sig = ids.clone();
+                            self.widget_horiz_w = Some((needed + 2.0).ceil().clamp(160.0, 960.0));
+                        } else if let Some(cur) = self.widget_horiz_w {
+                            if needed > cur {
+                                self.widget_horiz_w = Some((needed + 2.0).ceil().clamp(160.0, 960.0));
+                            } else if cur - needed > 12.0 {
+                                self.widget_horiz_w = Some((needed + 4.0).ceil().clamp(160.0, 960.0));
+                            }
+                        } else {
+                            self.widget_horiz_w = Some((needed + 2.0).ceil().clamp(160.0, 960.0));
                         }
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             ui.spacing_mut().item_spacing.x = 2.0;
@@ -3086,6 +3135,8 @@ impl App {
                                 .line_segment([c + vec2(-3.5, 3.5), c + vec2(3.5, -3.5)], egui::Stroke::new(1.4, col));
                             if resp.on_hover_text(t.widget_restore).clicked() {
                                 self.compact = false;
+                                self.widget_horiz_w = None;
+                                self.widget_horiz_sig.clear();
                             }
                             let lresp = theme::layout_button(ui, horiz);
                             layout_rect = lresp.rect;
@@ -3116,6 +3167,8 @@ impl App {
                             .line_segment([c + vec2(-3.5, 3.5), c + vec2(3.5, -3.5)], egui::Stroke::new(1.4, col));
                         if resp.on_hover_text(t.widget_restore).clicked() {
                             self.compact = false;
+                            self.widget_horiz_w = None;
+                            self.widget_horiz_sig.clear();
                         }
                         let lresp = theme::layout_button(ui, horiz);
                         layout_rect = lresp.rect;
@@ -3174,6 +3227,8 @@ impl App {
             }
             if flip_layout {
                 self.prefs.widget_horizontal = !self.prefs.widget_horizontal;
+                self.widget_horiz_w = None;
+                self.widget_horiz_sig.clear();
                 self.schedule_prefs_save();
             }
             let over_btn = ui.input(|i| {
@@ -3182,6 +3237,8 @@ impl App {
             if !over_btn {
                 if ui.input(|i| i.pointer.button_double_clicked(egui::PointerButton::Primary)) {
                     self.compact = false;
+                    self.widget_horiz_w = None;
+                    self.widget_horiz_sig.clear();
                 } else if ui.input(|i| i.pointer.primary_down() && i.pointer.is_decidedly_dragging()) {
                     self.drag_requested = true;
                 }
@@ -3259,6 +3316,10 @@ impl shell::App for App {
     fn on_toggle_widget(&mut self) {
         self.compact = !self.compact;
         self.settings_open = false;
+        if !self.compact {
+            self.widget_horiz_w = None;
+            self.widget_horiz_sig.clear();
+        }
     }
 
     fn on_widget_moved(&mut self, pos: [i32; 2]) {
@@ -3803,15 +3864,47 @@ mod tests {
             desc("gpu.0.temp.core", SensorCategory::Gpu),
         ]);
         app.compact = true;
-        let spec = app.compact_spec();
-        assert_eq!(spec.alpha, 179);
-        assert_eq!(spec.size[1], WIDGET_HORIZ_H);
-        assert!(spec.size[0] >= 240.0);
+        let spec2 = app.compact_spec();
+        assert_eq!(spec2.alpha, 179);
+        assert_eq!(spec2.size[1], WIDGET_HORIZ_H);
+        assert!(spec2.size[0] >= 200.0 && spec2.size[0] < 320.0, "2x Celsius est={}", spec2.size[0]);
         let input = RawInput {
-            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(spec.size[0] as f32, spec.size[1] as f32))),
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(spec2.size[0] as f32, spec2.size[1] as f32))),
             ..Default::default()
         };
         ctx.run_ui(input, |ui| shell::App::ui(&mut app, ui)).textures_delta.clear();
+        assert!(app.widget_horiz_w.is_some_and(|w| (160.0..320.0).contains(&w)), "2x Celsius measured={:?}", app.widget_horiz_w);
+
+        // 4 sensors: 1 x Celsius + 3 x Percent (like the screenshot)
+        let pct = |id: &str, cat: SensorCategory| SensorDescriptor { unit: SensorUnit::Percent, ..desc(id, cat) };
+        app.widget_horiz_w = None;
+        app.widget_horiz_sig.clear();
+        app.set_sensors(vec![
+            desc("cpu.0.temp.package", SensorCategory::Cpu),
+            pct("cpu.0.load.total", SensorCategory::Cpu),
+            pct("gpu.0.load.core", SensorCategory::Gpu),
+            pct("ram.0.load", SensorCategory::Memory),
+        ]);
+        app.prefs.widget_sensors = Some(vec![
+            "cpu.0.temp.package".into(),
+            "cpu.0.load.total".into(),
+            "gpu.0.load.core".into(),
+            "ram.0.load".into(),
+        ]);
+        assert_eq!(app.widget_indices().len(), 4);
+        for (i, v) in [64.0, 23.0, 88.0, 57.0].into_iter().enumerate() {
+            app.sensors[i].stats.cur = Some(v);
+        }
+        let spec4 = app.compact_spec();
+        assert_eq!(spec4.size[1], WIDGET_HORIZ_H);
+        assert!(spec4.size[0] < 420.0, "4 sensors est={}", spec4.size[0]);
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(spec4.size[0] as f32, spec4.size[1] as f32))),
+            ..Default::default()
+        };
+        ctx.run_ui(input, |ui| shell::App::ui(&mut app, ui)).textures_delta.clear();
+        let measured = app.widget_horiz_w;
+        assert!(measured.is_some_and(|w| (160.0..420.0).contains(&w)), "4 sensors measured={measured:?}");
     }
 
     #[test]

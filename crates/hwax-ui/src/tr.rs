@@ -747,6 +747,7 @@ pub static IT: Tr = Tr {
     changelog_title: |v| format!("Novità in HWAX {v}"),
     changelog_close: "Chiudi",
     changelog_items: &[
+        "Attività disco allineata a Gestione attività (100% − % Idle Time) e mini widget orizzontale più compatto.",
         "Istanza singola della UI e chiusura pulita (\"Chiudi nell'area di notifica\" disattivato di default).",
         "Installazione e disinstallazione di PawnIO dalle Impostazioni con verifica firma.",
         "Nomi dei sensori e dei gruppi tradotti in italiano.",
@@ -934,6 +935,7 @@ pub static EN: Tr = Tr {
     changelog_title: |v| format!("What's new in HWAX {v}"),
     changelog_close: "Close",
     changelog_items: &[
+        "Disk activity aligned with Task Manager (100% − % Idle Time) and a more compact horizontal mini widget.",
         "Single UI instance and clean exit (\"Close to the notification area\" disabled by default).",
         "Install and uninstall PawnIO from Settings with signature verification.",
         "Sensor and group names localized in Italian.",
