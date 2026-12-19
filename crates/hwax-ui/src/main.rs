@@ -188,6 +188,8 @@ struct App {
     theme_dirty: bool,
     next_sys_check: Instant,
     settings_open: bool,
+    changelog_open: bool,
+    usermode_banner_dismissed: bool,
     /// Last value confirmed by the daemon; switches never show an optimistic value.
     daemon: Option<DaemonSettings>,
     pending_settings: bool,
@@ -254,6 +256,8 @@ impl App {
             theme_dirty: true,
             next_sys_check: Instant::now(),
             settings_open: false,
+            changelog_open: false,
+            usermode_banner_dismissed: false,
             daemon: None,
             pending_settings: false,
             autostart: autostart::enabled(),
@@ -391,7 +395,20 @@ impl App {
         }
     }
 
-    /// Chosen sensor, or (automatic) the CPU package/Tctl temperature, else any CPU temperature.
+    fn init_changelog(&mut self, current: &str) {
+        if model::should_show_changelog(
+            self.prefs.loaded_from_disk,
+            self.prefs.last_seen_version.as_deref(),
+            current,
+        ) {
+            self.changelog_open = true;
+        } else if self.prefs.last_seen_version.as_deref() != Some(current) {
+            self.prefs.last_seen_version = Some(current.to_owned());
+            let _ = self.prefs.save();
+        }
+    }
+
+    /// Chosen sensor, or (automatic) CPU temp → GPU temp → CPU load.
     fn refresh_tray(&mut self) {
         self.tray_idx = match self.prefs.tray_sensor.as_deref() {
             Some("") => None,
@@ -403,6 +420,22 @@ impl App {
                     self.sensors
                         .iter()
                         .position(|s| s.d.category == SensorCategory::Cpu && s.d.unit == SensorUnit::Celsius)
+                })
+                .or_else(|| {
+                    ["gpu.0.temp.core", "gpu.0.temp.gpu", "gpu.0.temp.edge"]
+                        .iter()
+                        .find_map(|id| self.index.get(*id).copied())
+                })
+                .or_else(|| {
+                    self.sensors
+                        .iter()
+                        .position(|s| s.d.category == SensorCategory::Gpu && s.d.unit == SensorUnit::Celsius)
+                })
+                .or_else(|| self.index.get("cpu.0.load.total").copied())
+                .or_else(|| {
+                    self.sensors
+                        .iter()
+                        .position(|s| s.d.category == SensorCategory::Cpu && s.d.unit == SensorUnit::Percent)
                 }),
         };
     }
@@ -1028,25 +1061,39 @@ impl App {
         }
     }
 
-    fn banner(&self, ui: &mut Ui) {
+    fn banner(&mut self, ui: &mut Ui) {
+        if self.usermode_banner_dismissed {
+            return;
+        }
         let Some(KernelStatus::FallbackUserMode { reason, hidden_sensors }) = &self.kernel else { return };
+        let mut dismiss = false;
         egui::Frame::new().fill(pal().banner_bg).inner_margin(Margin::symmetric(14, 7)).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
-                theme::warn_icon(ui, pal().warn);
-                ui.label(RichText::new(tr().usermode).font(semibold(13.0)).color(pal().banner_title))
-                    .on_hover_text(tr().reason(reason));
-                ui.label(
-                    RichText::new((tr().hidden_sensors)(
-                        &hidden_sensors.iter().map(|s| tr().hidden(s)).collect::<Vec<_>>().join(", "),
-                    ))
-                    .size(13.0)
-                    .color(pal().banner_text),
-                )
-                .on_hover_text(tr().reason(reason));
+            ui.horizontal(|ui| {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    dismiss = theme::close_button(ui).on_hover_text(tr().dismiss_banner).clicked();
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            theme::warn_icon(ui, pal().warn);
+                            ui.label(RichText::new(tr().usermode).font(semibold(13.0)).color(pal().banner_title))
+                                .on_hover_text(tr().reason(reason));
+                            ui.label(
+                                RichText::new((tr().hidden_sensors)(
+                                    &hidden_sensors.iter().map(|s| tr().hidden(s)).collect::<Vec<_>>().join(", "),
+                                ))
+                                .size(13.0)
+                                .color(pal().banner_text),
+                            )
+                            .on_hover_text(tr().reason(reason));
+                        });
+                    });
+                });
             });
         });
+        if dismiss {
+            self.usermode_banner_dismissed = true;
+        }
     }
 
     fn update_banner(&mut self, ui: &mut Ui) {
@@ -1193,6 +1240,46 @@ impl App {
         });
         if close || resp.should_close() {
             self.settings_open = false;
+        }
+    }
+
+    /// Modal post-aggiornamento: Esc, click fuori, × o pulsante Chiudi lo chiudono e salvano `last_seen_version`.
+    fn changelog_modal(&mut self, ctx: &egui::Context) {
+        let (p, t) = (theme::pal(), tr());
+        let version = env!("CARGO_PKG_VERSION");
+        let frame = egui::Frame::popup(&ctx.global_style())
+            .fill(p.surface)
+            .corner_radius(CornerRadius::same(12))
+            .inner_margin(Margin { left: 20, right: 20, top: 16, bottom: 20 });
+        let mut close = false;
+        let resp = egui::Modal::new(egui::Id::unique("changelog")).frame(frame).show(ctx, |ui| {
+            ui.set_width(480.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new((t.changelog_title)(version)).font(semibold(18.0)).color(p.text));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| close = theme::close_button(ui).clicked());
+            });
+            ui.add_space(12.0);
+            ui.spacing_mut().item_spacing.y = 8.0;
+            for item in t.changelog_items {
+                ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    ui.label(RichText::new("•").font(semibold(13.5)).color(p.text_dim));
+                    ui.add(egui::Label::new(RichText::new(*item).size(13.5).color(p.text)).wrap());
+                });
+            }
+            ui.add_space(16.0);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui.button(t.changelog_close).clicked() {
+                    close = true;
+                }
+            });
+        });
+        if close || resp.should_close() {
+            self.changelog_open = false;
+            self.prefs.last_seen_version = Some(version.to_owned());
+            if let Err(e) = self.prefs.save() {
+                self.last_error = Some(e);
+            }
         }
     }
 
@@ -3120,6 +3207,8 @@ impl shell::App for App {
             });
         if self.settings_open {
             self.settings_modal(&ctx);
+        } else if self.changelog_open {
+            self.changelog_modal(&ctx);
         }
         if self.rec.is_some() {
             ctx.request_repaint_after(Duration::from_secs(1));
@@ -3145,6 +3234,7 @@ fn main() -> Result<(), winit::error::EventLoopError> {
     shell::run(opts, |ctx, wake, quit| {
         theme::install(ctx);
         let mut app = App::new(wake.clone());
+        app.init_changelog(env!("CARGO_PKG_VERSION"));
         tr::set(app.prefs.lang);
         app.updater = Some(update::Updater::spawn(app.prefs.check_updates, wake, quit));
         app.apply_theme(ctx);
@@ -3320,6 +3410,8 @@ mod tests {
                 .filter_map(|m| if let ClientMessage::Subscribe { sensors, .. } = m { Some(sensors) } else { None })
                 .last()
         };
+        app.prefs.tray_sensor = Some("".into());
+        app.refresh_tray();
         app.sync_subscription(true);
         assert_eq!(last(&sent), Some(vec![]));
         app.prefs.alerts.insert("b".into(), AlertThreshold { warn: Some(90.0), crit: None });
@@ -3792,5 +3884,175 @@ mod tests {
             .textures_delta
             .clear();
         }
+    }
+
+    #[test]
+    fn refresh_tray_fallback_chain() {
+        let mut app = App::new(std::sync::Arc::new(|| {}));
+        app.prefs = Prefs::default();
+        let mk = |id: &str, cat: SensorCategory, unit: SensorUnit| SensorDescriptor {
+            id: id.into(),
+            device: "Dev".into(),
+            name: id.into(),
+            category: cat,
+            unit,
+            min_expected: 0.0,
+            max_expected: 100.0,
+        };
+        fn tray_id(app: &App) -> Option<&str> {
+            app.tray_idx.map(|i| app.sensors[i].d.id.as_str())
+        }
+
+        // 1. CPU package preferred over everything else.
+        app.set_sensors(vec![
+            mk("cpu.0.load.total", SensorCategory::Cpu, SensorUnit::Percent),
+            mk("gpu.0.temp.core", SensorCategory::Gpu, SensorUnit::Celsius),
+            mk("cpu.0.temp.other", SensorCategory::Cpu, SensorUnit::Celsius),
+            mk("cpu.0.temp.tctl", SensorCategory::Cpu, SensorUnit::Celsius),
+            mk("cpu.0.temp.package", SensorCategory::Cpu, SensorUnit::Celsius),
+        ]);
+        app.refresh_tray();
+        assert_eq!(tray_id(&app), Some("cpu.0.temp.package"));
+
+        // 2. Fallback to cpu.0.temp.tctl, then any Cpu+Celsius.
+        app.set_sensors(vec![
+            mk("cpu.0.load.total", SensorCategory::Cpu, SensorUnit::Percent),
+            mk("gpu.0.temp.core", SensorCategory::Gpu, SensorUnit::Celsius),
+            mk("cpu.0.temp.other", SensorCategory::Cpu, SensorUnit::Celsius),
+            mk("cpu.0.temp.tctl", SensorCategory::Cpu, SensorUnit::Celsius),
+        ]);
+        app.refresh_tray();
+        assert_eq!(tray_id(&app), Some("cpu.0.temp.tctl"));
+        app.set_sensors(vec![
+            mk("cpu.0.load.total", SensorCategory::Cpu, SensorUnit::Percent),
+            mk("gpu.0.temp.core", SensorCategory::Gpu, SensorUnit::Celsius),
+            mk("cpu.0.temp.other", SensorCategory::Cpu, SensorUnit::Celsius),
+        ]);
+        app.refresh_tray();
+        assert_eq!(tray_id(&app), Some("cpu.0.temp.other"));
+
+        // 3. Fallback to GPU temp (core -> gpu -> edge -> any Gpu+Celsius).
+        app.set_sensors(vec![
+            mk("cpu.0.load.total", SensorCategory::Cpu, SensorUnit::Percent),
+            mk("gpu.0.temp.other", SensorCategory::Gpu, SensorUnit::Celsius),
+            mk("gpu.0.temp.edge", SensorCategory::Gpu, SensorUnit::Celsius),
+            mk("gpu.0.temp.gpu", SensorCategory::Gpu, SensorUnit::Celsius),
+            mk("gpu.0.temp.core", SensorCategory::Gpu, SensorUnit::Celsius),
+        ]);
+        app.refresh_tray();
+        assert_eq!(tray_id(&app), Some("gpu.0.temp.core"));
+        app.set_sensors(vec![
+            mk("cpu.0.load.total", SensorCategory::Cpu, SensorUnit::Percent),
+            mk("gpu.0.temp.other", SensorCategory::Gpu, SensorUnit::Celsius),
+            mk("gpu.0.temp.edge", SensorCategory::Gpu, SensorUnit::Celsius),
+            mk("gpu.0.temp.gpu", SensorCategory::Gpu, SensorUnit::Celsius),
+        ]);
+        app.refresh_tray();
+        assert_eq!(tray_id(&app), Some("gpu.0.temp.gpu"));
+        app.set_sensors(vec![
+            mk("cpu.0.load.total", SensorCategory::Cpu, SensorUnit::Percent),
+            mk("gpu.0.temp.other", SensorCategory::Gpu, SensorUnit::Celsius),
+            mk("gpu.0.temp.edge", SensorCategory::Gpu, SensorUnit::Celsius),
+        ]);
+        app.refresh_tray();
+        assert_eq!(tray_id(&app), Some("gpu.0.temp.edge"));
+        app.set_sensors(vec![
+            mk("cpu.0.load.total", SensorCategory::Cpu, SensorUnit::Percent),
+            mk("gpu.0.temp.other", SensorCategory::Gpu, SensorUnit::Celsius),
+        ]);
+        app.refresh_tray();
+        assert_eq!(tray_id(&app), Some("gpu.0.temp.other"));
+
+        // 4. Fallback to CPU load (cpu.0.load.total -> any Cpu+Percent).
+        app.set_sensors(vec![
+            mk("cpu.0.load.core.0", SensorCategory::Cpu, SensorUnit::Percent),
+            mk("cpu.0.load.total", SensorCategory::Cpu, SensorUnit::Percent),
+        ]);
+        app.refresh_tray();
+        assert_eq!(tray_id(&app), Some("cpu.0.load.total"));
+        app.set_sensors(vec![mk("cpu.0.load.core.0", SensorCategory::Cpu, SensorUnit::Percent)]);
+        app.refresh_tray();
+        assert_eq!(tray_id(&app), Some("cpu.0.load.core.0"));
+
+        // 5. None if none match.
+        app.set_sensors(vec![mk("ram.0.load", SensorCategory::Memory, SensorUnit::Percent)]);
+        app.refresh_tray();
+        assert_eq!(tray_id(&app), None);
+    }
+
+    #[test]
+    fn usermode_banner_dismisses_for_session_only() {
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        SCREEN.set(vec2(640.0, 480.0));
+        let mut app = App::new(std::sync::Arc::new(|| {}));
+        app.prefs = Prefs::default();
+        app.kernel = Some(KernelStatus::FallbackUserMode {
+            reason: "PawnIO driver not installed".into(),
+            hidden_sensors: vec!["CPU Temperatures".into(), "Motherboard Fans & Voltages".into()],
+        });
+        assert!(!app.usermode_banner_dismissed);
+        frame(&ctx, &mut app, vec![]);
+        // Close button is anchored on the right edge of the banner even at minimum window width (640 px).
+        let dismissed = (10..42).step_by(4).any(|y| {
+            click(&ctx, &mut app, Pos2::new(614.0, y as f32), PointerButton::Primary);
+            app.usermode_banner_dismissed
+        });
+        assert!(dismissed, "clicking banner X must dismiss it for the current session");
+        // Fresh App instance shows the banner again (not persisted in Prefs).
+        let fresh = App::new(std::sync::Arc::new(|| {}));
+        assert!(!fresh.usermode_banner_dismissed);
+    }
+
+    #[test]
+    fn changelog_init_and_modal_close_persists_version() {
+        let dir = std::env::temp_dir().join(format!("hwax-ui-changelog-{}", std::process::id()));
+        let path = dir.join("ui.json");
+        let cur = env!("CARGO_PKG_VERSION");
+
+        // Fresh install: does not open, saves current version.
+        let mut app = App::new(std::sync::Arc::new(|| {}));
+        assert!(!app.changelog_open);
+        app.prefs = Prefs::default().with_path(path.clone());
+        app.init_changelog(cur);
+        assert!(!app.changelog_open);
+        assert_eq!(app.prefs.last_seen_version.as_deref(), Some(cur));
+        assert!(path.exists());
+
+        // Upgrade from existing ui.json without last_seen_version: opens modal.
+        let mut app = App::new(std::sync::Arc::new(|| {}));
+        let mut prefs = Prefs::default().with_path(path.clone());
+        prefs.loaded_from_disk = true;
+        prefs.last_seen_version = None;
+        app.prefs = prefs;
+        app.init_changelog(cur);
+        assert!(app.changelog_open);
+
+        // Closing modal via Esc updates last_seen_version and closes it.
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        SCREEN.set(vec2(980.0, 680.0));
+        frame(&ctx, &mut app, vec![]);
+        frame(
+            &ctx,
+            &mut app,
+            vec![Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Default::default(),
+            }],
+        );
+        assert!(!app.changelog_open);
+        assert_eq!(app.prefs.last_seen_version.as_deref(), Some(cur));
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(saved.contains(&format!(r#""last_seen_version": "{cur}""#)));
+
+        // Re-running init_changelog with the same version does not reopen.
+        app.prefs.loaded_from_disk = true;
+        app.init_changelog(cur);
+        assert!(!app.changelog_open);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
