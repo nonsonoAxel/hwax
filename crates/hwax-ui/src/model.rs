@@ -174,7 +174,7 @@ impl AlertThreshold {
 /// "alerts":{"<id>":{"warn":f64,"crit":f64} | threshold},"favorites":["<id>"],"hidden":["<id>"],
 /// "collapsed_groups":["<key>"],"group_order":["<key>"],"item_order":{"<gkey>":["<ikey>"]},
 /// "interval_ms":u64,"widget_sensors":["<id>"],"widget_pos":[x,y],
-/// "widget_alpha":u8,"widget_horizontal":bool,"show_sensor_ids":bool}`).
+/// "widget_alpha":u8,"widget_horizontal":bool,"show_sensor_ids":bool,"last_seen_version":"<ver>"|null}`).
 pub struct Prefs {
     pub theme: ThemeChoice,
     pub close_to_tray: bool,
@@ -195,6 +195,8 @@ pub struct Prefs {
     pub widget_alpha: u8,
     pub widget_horizontal: bool,
     pub show_sensor_ids: bool,
+    pub last_seen_version: Option<String>,
+    pub loaded_from_disk: bool,
     path: Option<PathBuf>,
 }
 
@@ -220,6 +222,8 @@ impl Default for Prefs {
             widget_alpha: DEFAULT_WIDGET_ALPHA,
             widget_horizontal: false,
             show_sensor_ids: false,
+            last_seen_version: None,
+            loaded_from_disk: false,
             path: None,
         }
     }
@@ -228,8 +232,17 @@ impl Default for Prefs {
 impl Prefs {
     pub fn load() -> Self {
         let path = std::env::var_os("APPDATA").map(|d| PathBuf::from(d).join("HWAX").join("ui.json"));
-        let prefs = path.as_ref().and_then(|p| std::fs::read(p).ok()).map(|b| parse(&b)).unwrap_or_default();
-        Prefs { path, ..prefs }
+        let (prefs, loaded_from_disk) = match path.as_ref().and_then(|p| std::fs::read(p).ok()) {
+            Some(b) => (parse(&b), true),
+            None => (Prefs::default(), false),
+        };
+        Prefs { path, loaded_from_disk, ..prefs }
+    }
+
+    #[cfg(test)]
+    pub fn with_path(mut self, path: PathBuf) -> Self {
+        self.path = Some(path);
+        self
     }
 
     pub fn set_theme(&mut self, t: ThemeChoice) -> Result<(), String> {
@@ -294,6 +307,7 @@ impl Prefs {
             "widget_alpha": self.widget_alpha.clamp(140, 255),
             "widget_horizontal": self.widget_horizontal,
             "show_sensor_ids": self.show_sensor_ids,
+            "last_seen_version": self.last_seen_version,
         }))
         .map_err(|e| e.to_string())?;
         path.parent()
@@ -383,6 +397,30 @@ fn parse_alert(val: &serde_json::Value) -> Option<AlertThreshold> {
     AlertThreshold { warn, crit }.sanitized()
 }
 
+const MAX_VERSION_CHARS: usize = 32;
+
+fn parse_semver(s: &str) -> Option<[u64; 3]> {
+    let mut v = [0; 3];
+    for (slot, p) in v.iter_mut().zip(s.trim_start_matches('v').splitn(3, '.')) {
+        *slot = p[..p.bytes().take_while(u8::is_ascii_digit).count()].parse().ok()?;
+    }
+    Some(v)
+}
+
+/// Shows the post-update changelog only when upgrading from an existing `ui.json` to a newer version.
+pub fn should_show_changelog(loaded_from_disk: bool, last_seen: Option<&str>, current: &str) -> bool {
+    if !loaded_from_disk {
+        return false;
+    }
+    let Some(prev) = last_seen.map(str::trim).filter(|s| !s.is_empty()) else {
+        return last_seen.is_none();
+    };
+    match (parse_semver(prev), parse_semver(current)) {
+        (Some(p), Some(c)) => c > p,
+        _ => prev != current,
+    }
+}
+
 fn parse(bytes: &[u8]) -> Prefs {
     let v = serde_json::from_slice::<serde_json::Value>(bytes).unwrap_or_default();
     let flag = |k, def| v.get(k).and_then(serde_json::Value::as_bool).unwrap_or(def);
@@ -456,6 +494,12 @@ fn parse(bytes: &[u8]) -> Prefs {
         .and_then(serde_json::Value::as_u64)
         .map(|a| a.clamp(140, 255) as u8)
         .unwrap_or(DEFAULT_WIDGET_ALPHA);
+    let last_seen_version = v
+        .get("last_seen_version")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.chars().take(MAX_VERSION_CHARS).collect());
     Prefs {
         theme,
         close_to_tray: flag("close_to_tray", false),
@@ -476,6 +520,8 @@ fn parse(bytes: &[u8]) -> Prefs {
         widget_alpha,
         widget_horizontal: flag("widget_horizontal", false),
         show_sensor_ids: flag("show_sensor_ids", false),
+        last_seen_version,
+        loaded_from_disk: false,
         path: None,
     }
 }
@@ -1530,5 +1576,51 @@ mod tests {
                 ValueStatus::Cool
             );
         }
+    }
+
+    #[test]
+    fn last_seen_version_roundtrip_and_changelog_logic() {
+        let dir = std::env::temp_dir().join(format!("hwax-changelog-prefs-{}", std::process::id()));
+        let path = dir.join("ui.json");
+        let p = Prefs {
+            path: Some(path.clone()),
+            last_seen_version: Some("0.5.1".into()),
+            loaded_from_disk: true,
+            ..Prefs::default()
+        };
+        p.save().unwrap();
+        let raw = std::fs::read(&path).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let raw_str = std::str::from_utf8(&raw).unwrap();
+        assert!(!raw_str.contains("loaded_from_disk"), "loaded_from_disk must not be serialized");
+        let loaded = parse(&raw);
+        assert_eq!(loaded.last_seen_version.as_deref(), Some("0.5.1"));
+        assert!(!loaded.loaded_from_disk);
+
+        // Trim, empty, non-string, invalid JSON, truncation.
+        assert_eq!(parse(br#"{"last_seen_version":"  0.5.0  "}"#).last_seen_version.as_deref(), Some("0.5.0"));
+        assert_eq!(parse(br#"{"last_seen_version":""}"#).last_seen_version, None);
+        assert_eq!(parse(br#"{"last_seen_version":"   "}"#).last_seen_version, None);
+        assert_eq!(parse(br#"{"last_seen_version":123}"#).last_seen_version, None);
+        assert_eq!(parse(br#"{"last_seen_version":null}"#).last_seen_version, None);
+        assert_eq!(parse(b"{not json").last_seen_version, None);
+        let long = format!(r#"{{"last_seen_version":"{}"}}"#, "1".repeat(50));
+        assert_eq!(parse(long.as_bytes()).last_seen_version.as_deref().map(str::len), Some(32));
+
+        // Clean install -> never show.
+        assert!(!should_show_changelog(false, None, "0.5.1"));
+        assert!(!should_show_changelog(false, Some("0.5.0"), "0.5.1"));
+        // Existing ui.json from <= 0.5.0 without last_seen_version -> show.
+        assert!(should_show_changelog(true, None, "0.5.1"));
+        // Semver upgrade / same / downgrade / v-prefix.
+        assert!(should_show_changelog(true, Some("0.5.0"), "0.5.1"));
+        assert!(!should_show_changelog(true, Some("0.5.0"), "0.5.0"));
+        assert!(!should_show_changelog(true, Some("0.6.0"), "0.5.0"));
+        assert!(!should_show_changelog(true, Some("v0.5.0"), "0.5.0"));
+        assert!(should_show_changelog(true, Some("v0.5.0"), "0.5.1"));
+        // Empty string and non-semver fallback.
+        assert!(!should_show_changelog(true, Some(""), "0.5.1"));
+        assert!(should_show_changelog(true, Some("nightly"), "0.5.1"));
+        assert!(!should_show_changelog(true, Some("nightly"), "nightly"));
     }
 }

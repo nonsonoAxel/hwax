@@ -124,6 +124,10 @@ pub struct Tr {
     pub waiting_list: &'static str,
     pub connecting_daemon: &'static str,
     pub usermode: &'static str,
+    pub dismiss_banner: &'static str,
+    pub changelog_title: fn(&str) -> String,
+    pub changelog_close: &'static str,
+    pub changelog_items: &'static [&'static str],
     pub hidden_sensors: fn(&str) -> String,
     pub hidden: [&'static str; 5],
     pub reasons: [&'static str; 7],
@@ -578,6 +582,17 @@ pub static IT: Tr = Tr {
     waiting_list: "In attesa della lista sensori…",
     connecting_daemon: "Connessione al daemon HWAX…",
     usermode: "Modalità User-Mode attiva: PawnIO non rilevato.",
+    dismiss_banner: "Nascondi per questa sessione",
+    changelog_title: |v| format!("Novità in HWAX {v}"),
+    changelog_close: "Chiudi",
+    changelog_items: &[
+        "Istanza singola della UI e chiusura pulita (\"Chiudi nell'area di notifica\" disattivato di default).",
+        "Installazione e disinstallazione di PawnIO dalle Impostazioni con verifica firma.",
+        "Nomi dei sensori e dei gruppi tradotti in italiano.",
+        "Valore dell'icona nella barra con fallback automatico (temp. CPU → temp. GPU → carico CPU).",
+        "Banner user-mode chiudibile per la sessione corrente.",
+        "Soglie di avviso (giallo) e critiche (rosso) più chiare, pulsante \"GitHub\" per gli aggiornamenti.",
+    ],
     hidden_sensors: |l| format!("Sensori nascosti: {l}."),
     hidden: ["temperature CPU", "potenza CPU", "frequenze e potenza per core", "ventole e tensioni della scheda madre", "temperature della RAM"],
     reasons: [
@@ -596,7 +611,7 @@ pub static IT: Tr = Tr {
     update_failed: |e| format!("Aggiornamento non riuscito: {e}."),
     install: "Installa",
     install_tip: "Scarica l'installer, ne verifica lo SHA-256 e lo avvia (richiede conferma di amministratore).",
-    download: "Scarica",
+    download: "GitHub",
     start_failed: "impossibile avviare il download",
     temp_file: |e| format!("file temporaneo: {e}"),
     download_failed: |e| format!("download non riuscito: {e}"),
@@ -660,7 +675,7 @@ pub static IT: Tr = Tr {
     autostart: "Avvia con Windows",
     autostart_sub: "Apre HWAX nascosto vicino all'orologio quando accedi a Windows.",
     tray_value: "Valore nell'icona",
-    tray_auto: "Automatico (temperatura CPU)",
+    tray_auto: "Automatico (temp. CPU / GPU / carico CPU)",
     tray_none: "Nessuno (logo)",
     tray_value_sub: "Disegna il valore (intero, 0-999) nell'icona vicino all'orologio; colore ambra/rosso in base alla soglia.",
     daemon_down: "Daemon non connesso",
@@ -753,6 +768,17 @@ pub static EN: Tr = Tr {
     waiting_list: "Waiting for the sensor list…",
     connecting_daemon: "Connecting to the HWAX daemon…",
     usermode: "User-mode active: PawnIO not detected.",
+    dismiss_banner: "Dismiss for this session",
+    changelog_title: |v| format!("What's new in HWAX {v}"),
+    changelog_close: "Close",
+    changelog_items: &[
+        "Single UI instance and clean exit (\"Close to the notification area\" disabled by default).",
+        "Install and uninstall PawnIO from Settings with signature verification.",
+        "Sensor and group names localized in Italian.",
+        "Tray icon value with automatic fallback (CPU temp → GPU temp → CPU load).",
+        "User-mode banner dismissible for the current session.",
+        "Clearer warning (amber) and critical (red) thresholds, \"GitHub\" button for updates.",
+    ],
     hidden_sensors: |l| format!("Hidden sensors: {l}."),
     hidden: ["CPU temperatures", "CPU power", "per-core clocks and power", "motherboard fans and voltages", "RAM temperatures"],
     reasons: [
@@ -771,7 +797,7 @@ pub static EN: Tr = Tr {
     update_failed: |e| format!("Update failed: {e}."),
     install: "Install",
     install_tip: "Downloads the installer, verifies its SHA-256 and runs it (requires administrator confirmation).",
-    download: "Download",
+    download: "GitHub",
     start_failed: "could not start the download",
     temp_file: |e| format!("temporary file: {e}"),
     download_failed: |e| format!("download failed: {e}"),
@@ -835,7 +861,7 @@ pub static EN: Tr = Tr {
     autostart: "Start with Windows",
     autostart_sub: "Opens HWAX hidden next to the clock when you sign in to Windows.",
     tray_value: "Value in the icon",
-    tray_auto: "Automatic (CPU temperature)",
+    tray_auto: "Automatic (CPU / GPU temp / CPU load)",
     tray_none: "None (logo)",
     tray_value_sub: "Draws the value (integer, 0-999) in the icon next to the clock; amber/red color depending on the threshold.",
     daemon_down: "Daemon not connected",
@@ -909,6 +935,10 @@ mod tests {
                 t.auto_record,
                 t.auto_record_sub,
                 t.usermode,
+                t.dismiss_banner,
+                t.changelog_close,
+                t.download,
+                t.tray_auto,
                 t.install_tip,
                 t.pawnio_sub,
                 t.pawnio_manage_label,
@@ -966,8 +996,11 @@ mod tests {
             ];
             let lists = t.columns.iter().chain(&t.hidden).chain(&t.reasons).chain(&t.themes).chain(&fixed);
             assert!(lists.clone().all(|s| !s.is_empty()) && lists.count() > 30);
+            assert_eq!(t.download, "GitHub");
+            assert!(!t.changelog_items.is_empty() && t.changelog_items.iter().all(|s| !s.is_empty()));
             assert!(
                 (t.update_available)("9.9.9").contains("9.9.9")
+                    && (t.changelog_title)("0.5.1").contains("0.5.1")
                     && (t.balloon_body)("D", "T", "U").contains(['D', 'T', 'U'])
                     && (t.alert_crit_body)("D", "T", "U").contains(['D', 'T', 'U'])
                     && (t.alert_warn_chip)("75", "°C").contains("75")
