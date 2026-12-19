@@ -5,6 +5,7 @@ mod diag;
 mod instance;
 mod model;
 mod net;
+mod pawnio_mgr;
 mod raster;
 mod record;
 mod shell;
@@ -194,6 +195,9 @@ struct App {
     pending_settings: bool,
     autostart: bool,
     updater: Option<update::Updater>,
+    pawnio_mgr: Option<pawnio_mgr::PawnIoMgr>,
+    pawnio_installed: bool,
+    pending_pawnio_uninstall: Option<Instant>,
     rec: Option<record::Recorder>,
     last_csv: Option<PathBuf>,
     auto_rec: AutoRecord,
@@ -222,7 +226,7 @@ const SYS_THEME_EVERY: Duration = Duration::from_secs(3);
 
 impl App {
     fn new(wake: shell::Waker) -> Self {
-        let (tx, rx) = net::spawn(wake);
+        let (tx, rx) = net::spawn(wake.clone());
         let prefs = Prefs::load();
         let collapsed: HashSet<String> = prefs.collapsed_groups.iter().cloned().collect();
         App {
@@ -259,6 +263,9 @@ impl App {
             pending_settings: false,
             autostart: autostart::enabled(),
             updater: None,
+            pawnio_mgr: Some(pawnio_mgr::PawnIoMgr::new(wake.clone())),
+            pawnio_installed: if cfg!(test) { false } else { pawnio_mgr::is_installed() },
+            pending_pawnio_uninstall: None,
             rec: None,
             last_csv: None,
             auto_rec: AutoRecord::default(),
@@ -1360,12 +1367,47 @@ impl App {
         let can = note.is_none() && !self.pending_settings;
         let cur = self.daemon.unwrap_or_default();
         let mut set = (None, None);
+        let mut pawnio_click: Option<pawnio_mgr::Action> = None;
         let pawnio_status = match &self.kernel {
             Some(KernelStatus::Active { driver }) => Some(((t.pawnio_active)(driver), p.ok)),
             Some(KernelStatus::FallbackUserMode { reason, .. }) => {
                 Some(((t.pawnio_inactive)(&t.reason(reason)), p.warn))
             }
             None => None,
+        };
+        let pawnio_active = matches!(self.kernel, Some(KernelStatus::Active { .. }));
+        let show_uninstall = self.pawnio_installed || pawnio_active;
+        let waiting_uninstall = self.pending_pawnio_uninstall.is_some();
+        let mgr_op = self.pawnio_mgr.as_ref().map_or(&pawnio_mgr::PawnIoOp::Idle, pawnio_mgr::PawnIoMgr::op);
+        let pawnio_busy = waiting_uninstall || matches!(mgr_op, pawnio_mgr::PawnIoOp::Busy(..));
+        let pawnio_op_note: Option<(String, Color32)> = if waiting_uninstall {
+            Some((t.pawnio_uninstalling_wait.into(), p.warn))
+        } else {
+            match mgr_op {
+                pawnio_mgr::PawnIoOp::Idle => None,
+                pawnio_mgr::PawnIoOp::Busy(pawnio_mgr::Action::Install, Some(pct)) => {
+                    Some(((t.pawnio_installing_pct)(*pct), p.warn))
+                }
+                pawnio_mgr::PawnIoOp::Busy(pawnio_mgr::Action::Install, None) => {
+                    Some((t.pawnio_installing.into(), p.warn))
+                }
+                pawnio_mgr::PawnIoOp::Busy(pawnio_mgr::Action::Uninstall, _) => {
+                    Some((t.pawnio_uninstalling.into(), p.warn))
+                }
+                pawnio_mgr::PawnIoOp::Done { action: pawnio_mgr::Action::Install, reboot: false } => {
+                    Some((t.pawnio_installed_ok.into(), p.ok))
+                }
+                pawnio_mgr::PawnIoOp::Done { action: pawnio_mgr::Action::Install, reboot: true } => {
+                    Some((t.pawnio_installed_reboot.into(), p.warn))
+                }
+                pawnio_mgr::PawnIoOp::Done { action: pawnio_mgr::Action::Uninstall, reboot: false } => {
+                    Some((t.pawnio_uninstalled_ok.into(), p.ok))
+                }
+                pawnio_mgr::PawnIoOp::Done { action: pawnio_mgr::Action::Uninstall, reboot: true } => {
+                    Some((t.pawnio_uninstalled_reboot.into(), p.warn))
+                }
+                pawnio_mgr::PawnIoOp::Failed(e) => Some(((t.pawnio_action_failed)(e), p.bad)),
+            }
         };
         theme::card(ui, t.sections[3], |ui| {
             let mut notes = vec![(t.external_access_sub, dim)];
@@ -1383,9 +1425,42 @@ impl App {
                     set.1 = Some(!cur.pawnio_enabled);
                 }
             });
+            let tip = if show_uninstall { t.pawnio_uninstall_tip } else { t.pawnio_install_tip };
+            let btn_label = if show_uninstall { t.pawnio_uninstall_btn } else { t.pawnio_install_btn };
+            let mut notes: Vec<(&str, egui::Color32)> = Vec::with_capacity(3);
+            notes.push((t.pawnio_manage_sub, dim));
+            notes.push((tip, dim));
+            notes.extend(pawnio_op_note.as_ref().map(|(s, c)| (s.as_str(), *c)));
+            theme::setting_row(ui, false, t.pawnio_manage_label, &notes, 160.0, |ui| {
+                if ui.add_enabled(!pawnio_busy, egui::Button::new(btn_label)).on_hover_text(tip).clicked() {
+                    pawnio_click = Some(if show_uninstall {
+                        pawnio_mgr::Action::Uninstall
+                    } else {
+                        pawnio_mgr::Action::Install
+                    });
+                }
+            });
         });
         if set != (None, None) {
             self.send_settings(set.0, set.1);
+        }
+        if !cfg!(test) {
+            match pawnio_click {
+                Some(pawnio_mgr::Action::Install) => {
+                    if let Some(mgr) = &mut self.pawnio_mgr {
+                        mgr.start_install();
+                    }
+                }
+                Some(pawnio_mgr::Action::Uninstall) => {
+                    if live && self.daemon.is_some_and(|d| d.pawnio_enabled) {
+                        self.send_settings(None, Some(false));
+                        self.pending_pawnio_uninstall = Some(Instant::now());
+                    } else if let Some(mgr) = &mut self.pawnio_mgr {
+                        mgr.start_uninstall();
+                    }
+                }
+                None => {}
+            }
         }
         let mut export = false;
         let mut show_ids_flip = false;
@@ -3018,6 +3093,41 @@ impl shell::App for App {
         self.drain();
         if let Some(u) = &mut self.updater {
             u.poll();
+        }
+        if let Some((action, reboot)) = self.pawnio_mgr.as_mut().and_then(pawnio_mgr::PawnIoMgr::poll) {
+            match action {
+                pawnio_mgr::Action::Install => {
+                    self.pawnio_installed = if cfg!(test) { true } else { pawnio_mgr::is_installed() };
+                    if matches!(self.conn, Conn::Connected) && !reboot {
+                        if self.daemon.is_some_and(|d| !d.pawnio_enabled) {
+                            self.send_settings(None, Some(true));
+                        } else {
+                            self.request_refresh(Instant::now());
+                        }
+                    }
+                }
+                pawnio_mgr::Action::Uninstall => {
+                    self.pawnio_installed = if cfg!(test) { false } else { pawnio_mgr::is_installed() };
+                    if matches!(self.conn, Conn::Connected) {
+                        self.request_refresh(Instant::now());
+                    }
+                }
+            }
+        }
+        if let Some(since) = self.pending_pawnio_uninstall {
+            let ready = self.daemon.is_some_and(|d| !d.pawnio_enabled)
+                || !matches!(self.conn, Conn::Connected)
+                || since.elapsed() >= Duration::from_secs(2);
+            if ready {
+                self.pending_pawnio_uninstall = None;
+                if !cfg!(test) {
+                    if let Some(mgr) = &mut self.pawnio_mgr {
+                        mgr.start_uninstall();
+                    }
+                }
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(100));
+            }
         }
         if self.prefs_save_at.is_some_and(|at| Instant::now() >= at) {
             self.flush_prefs();

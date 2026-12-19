@@ -224,7 +224,7 @@ fn download_and_launch(asset: &Asset, version: &str, progress: impl Fn(u8)) -> R
     }
 }
 
-fn sha256_hex(r: &mut impl Read) -> Option<String> {
+pub(crate) fn sha256_hex(r: &mut impl Read) -> Option<String> {
     // SAFETY: handles are owned here and released on every path; buffers are valid for the lengths passed.
     unsafe {
         let (mut alg, mut hash) = (null_mut::<c_void>(), null_mut::<c_void>());
@@ -270,7 +270,7 @@ fn handle(h: *mut c_void) -> Option<Handle> {
 }
 
 /// Small JSON GET: 200 only, body capped at `MAX_BODY`. Any failure → `None`.
-fn get(host: &str, path: &str) -> Option<Vec<u8>> {
+pub(crate) fn get(host: &str, path: &str) -> Option<Vec<u8>> {
     let mut out = Vec::new();
     fetch(host, path, "Accept: application/vnd.github+json", |c, _| {
         out.extend_from_slice(c);
@@ -281,7 +281,7 @@ fn get(host: &str, path: &str) -> Option<Vec<u8>> {
 }
 
 /// HTTPS GET (WinHTTP follows https redirects itself), 200 only. `on(chunk, content_length_or_0)` returns false to abort.
-fn fetch(host: &str, path: &str, accept: &str, mut on: impl FnMut(&[u8], u64) -> bool) -> Result<(), &'static str> {
+pub(crate) fn fetch(host: &str, path: &str, accept: &str, mut on: impl FnMut(&[u8], u64) -> bool) -> Result<(), &'static str> {
     // SAFETY: every pointer passed is valid for the call; handles are closed by `Handle`.
     unsafe {
         let ua = wide(concat!("HWAX/", env!("CARGO_PKG_VERSION")));
