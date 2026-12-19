@@ -76,6 +76,7 @@ struct IoQuery {
     read: Counter,
     write: Counter,
     active: Counter,
+    active_is_idle: bool,
 }
 
 #[derive(Default)]
@@ -288,13 +289,20 @@ fn disk_index(instance: &str) -> Option<u32> {
     instance.split_whitespace().next()?.parse().ok()
 }
 
+fn active_from_idle(idle_pct: f64) -> Option<f64> {
+    idle_pct.is_finite().then(|| (100.0 - idle_pct).clamp(0.0, 100.0))
+}
+
 fn io_query() -> Result<IoQuery> {
     let q = Query::open()?;
     let read = q.add(r"\PhysicalDisk(*)\Disk Read Bytes/sec")?;
     let write = q.add(r"\PhysicalDisk(*)\Disk Write Bytes/sec")?;
-    let active = q.add(r"\PhysicalDisk(*)\% Disk Time")?;
+    let (active, active_is_idle) = match q.add(r"\PhysicalDisk(*)\% Idle Time") {
+        Ok(c) => (c, true),
+        Err(_) => (q.add(r"\PhysicalDisk(*)\% Disk Time")?, false),
+    };
     q.collect();
-    Ok(IoQuery { q, read, write, active })
+    Ok(IoQuery { q, read, write, active, active_is_idle })
 }
 
 impl HardwareProvider for Storage {
@@ -379,7 +387,21 @@ impl HardwareProvider for Storage {
                     };
                     let id = format!("storage.{n}.{suffix}");
                     if requested.contains(&id) {
-                        let val = if clamp_pct { v.clamp(0.0, 100.0) } else { v / MIB };
+                        let val = if clamp_pct {
+                            if io.active_is_idle {
+                                let Some(val) = active_from_idle(v) else {
+                                    continue;
+                                };
+                                val
+                            } else {
+                                if !v.is_finite() {
+                                    continue;
+                                }
+                                v.clamp(0.0, 100.0)
+                            }
+                        } else {
+                            v / MIB
+                        };
                         out.insert(id, val);
                     }
                 }
@@ -528,6 +550,19 @@ mod tests {
         set_ata_attr(&mut page, 1, 190, 200);
         finish_ata_checksum(&mut page);
         assert_eq!(parse_ata_smart(&page), None);
+    }
+
+    #[test]
+    fn active_from_idle_bounds_and_inversion() {
+        assert_eq!(active_from_idle(0.0), Some(100.0));
+        assert_eq!(active_from_idle(100.0), Some(0.0));
+        let v = active_from_idle(80.1).unwrap();
+        assert!((v - 19.9).abs() < 1e-9, "expected ~19.9, got {v}");
+        assert_eq!(active_from_idle(102.5), Some(0.0));
+        assert_eq!(active_from_idle(-5.0), Some(100.0));
+        assert_eq!(active_from_idle(f64::NAN), None);
+        assert_eq!(active_from_idle(f64::INFINITY), None);
+        assert_eq!(active_from_idle(f64::NEG_INFINITY), None);
     }
 }
 

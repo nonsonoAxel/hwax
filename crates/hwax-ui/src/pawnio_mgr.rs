@@ -197,6 +197,11 @@ pub fn install_location() -> Option<PathBuf> {
 /// Returns true if PawnIO's registered `InstallLocation` contains `uninstall.exe` or `PawnIOLib.dll` as a normal file.
 pub fn is_installed() -> bool {
     let Some(dir) = install_location() else { return false };
+    let dir_ok = std::fs::symlink_metadata(&dir)
+        .is_ok_and(|m| m.is_dir() && (m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) == 0);
+    if !dir_ok {
+        return false;
+    }
     ["uninstall.exe", "PawnIOLib.dll"].iter().any(|name| {
         let p = dir.join(name);
         std::fs::symlink_metadata(&p)
@@ -307,6 +312,11 @@ fn install_flow(progress: impl Fn(u8)) -> Result<bool, String> {
 
 fn uninstall_flow() -> Result<bool, String> {
     let dir = install_location().ok_or_else(|| tr().pawnio_not_found.to_owned())?;
+    let dir_ok = std::fs::symlink_metadata(&dir)
+        .is_ok_and(|m| m.is_dir() && (m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) == 0);
+    if !dir_ok {
+        return Err(tr().pawnio_not_found.into());
+    }
     let path = dir.join("uninstall.exe");
     let meta = std::fs::symlink_metadata(&path).map_err(|_| tr().pawnio_not_found.to_owned())?;
     if !meta.is_file() || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
@@ -446,5 +456,27 @@ mod tests {
         let _guard = TempGuard(path.clone());
         std::fs::write(&path, b"not a signed PE binary").unwrap();
         assert!(verify_authenticode(&path).is_err());
+    }
+
+    #[test]
+    fn verify_authenticode_accepts_signed_binary_while_read_locked() {
+        // `WTD_CHOICE_FILE` validates embedded Authenticode signatures only:
+        // - `C:\Program Files\PawnIO\uninstall.exe` is embedded-signed (`SignatureType = Authenticode`,
+        //   namazso.eu) and returns `S_OK` (0x00000000) both alone and while locked with `FILE_SHARE_READ`.
+        // - `C:\Windows\System32\notepad.exe` is catalog-signed (`SignatureType = Catalog`, Microsoft Windows),
+        //   so `WinVerifyTrust` with `WTD_CHOICE_FILE` returns `TRUST_E_NOSIGNATURE` (0x800B0100) with or
+        //   without `WTD_CACHE_ONLY_URL_RETRIEVAL`. PawnIO setup/uninstaller binaries are embedded-signed.
+        let path = Path::new(r"C:\Program Files\PawnIO\uninstall.exe");
+        if !path.is_file() {
+            eprintln!("skipping: {} not present on this machine", path.display());
+            return;
+        }
+        assert!(verify_authenticode(path).is_ok(), "alone failed for {}", path.display());
+        let _held = File::options()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(path)
+            .unwrap_or_else(|e| panic!("failed to open {} with FILE_SHARE_READ: {e}", path.display()));
+        assert!(verify_authenticode(path).is_ok(), "locked failed for {}", path.display());
     }
 }
