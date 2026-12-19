@@ -46,7 +46,11 @@ pub fn set(on: bool) -> Result<(), String> {
                 (cmd.len() * 2) as u32,
             )
         };
-        return if rc == 0 { Ok(()) } else { Err(os_err(rc)) };
+        if rc != 0 {
+            return Err(os_err(rc));
+        }
+        let _ = legacy_lnk().map(std::fs::remove_file);
+        return Ok(());
     }
     let rc = unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, key.as_ptr(), name.as_ptr()) };
     if rc != 0 && rc != ERROR_FILE_NOT_FOUND {

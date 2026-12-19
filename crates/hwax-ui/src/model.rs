@@ -202,7 +202,7 @@ impl Default for Prefs {
     fn default() -> Self {
         Prefs {
             theme: ThemeChoice::default(),
-            close_to_tray: true,
+            close_to_tray: false,
             check_updates: true,
             notify_alerts: true,
             auto_record: false,
@@ -458,7 +458,7 @@ fn parse(bytes: &[u8]) -> Prefs {
         .unwrap_or(DEFAULT_WIDGET_ALPHA);
     Prefs {
         theme,
-        close_to_tray: flag("close_to_tray", true),
+        close_to_tray: flag("close_to_tray", false),
         check_updates: flag("check_updates", true),
         notify_alerts: flag("notify_alerts", true),
         auto_record: flag("auto_record", false),
@@ -1095,7 +1095,7 @@ mod tests {
             let d = parse(bad);
             assert_eq!(
                 (d.theme, d.close_to_tray, d.check_updates, d.auto_record),
-                (ThemeChoice::Dark, true, true, false)
+                (ThemeChoice::Dark, false, true, false)
             );
             assert_eq!(
                 (d.interval_ms, d.widget_alpha, d.widget_horizontal, d.show_sensor_ids),
@@ -1103,6 +1103,7 @@ mod tests {
             );
         }
         assert!(!parse(br#"{"show_sensor_ids":"yes"}"#).show_sensor_ids);
+        assert!(parse(br#"{"close_to_tray":true}"#).close_to_tray);
         // Backward-compatible legacy numeric alerts + new object alerts + invalid entries filtered out.
         let l = parse(
             br#"{"theme":"light","close_to_tray":false,"notify_alerts":false,"auto_record":true,"tray_sensor":"","alerts":{"a":90,"b":"x","c":{"warn":70,"crit":85},"d":{"warn":null,"crit":"bad"},"e":{"crit":95}}}"#,

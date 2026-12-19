@@ -50,6 +50,7 @@ struct Inner {
     icon: Cell<HICON>,
     tip: RefCell<String>,
     taskbar_created: u32,
+    show_existing: u32,
 }
 
 pub struct Tray {
@@ -202,6 +203,7 @@ impl Tray {
                 icon: Cell::new(icon),
                 tip: RefCell::new("HWAX".into()),
                 taskbar_created: RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()),
+                show_existing: crate::instance::show_message_id(),
             });
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, &*inner as *const Inner as isize);
             add(hwnd, icon, "HWAX");
@@ -252,6 +254,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
     if let Some(t) = unsafe { (GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const Inner).as_ref() } {
         if msg == t.taskbar_created {
             add(hwnd, t.icon.get(), &t.tip.borrow());
+            return 0;
+        }
+        if t.show_existing != 0 && msg == t.show_existing {
+            let _ = t.proxy.send_event(Ev::Show);
             return 0;
         }
         if msg == CALLBACK {

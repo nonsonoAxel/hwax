@@ -2,6 +2,7 @@
 
 mod autostart;
 mod diag;
+mod instance;
 mod model;
 mod net;
 mod raster;
@@ -3139,8 +3140,11 @@ impl shell::App for App {
 }
 
 fn main() -> Result<(), winit::error::EventLoopError> {
-    diag::init();
     let start_hidden = std::env::args().any(|a| a == "--tray");
+    let Some(_instance_guard) = instance::acquire(start_hidden) else {
+        return Ok(());
+    };
+    diag::init();
     let opts = shell::Options { title: "HWAX", size: [1120.0, 680.0], min_size: [640.0, 360.0], start_hidden };
     shell::run(opts, |ctx, wake, quit| {
         theme::install(ctx);
