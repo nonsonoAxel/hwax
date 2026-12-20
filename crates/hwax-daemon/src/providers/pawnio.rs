@@ -266,10 +266,11 @@ fn intel_model() -> u32 {
     ((sig >> 4) & 0xF) | (((sig >> 16) & 0xF) << 4)
 }
 
-/// Haswell-X, Broadwell-X, Skylake-X/Cascade/Cooper Lake, Ice Lake-X/D: the DRAM RAPL domain counts in a fixed
-/// 15.3 µJ unit (2^-16 J) instead of the unit MSR's ESU (Linux intel_rapl `rapl_defaults_hsw_server`).
+/// Haswell-X, Broadwell-X, Skylake-X/Cascade/Cooper Lake, Ice Lake-X/D, Xeon Phi KNL/KNM: the DRAM RAPL domain
+/// counts in a fixed 15.3 µJ unit instead of the unit MSR's ESU (Linux intel_rapl_msr.c `rapl_defaults_hsw_server`,
+/// `.dram_domain_energy_unit = 15300` nJ).
 fn intel_dram_fixed_unit(model: u32) -> bool {
-    matches!(model, 0x3F | 0x4F | 0x55 | 0x6A | 0x6C)
+    matches!(model, 0x3F | 0x4F | 0x55 | 0x6A | 0x6C | 0x57 | 0x85)
 }
 
 /// The SMBus controller is the CPU vendor's chipset: Intel PCH (i801) vs AMD FCH (PIIX4).
@@ -608,7 +609,7 @@ impl PawnCpu {
                 for (msr, id, name, max) in INTEL_RAPL_DOMAINS {
                     if let Some(mut e) = Energy::new_active(&m, INTEL_RAPL_UNIT, msr) {
                         if msr == INTEL_DRAM_ENERGY && intel_dram_fixed_unit(intel_model()) {
-                            e.unit_j = 0.5f64.powi(16);
+                            e.unit_j = 15.3e-6;
                         }
                         out.push(desc(id.into(), &device, name, Cat, SensorUnit::Watt, 0.0, max));
                         self.rapl.push((id, e));
@@ -669,6 +670,8 @@ mod tests {
     fn dram_rapl_unit_models() {
         assert!(intel_dram_fixed_unit(0x55));
         assert!(intel_dram_fixed_unit(0x4F));
+        assert!(intel_dram_fixed_unit(0x57));
+        assert!(intel_dram_fixed_unit(0x85));
         assert!(!intel_dram_fixed_unit(0x9E));
         assert!(!intel_dram_fixed_unit(0xA7));
     }
