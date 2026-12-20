@@ -252,6 +252,17 @@ pub struct Tr {
     pub widget_remove: &'static str,
     pub widget_full: &'static str,
     pub widget_empty: &'static str,
+    pub tray_no_favorites: &'static str,
+    pub svc_fix_btn: &'static str,
+    pub svc_fix_tip: &'static str,
+    pub svc_fix_busy: &'static str,
+    pub svc_started: &'static str,
+    pub svc_installed: &'static str,
+    pub svc_running: &'static str,
+    pub svc_failed: fn(&str) -> String,
+    pub svc_exit_code: fn(u32) -> String,
+    pub svc_bad_location: &'static str,
+    pub svc_daemon_missing: &'static str,
 }
 
 fn contains_ci(haystack: &str, needle: &str) -> bool {
@@ -886,6 +897,17 @@ pub static IT: Tr = Tr {
     widget_remove: "Rimuovi dal widget",
     widget_full: "Massimo 6 sensori nel widget",
     widget_empty: "Clic destro su un sensore per aggiungerlo",
+    tray_no_favorites: "Nessun preferito (★ su un sensore)",
+    svc_fix_btn: "Avvia / ripara servizio",
+    svc_fix_tip: "Avvia il servizio HWAX se è fermo o lo registra di nuovo se manca. Windows chiederà conferma di amministratore (UAC).",
+    svc_fix_busy: "Operazione sul servizio HWAX in corso…",
+    svc_started: "Servizio HWAX avviato: riconnessione…",
+    svc_installed: "Servizio HWAX registrato e avviato: riconnessione…",
+    svc_running: "Il servizio HWAX è già in esecuzione: nuovo tentativo di connessione…",
+    svc_failed: |e| format!("Servizio HWAX: {e}"),
+    svc_exit_code: |c| format!("comando terminato con codice {c}."),
+    svc_bad_location: "HWAX non è installato in Programmi: riesegui il setup per registrare il servizio.",
+    svc_daemon_missing: "hwax-daemon.exe non trovato nella cartella di HWAX: riesegui il setup.",
 };
 
 pub static EN: Tr = Tr {
@@ -1074,6 +1096,17 @@ pub static EN: Tr = Tr {
     widget_remove: "Remove from widget",
     widget_full: "Maximum 6 sensors in widget",
     widget_empty: "Right-click a sensor to add it",
+    tray_no_favorites: "No favorites (★ a sensor)",
+    svc_fix_btn: "Start / repair service",
+    svc_fix_tip: "Starts the HWAX service if it is stopped, or registers it again if it is missing. Windows will ask for administrator approval (UAC).",
+    svc_fix_busy: "Working on the HWAX service…",
+    svc_started: "HWAX service started: reconnecting…",
+    svc_installed: "HWAX service registered and started: reconnecting…",
+    svc_running: "The HWAX service is already running: retrying the connection…",
+    svc_failed: |e| format!("HWAX service: {e}"),
+    svc_exit_code: |c| format!("command exited with code {c}."),
+    svc_bad_location: "HWAX is not installed in Program Files: run the setup again to register the service.",
+    svc_daemon_missing: "hwax-daemon.exe not found in the HWAX folder: run the setup again.",
 };
 
 #[cfg(test)]
@@ -1160,6 +1193,15 @@ mod tests {
                 t.widget_layout,
                 t.widget_vertical,
                 t.widget_horizontal,
+                t.tray_no_favorites,
+                t.svc_fix_btn,
+                t.svc_fix_tip,
+                t.svc_fix_busy,
+                t.svc_started,
+                t.svc_installed,
+                t.svc_running,
+                t.svc_bad_location,
+                t.svc_daemon_missing,
             ];
             let lists = t.columns.iter().chain(&t.hidden).chain(&t.reasons).chain(&t.themes).chain(&fixed);
             assert!(lists.clone().all(|s| !s.is_empty()) && lists.count() > 30);
@@ -1180,6 +1222,8 @@ mod tests {
                     && (t.pawnio_installing_pct)(42).contains("42")
                     && (t.pawnio_action_failed)("err").contains("err")
                     && (t.pawnio_exit_code)(1603).contains("1603")
+                    && (t.svc_failed)("err").contains("err")
+                    && (t.svc_exit_code)(1060).contains("1060")
             );
             assert_eq!(t.reason("PawnIO driver not running"), t.reasons[6]);
             assert_eq!(t.hidden("CPU Core Clocks (MSR)"), t.hidden[2]);

@@ -1,6 +1,6 @@
 //! Minimal winit + egui-winit + softbuffer host (replaces eframe to avoid loading a GPU driver).
 use crate::raster::Raster;
-use crate::tray::{Tray, TrayState};
+use crate::tray::{Tray, TrayCmd, TrayMenu, TrayState};
 use egui::ViewportId;
 use std::num::NonZeroU32;
 use std::rc::Rc;
@@ -31,6 +31,13 @@ pub trait App {
     fn take_drag(&mut self) -> bool;
     fn widget_pos(&self) -> Option<[i32; 2]>;
     fn flush_prefs(&mut self);
+    /// State for the tray context menu, built when it opens.
+    fn tray_menu(&self) -> TrayMenu;
+    /// Tray menu choices other than show / widget / quit, which the shell handles.
+    fn on_tray_cmd(&mut self, cmd: TrayCmd);
+    /// System resumed from sleep / devices were plugged or removed. Returns when `logic` next needs to run.
+    fn on_resumed(&mut self) -> Option<Instant>;
+    fn on_devices_changed(&mut self) -> Option<Instant>;
 }
 
 pub struct Options {
@@ -41,12 +48,15 @@ pub struct Options {
     pub start_hidden: bool,
 }
 
-/// Wake-ups for the event loop; `Show`/`ToggleWidget`/`Quit` come from the tray.
+/// Wake-ups for the event loop; `Show`/`TrayMenu`/`Resumed`/`DevicesChanged` come from the tray window.
 pub enum Ev {
     Repaint(Instant),
     Show,
     ToggleWidget,
     Quit,
+    TrayMenu,
+    Resumed,
+    DevicesChanged,
 }
 
 struct SavedNormal {
@@ -389,6 +399,27 @@ impl<A: App> ApplicationHandler<Ev> for Shell<A> {
             Ev::Quit => {
                 self.app.flush_prefs();
                 el.exit();
+            }
+            Ev::TrayMenu => {
+                let Some(t) = &self.tray else { return };
+                // Nested modal loop: winit buffers events for its windows until this handler returns.
+                match t.popup(&self.app.tray_menu()) {
+                    Some(TrayCmd::Show) => self.show(),
+                    Some(TrayCmd::ToggleWidget) => self.user_event(el, Ev::ToggleWidget),
+                    Some(TrayCmd::Quit) => self.user_event(el, Ev::Quit),
+                    Some(cmd) => {
+                        self.app.on_tray_cmd(cmd);
+                        self.sync_window();
+                        self.next = Some(Instant::now());
+                    }
+                    None => {}
+                }
+            }
+            Ev::Resumed | Ev::DevicesChanged => {
+                let at = if matches!(ev, Ev::Resumed) { self.app.on_resumed() } else { self.app.on_devices_changed() };
+                if let Some(at) = at {
+                    self.next = Some(self.next.map_or(at, |n| n.min(at)));
+                }
             }
         }
     }
