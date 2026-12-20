@@ -42,6 +42,7 @@ The installer can add the plugin for you. It is also published on its own as `HW
 - **Keys:** text, mini bar or mini graph, custom label, accent colour, refresh interval.
 - **Stream Deck+ dials:** the same action on a dial shows the sensor on the touch strip; rotate to change sensor, press or tap to change mode.
 - **Alerts:** optional "warning above" / "critical above" thresholds turn the value amber / red.
+- **Sensor names** follow the Stream Deck app language (Italian or English), like the HWAX UI; names renamed in the HWAX UI are used as they are.
 
 ## Build
 
@@ -58,6 +59,18 @@ powershell -ExecutionPolicy Bypass -File installer\build.ps1   # -> installer\Ou
 ```
 
 Set `HWAX_SIGN_THUMBPRINT` to the thumbprint of a code-signing certificate to have `build.ps1` sign the executables and the installer.
+
+### Release signing (SignPath Foundation, optional)
+
+`.github/workflows/release.yml` can have the release installer signed by [SignPath Foundation](https://signpath.org/), free for open-source projects. Until the variables below exist, the `sign` job is skipped and releases are published unsigned as before. To turn it on (repository maintainer):
+
+1. Apply for SignPath Foundation (signpath.org → Foundation → Apply) with this repository; SignPath Foundation reviews the project and its OSI licence.
+2. Once approved, in the SignPath web app set up (or check, if the Foundation team created it) a **project** (note its slug, e.g. `hwax`), link it to this GitHub repository as a trusted build system (GitHub.com), and give it an **artifact configuration** for a ZIP that contains the installer: `<zip-file><pe-file path="HWAX-Setup-*.exe"><authenticode-sign/></pe-file></zip-file>` (the unsigned installer reaches SignPath as a GitHub artifact ZIP). Use the **release-signing** policy SignPath Foundation provides and note its slug (e.g. `release-signing`); its requests wait for a manual approval in SignPath.
+3. Create a CI user (or API token) allowed to submit requests for that policy and copy its API token.
+4. In GitHub → Settings → Secrets and variables → Actions, add the **variables** `SIGNPATH_ORGANIZATION_ID` (the organization ID shown in SignPath), `SIGNPATH_PROJECT_SLUG`, `SIGNPATH_SIGNING_POLICY_SLUG`, and the **secret** `SIGNPATH_API_TOKEN`.
+5. Push a `v*` tag. `build` uploads `installer-unsigned`; `sign` submits it, waits up to one hour for the approval, checks the Authenticode signature and uploads `installer-signed`; `publish` releases the signed `HWAX-Setup-<version>.exe`. If signing fails or times out, nothing is published: re-run the failed jobs (this submits a new request to approve).
+
+Only the installer is signed this way; the executables inside it stay unsigned (signing them needs a second request before Inno Setup packs them).
 
 Service management (administrator): `hwax-daemon.exe --install-service` / `--uninstall-service`. Settings live in `%ProgramData%\HWAX`; logs in the `logs` folder of the install directory (`logs\service\hwax-daemon.log`, `logs\hwax-ui.log`).
 

@@ -9,6 +9,9 @@ jobs:
   build:
     # Builds and tests with a read-only token; only the publish job below can write releases.
     runs-on: windows-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      unsigned-artifact-id: ${{ steps.unsigned.outputs.artifact-id }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -25,11 +28,13 @@ jobs:
         working-directory: streamdeck-plugin
       - run: choco install innosetup --version 6.7.1 -y --no-progress
       - name: Read version
+        id: version
         shell: pwsh
         run: |
           $v = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
           if ($env:GITHUB_REF_TYPE -eq "tag" -and "v$v" -ne $env:GITHUB_REF_NAME) { throw "tag $env:GITHUB_REF_NAME != Cargo version $v" }
           "VERSION=$v" >> $env:GITHUB_ENV
+          "version=$v" >> $env:GITHUB_OUTPUT
       - run: cargo test --workspace
       - name: Build installer
         shell: powershell
@@ -44,9 +49,56 @@ jobs:
             installer/Output/HWAX-Setup-${{ env.VERSION }}.exe
             installer/Output/com.hwax.monitor.streamDeckPlugin
           if-no-files-found: error
-  publish:
-    if: github.ref_type == 'tag'
+      # Optional code signing (SignPath Foundation, see SIGNING.md): skipped while the
+      # SIGNPATH_ORGANIZATION_ID repository variable is unset, so releases stay unsigned.
+      - name: Upload unsigned installer for signing
+        id: unsigned
+        if: github.ref_type == 'tag' && vars.SIGNPATH_ORGANIZATION_ID != ''
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: installer-unsigned
+          path: installer/Output/HWAX-Setup-${{ env.VERSION }}.exe
+          if-no-files-found: error
+  sign:
+    # Runs apart from the build so the SignPath token never shares a runner with npm/cargo build code.
+    if: github.ref_type == 'tag' && vars.SIGNPATH_ORGANIZATION_ID != ''
     needs: build
+    runs-on: windows-latest
+    permissions:
+      actions: read # the SignPath action reads this run's job details and the unsigned artifact
+      contents: read
+    steps:
+      - name: Submit signing request
+        uses: signpath/github-action-submit-signing-request@c92b958760219087e01f8d67a1669ed57afe2627 # v2
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+          signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG }}
+          github-artifact-id: ${{ needs.build.outputs.unsigned-artifact-id }}
+          wait-for-completion: true
+          # Foundation release signing waits for a manual approval in SignPath.
+          wait-for-completion-timeout-in-seconds: 3600
+          output-artifact-directory: signed
+      - name: Verify signature
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          $f = "signed\HWAX-Setup-$env:VERSION.exe"
+          if (-not (Test-Path $f)) { throw "signed installer $f missing" }
+          $s = Get-AuthenticodeSignature $f
+          if ($s.Status -ne "Valid") { throw "signature $($s.Status): $($s.StatusMessage)" }
+          "Signed by: $($s.SignerCertificate.Subject)"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: installer-signed
+          path: signed/HWAX-Setup-${{ needs.build.outputs.version }}.exe
+          if-no-files-found: error
+  publish:
+    # Also runs when `sign` is skipped (signing not configured); never after a failed signing.
+    if: ${{ !cancelled() && !failure() && github.ref_type == 'tag' }}
+    needs: [build, sign]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -54,6 +106,19 @@ jobs:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: installer
+      - if: needs.sign.result == 'success'
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: installer-signed
+          path: signed
+      - name: Use signed installer
+        if: needs.sign.result == 'success'
+        run: |
+          exe=$(ls HWAX-Setup-*.exe)
+          [ "$(echo "$exe" | wc -l)" = 1 ] || exit 1
+          [ -f "signed/$exe" ] || { echo "signed/$exe missing"; exit 1; }
+          mv -f "signed/$exe" "$exe"
+          rm -rf signed
       - name: Publish release
         env:
           GH_TOKEN: ${{ github.token }}
