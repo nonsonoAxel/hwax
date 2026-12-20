@@ -57,10 +57,6 @@ impl Volt {
 /// Nuvoton temperature entry addressed by source instead of table position (the position differs between
 /// NCT679x generations): `SRC + source id`, resolved against the detected chip's table.
 const SRC: u8 = 128;
-const S_SYSTIN: u8 = SRC + 1;
-const S_CPUTIN: u8 = SRC + 2;
-const S_PECI0: u8 = SRC + 16;
-const S_PECI0_CAL: u8 = SRC + 28;
 
 /// Table position of a board-table temperature entry (`None`: source absent on this chip).
 pub fn temp_index(i: u8, position_of_source: impl Fn(u8) -> Option<usize>) -> Option<usize> {
@@ -245,29 +241,86 @@ const GB_FANS_5: &[(u8, &str)] =
 const GB_SECOND_T: &[(u8, &str)] = &[(0, "PCIe x4"), (1, "External #2"), (2, "System #2")];
 const GB_SECOND_F: &[(u8, &str)] = &[(0, "System Fan #5 / Pump"), (1, "System Fan #6 / Pump"), (2, "System Fan #4")];
 
-// 2016-2021 boards: LHM-style per-board tables, written from memory of `SuperIOHardware.cs`, not tested on hardware.
-// ASUS NCT6791D-NCT6798D: the divider set LHM uses on ASUS boards of the era.
-const ASUS_ERA_V: &[Volt] = &[
-    v(0, "Vcore"),
+// 2016-2021 boards: only the models LHM identifies (`Identification.GetModel`), transcribed from its
+// `GetNuvotonConfigurationD` / `GetIteConfigurationsB` / `GetIteConfigurationsC` cases. Every other board of the era
+// keeps the generic names.
+// ASUS NCT6793D (Z170-A, Maximus X Apex / Hero): LHM's Intel 100/300-series layout.
+const ASUS_6793_V: &[Volt] = &[
+    vd(0, "Vcore", 2.0, 2.0),
     vd(1, "+5V", 4.0, 1.0),
     vd(2, "AVSB", 34.0, 34.0),
+    vd(3, "+3.3V", 34.0, 34.0),
+    vd(4, "+12V", 11.0, 1.0),
+    vd(6, "CPU Graphics", 2.0, 2.0),
+    vd(7, "+3V Standby", 34.0, 34.0),
+    vd(8, "CMOS Battery", 34.0, 34.0),
+    v(9, "CPU Termination"),
+    vd(10, "DIMM", 1.0, 1.0),
+    v(11, "CPU System Agent"),
+    v(12, "PCH Core"),
+    v(13, "Phase Locked Loop"),
+    v(14, "CPU VCCIO/IMC"),
+];
+// ASUS NCT6798D AMD boards with LHM's full chip-source list: its first seven entries (the rest are LHM's bulk list).
+const ASUS_AMD_BULK_T: &[(u8, &str)] =
+    &[(0, "PECI 0"), (1, "CPU"), (2, "Motherboard"), (3, "AUX 0"), (4, "AUX 1"), (5, "AUX 2"), (6, "AUX 3")];
+// ROG STRIX X570-I / B550-I GAMING.
+const ASUS_ITX_V: &[Volt] = &[
+    vd(0, "Vcore", 10.0, 10.0),
+    vd(1, "+5V", 4.0, 1.0),
+    vd(2, "AVCC", 10.0, 10.0),
     vd(3, "+3.3V", 34.0, 34.0),
     vd(4, "+12V", 11.0, 1.0),
     vd(7, "+3V Standby", 34.0, 34.0),
     vd(8, "CMOS Battery", 34.0, 34.0),
     v(9, "CPU Termination"),
 ];
-const ASUS_ERA_T: &[(u8, &str)] = &[(S_PECI0, "CPU Core"), (S_CPUTIN, "CPU Socket"), (S_SYSTIN, "Motherboard"), (S_PECI0_CAL, "CPU")];
-// Gigabyte IT8620E/28E/86E/88E: 3.3V x1.649, 12V x6, 5V x2.5 on every board of the era.
-const GB_ERA_V: &[Volt] = &[
+const ASUS_ITX_F: &[(u8, &str)] = &[(0, "Chassis Fan"), (1, "CPU Fan"), (4, "AIO Pump")];
+// ASUS IT8665E (PRIME X370-PRO, TUF X470-PLUS GAMING, ROG STRIX B450-F GAMING, ROG STRIX X470-I GAMING).
+const ASUS_8665_V: &[Volt] = &[
     v(0, "Vcore"),
-    vd(1, "+3.3V", 6.49, 10.0),
+    v(1, "Southbridge 2.5V"),
     vd(2, "+12V", 5.0, 1.0),
     vd(3, "+5V", 1.5, 1.0),
+    vd(7, "+3.3V", 10.0, 10.0),
+    vd(8, "CMOS Battery", 10.0, 10.0),
+];
+// Gigabyte IT8686E AM4 boards (B450 / B550 families).
+const GB_AM4_V: &[Volt] = &[
+    v(0, "Vcore"),
+    vd(1, "+3.3V", 6.5, 10.0),
+    vd(2, "+12V", 5.0, 1.0),
+    vd(3, "+5V", 1.5, 1.0),
+    v(4, "Vcore SoC"),
+    v(5, "VDDP"),
+    v(6, "DIMM"),
     vd(7, "+3V Standby", 10.0, 10.0),
     vd(8, "CMOS Battery", 10.0, 10.0),
 ];
-const GB_ERA_T: &[(u8, &str)] = &[(0, "System #1"), (1, "Chipset"), (2, "CPU"), (3, "PCIe x16"), (4, "VRM MOS")];
+const GB_B450_T: &[(u8, &str)] = &[(0, "System"), (1, "Chipset"), (2, "CPU"), (3, "PCIe x16"), (4, "VRM MOS"), (5, "VSoC MOS")];
+const GB_B450M_T: &[(u8, &str)] = &[(0, "System"), (1, "Chipset"), (2, "CPU"), (4, "VRM MOS"), (5, "VSoC MOS")];
+const GB_FANS_4: &[(u8, &str)] = &[(0, "CPU Fan"), (1, "System Fan #1"), (2, "System Fan #2"), (3, "System Fan #3")];
+const GB_FANS_3: &[(u8, &str)] = &[(0, "CPU Fan"), (1, "System Fan #1"), (2, "System Fan #2")];
+const GB_FANS_2: &[(u8, &str)] = &[(0, "CPU Fan"), (1, "System Fan")];
+const GB_X570_F: &[(u8, &str)] =
+    &[(0, "CPU Fan"), (1, "System Fan #1"), (2, "System Fan #2"), (3, "PCH Fan"), (4, "CPU Optional Fan")];
+// Gigabyte IT8688E X570 boards; `+3V Standby` / `CMOS Battery` dividers differ per board.
+const fn gb_x570_v(sb_ri: f64, sb_rf: f64) -> [Volt; 9] {
+    [
+        v(0, "Vcore"),
+        vd(1, "+3.3V", 29.4, 45.3),
+        vd(2, "+12V", 10.0, 2.0),
+        vd(3, "+5V", 15.0, 10.0),
+        v(4, "Vcore SoC"),
+        v(5, "VDDP"),
+        v(6, "DIMM A/B"),
+        vd(7, "+3V Standby", sb_ri, sb_rf),
+        vd(8, "CMOS Battery", sb_ri, sb_rf),
+    ]
+}
+const GB_X570_MASTER_V: [Volt; 9] = gb_x570_v(1.0, 10.0);
+const GB_X570_PRO_V: [Volt; 9] = gb_x570_v(10.0, 10.0);
+const GB_Z390_T: &[(u8, &str)] = &[(0, "System #1"), (1, "PCH"), (2, "CPU"), (3, "PCIe x16"), (4, "VRM MOS"), (5, "System #2")];
 
 const fn nb(vendor: Vendor, models: &'static [&'static str], labels: Labels) -> Board {
     Board { vendor, models, family: Family::Nuvoton(None), labels }
@@ -909,31 +962,584 @@ pub static BOARDS: &[Board] = &[
         temps: GB_SECOND_T,
         fans: Some(GB_SECOND_F),
     }),
-    // ---------------------------------------------------------------- 2016-2021, popular families (prefix matches)
+    // ---------------------------------------------------------------- 2016-2021 (LHM-identified models only)
+    // ASUS, Nuvoton NCT6791D / NCT6793D / NCT6798D.
+    nb(Vendor::Asus, &["ROG MAXIMUS X APEX"], Labels {
+        volts: ASUS_6793_V,
+        temps: &[(0, "CPU (PECI)"), (1, "T2"), (2, "T1"), (3, "CPU"), (4, "PCH"), (5, "Temperature #4"), (6, "Temperature #5")],
+        fans: Some(&[(0, "Chassis Fan #1"), (1, "CPU Fan"), (2, "Chassis Fan #2"), (3, "Chassis Fan #3"), (4, "AIO Pump")]),
+    }),
+    nb(Vendor::Asus, &["Z170-A"], Labels {
+        volts: ASUS_6793_V,
+        temps: &[(0, "CPU (PECI)"), (1, "CPU"), (2, "Motherboard"), (3, "CPU"), (4, "PCH"), (5, "Temperature #4"), (6, "Temperature #5")],
+        fans: Some(&[
+            (0, "Chassis Fan 1"),
+            (1, "CPU Fan"),
+            (2, "Chassis Fan 2"),
+            (3, "Chassis Fan 3"),
+            (4, "Chassis Fan 4"),
+            (5, "CPU Fan Optional"),
+        ]),
+    }),
+    nb(Vendor::Asus, &["ROG MAXIMUS X HERO (WI-FI AC)"], Labels {
+        volts: ASUS_6793_V,
+        temps: &[(0, "CPU (PECI)"), (1, "T2"), (2, "Motherboard"), (4, "Temperature #3"), (5, "Temperature #4"), (6, "Temperature #5")],
+        fans: Some(&[(0, "Chassis Fan 1"), (1, "CPU Fan"), (2, "Chassis Fan 2"), (3, "Chassis Fan 3"), (4, "AIO Pump"), (5, "HAMP")]),
+    }),
+    nb(Vendor::Asus, &["B150M-C", "B150M-C D3"], Labels {
+        volts: &[
+            vd(0, "Vcore", 2.0, 2.0),
+            vd(1, "+5V", 4.0, 1.0),
+            vd(2, "AVSB", 34.0, 34.0),
+            vd(3, "+3.3V", 34.0, 34.0),
+            vd(4, "+12V", 11.0, 1.0),
+            vd(7, "+3V Standby", 34.0, 34.0),
+            vd(8, "CMOS Battery", 34.0, 34.0),
+            v(9, "PCH"),
+        ],
+        temps: &[(0, "CPU (PECI)"), (1, "CPU"), (2, "Motherboard")],
+        fans: Some(&[(0, "Chassis Fan #1"), (1, "CPU Fan"), (2, "Chassis Fan #2")]),
+    }),
+    nb(Vendor::Asus, &["TUF GAMING X570-PLUS (WI-FI)"], Labels {
+        volts: &[
+            v(0, "Vcore"),
+            vd(1, "+5V", 4.0, 1.0),
+            vd(2, "AVSB", 34.0, 34.0),
+            vd(3, "+3.3V", 34.0, 34.0),
+            vd(4, "+12V", 11.0, 1.0),
+            vd(7, "+3V Standby", 34.0, 34.0),
+            vd(8, "CMOS Battery", 34.0, 34.0),
+            v(9, "CPU Termination"),
+        ],
+        temps: &[(22, "CPU"), (2, "Motherboard"), (10, "Chipset")],
+        fans: Some(&[
+            (0, "Chassis Fan #1"),
+            (1, "CPU Fan"),
+            (2, "Chassis Fan #2"),
+            (3, "Chassis Fan #3"),
+            (4, "Chipset Fan"),
+            (5, "AIO Pump"),
+            (6, "CPU Optional Fan"),
+        ]),
+    }),
+    nb(Vendor::Asus, &["TUF GAMING B550M-PLUS (WI-FI)"], Labels {
+        volts: NUVOTON_GENERIC_VOLTS,
+        temps: &[(0, "PECI 0"), (1, "CPU"), (2, "System"), (3, "AUX 0"), (4, "AUX 1"), (5, "AUX 2"), (6, "AUX 3")],
+        fans: None,
+    }),
     nb(
         Vendor::Asus,
-        &[
-            "ROG STRIX Z170-*", "ROG STRIX Z270*", "ROG MAXIMUS VIII *", "ROG MAXIMUS IX *", "ROG MAXIMUS X *", "ROG MAXIMUS XI *",
-            "ROG MAXIMUS XII *", "ROG MAXIMUS XIII *", "PRIME Z170-*", "PRIME Z270-*", "PRIME Z370-*", "PRIME Z390-*", "PRIME Z490-*",
-            "PRIME Z590-*", "PRIME B360*", "PRIME B460*", "PRIME B560*", "PRIME H370*", "ROG STRIX Z370-*", "ROG STRIX Z390-*",
-            "ROG STRIX Z490-*", "ROG STRIX Z590-*", "ROG STRIX B360-*", "ROG STRIX B460-*", "ROG STRIX B560-*", "TUF Z370-*",
-            "TUF Z390-*", "TUF GAMING Z490-*", "TUF GAMING Z590-*", "TUF B360*", "TUF GAMING B460*", "TUF GAMING B560*",
-            "ROG CROSSHAIR VI *", "ROG CROSSHAIR VII *", "ROG CROSSHAIR VIII *", "ROG STRIX X370-*", "ROG STRIX B350-*",
-            "ROG STRIX X470-*", "ROG STRIX B450-*", "ROG STRIX X570-*", "ROG STRIX B550-*", "PRIME X370-*", "PRIME B350*",
-            "PRIME X470-*", "PRIME B450*", "PRIME X570-*", "PRIME B550*", "PROART X570-*", "PROART B550-*", "TUF GAMING X570-*",
-            "TUF GAMING B550*", "TUF B450*", "TUF X470-*", "TUF B350*",
+        &["ROG CROSSHAIR VIII HERO", "ROG CROSSHAIR VIII HERO (WI-FI)", "ROG CROSSHAIR VIII DARK HERO", "ROG CROSSHAIR VIII FORMULA"],
+        Labels {
+            volts: &[
+                v(0, "Vcore"),
+                vd(2, "AVCC", 34.0, 34.0),
+                vd(3, "+3.3V", 34.0, 34.0),
+                v(6, "CPU SoC"),
+                vd(7, "+3V Standby", 34.0, 34.0),
+                vd(8, "CMOS Battery", 34.0, 34.0),
+                v(9, "CPU Termination"),
+                v(13, "DIMM"),
+            ],
+            temps: ASUS_AMD_BULK_T,
+            fans: Some(&[
+                (0, "Chassis Fan 1"),
+                (1, "CPU Fan"),
+                (2, "Chassis Fan 2"),
+                (3, "Chassis Fan 3"),
+                (4, "High Amp Fan"),
+                (5, "Waterpump"),
+                (6, "AIO Pump"),
+            ]),
+        },
+    ),
+    nb(Vendor::Asus, &["ROG MAXIMUS XI FORMULA", "ROG MAXIMUS XI HERO", "ROG MAXIMUS XI HERO (WI-FI)"], Labels {
+        volts: &[
+            v(0, "Vcore"),
+            vd(1, "+5V", 4.0, 1.0),
+            vd(2, "AVSB", 34.0, 34.0),
+            vd(3, "+3.3V", 34.0, 34.0),
+            vd(4, "+12V", 11.0, 1.0),
+            v(5, "VIN8"),
+            v(6, "CPU Graphics"),
+            vd(7, "+3V Standby", 34.0, 34.0),
+            vd(8, "CMOS Battery", 34.0, 34.0),
+            vd(9, "CPU Termination", 1.0, 1.0),
+            v(10, "DIMM"),
+            vd(11, "CPU VCCIO", 1.0, 1.0),
+            v(12, "PCH Core"),
+            v(13, "Phase Locked Loop"),
+            v(14, "CPU System Agent"),
         ],
-        Labels { volts: ASUS_ERA_V, temps: ASUS_ERA_T, fans: Some(ASUS_FANS_7) },
+        temps: &[(0, "Motherboard"), (1, "CPU"), (2, "Motherboard"), (6, "CPU (Weighted)"), (7, "CPU (PECI)"), (8, "CPU")],
+        fans: Some(&[
+            (0, "Chassis Fan 1"),
+            (1, "CPU Fan"),
+            (2, "Chassis Fan 2"),
+            (3, "Chassis Fan 3"),
+            (4, "High Amp Fan"),
+            (5, "Water Pump+"),
+            (6, "AIO Pump"),
+        ]),
+    }),
+    nb(Vendor::Asus, &["ROG MAXIMUS XII FORMULA"], Labels {
+        volts: &[
+            v(0, "Vcore"),
+            vd(1, "+5V", 4.0, 1.0),
+            vd(2, "AVSB", 34.0, 34.0),
+            vd(3, "3VCC", 34.0, 34.0),
+            vd(4, "+12V", 11.0, 1.0),
+            v(5, "IVR Atom L2 Cluster #1"),
+            vd(7, "3VSB", 34.0, 34.0),
+            vd(8, "VBat", 34.0, 34.0),
+            vd(9, "VTT", 1.0, 1.0),
+            vd(11, "IVR Atom L2 Cluster #0", 1.0, 1.0),
+            v(12, "PCH"),
+        ],
+        temps: &[
+            (0, "Temperature #1"),
+            (1, "CPU"),
+            (2, "Motherboard"),
+            (4, "Temperature #4"),
+            (5, "Temperature #5"),
+            (6, "Temperature #6"),
+            (7, "Temperature #7"),
+            (12, "PCH"),
+            (21, "Temperature #9"),
+        ],
+        fans: Some(&[
+            (0, "Chassis Fan 1"),
+            (1, "CPU Fan"),
+            (2, "Chassis Fan 2"),
+            (3, "Chassis Fan 3"),
+            (4, "Chassis Fan 4"),
+            (5, "Waterpump"),
+            (6, "AIO Pump"),
+        ]),
+    }),
+    nb(Vendor::Asus, &["ROG STRIX B550-I GAMING"], Labels {
+        volts: ASUS_ITX_V,
+        temps: &[
+            (1, "CPU"),
+            (2, "Motherboard"),
+            (11, "PCH Chip CPU Max"),
+            (12, "PCH Chip"),
+            (13, "PCH CPU"),
+            (14, "PCH MCH"),
+            (15, "Agent 0 DIMM 0"),
+            (17, "Agent 1 DIMM 0"),
+            (19, "Device 0"),
+            (20, "Device 1"),
+            (21, "PECI 0 Calibrated"),
+            (22, "PECI 1 Calibrated"),
+            (23, "Virtual"),
+        ],
+        fans: Some(ASUS_ITX_F),
+    }),
+    nb(Vendor::Asus, &["ROG STRIX X570-I GAMING"], Labels {
+        volts: ASUS_ITX_V,
+        temps: &[
+            (1, "CPU"),
+            (2, "Motherboard"),
+            (3, "Temperature #3"),
+            (4, "Temperature #4"),
+            (5, "Temperature #5"),
+            (6, "Temperature #6"),
+            (7, "Temperature #7"),
+            (21, "Temperature #21"),
+        ],
+        fans: Some(ASUS_ITX_F),
+    }),
+    nb(Vendor::Asus, &["ROG ZENITH II EXTREME"], Labels {
+        volts: &[
+            v(0, "Vcore"),
+            vd(1, "+5V", 4.0, 1.0),
+            vd(3, "+3.3V", 34.0, 34.0),
+            vd(4, "+12V", 6.0, 1.0),
+            vd(11, "DIMM C/D", 10.0, 10.0),
+            v(13, "DIMM A/B"),
+            v(14, "Phase Locked Loop"),
+        ],
+        temps: &[
+            (1, "CPU"),
+            (2, "Motherboard"),
+            (3, "Temperature #3"),
+            (4, "Temperature #4"),
+            (5, "Temperature #5"),
+            (6, "Temperature #6"),
+            (7, "Temperature #7"),
+            (21, "Temperature #21"),
+        ],
+        fans: Some(&[(0, "Chassis Fan"), (1, "CPU Fan"), (2, "CPU Optional Fan"), (4, "AIO Pump")]),
+    }),
+    nb(Vendor::Asus, &["ROG STRIX B550-F GAMING (WI-FI)"], Labels {
+        volts: &[
+            vd(0, "Vcore", 2.0, 2.0),
+            vd(1, "+5V", 4.0, 1.0),
+            vd(2, "AVCC", 34.0, 34.0),
+            vd(3, "+3.3V", 34.0, 34.0),
+            vd(4, "+12V", 11.0, 1.0),
+            vd(7, "+3V Standby", 34.0, 34.0),
+            vd(8, "CMOS Battery", 34.0, 34.0),
+            v(9, "CPU Termination"),
+        ],
+        temps: &[(0, "CPU Core")],
+        fans: None,
+    }),
+    // ASUS, ITE IT8665E.
+    ite(Vendor::Asus, &["PRIME X370-PRO"], Family::IteMain, Labels {
+        volts: ASUS_8665_V,
+        temps: &[(0, "CPU"), (1, "Motherboard"), (2, "VRM"), (3, "Temperature #4"), (4, "Temperature #5"), (5, "Temperature #6")],
+        fans: Some(&[
+            (0, "CPU Fan"),
+            (1, "Chassis Fan #1"),
+            (2, "Chassis Fan #2"),
+            (3, "AIO Pump"),
+            (4, "CPU Optional Fan"),
+            (5, "Water Pump"),
+        ]),
+    }),
+    ite(Vendor::Asus, &["TUF X470-PLUS GAMING", "ROG STRIX B450-F GAMING"], Family::IteMain, Labels {
+        volts: ASUS_8665_V,
+        temps: &[(0, "CPU"), (1, "Motherboard"), (2, "PCH"), (3, "Temperature #4"), (4, "Temperature #5"), (5, "Temperature #6")],
+        fans: Some(&[(0, "CPU Fan"), (1, "Fan #2"), (2, "Fan #3"), (3, "Fan #4"), (4, "Fan #5"), (5, "Fan #6")]),
+    }),
+    ite(Vendor::Asus, &["ROG ZENITH EXTREME"], Family::IteMain, Labels {
+        volts: &[
+            vd(0, "Vcore", 10.0, 10.0),
+            vd(1, "DIMM A/B", 10.0, 10.0),
+            vd(2, "+12V", 5.0, 1.0),
+            vd(3, "+5V", 1.5, 1.0),
+            vd(4, "Southbridge 1.05V", 10.0, 10.0),
+            vd(5, "DIMM C/D", 10.0, 10.0),
+            vd(6, "Phase Locked Loop", 10.0, 10.0),
+            vd(7, "+3.3V", 10.0, 10.0),
+            vd(8, "CMOS Battery", 10.0, 10.0),
+        ],
+        temps: &[(0, "CPU"), (1, "Motherboard"), (2, "CPU Socket"), (3, "Temperature #4"), (4, "Temperature #5"), (5, "VRM")],
+        fans: Some(&[(0, "CPU Fan"), (1, "Chassis Fan #1"), (2, "Chassis Fan #2"), (3, "High Amp Fan"), (4, "Fan 5"), (5, "Fan 6")]),
+    }),
+    ite(Vendor::Asus, &["ROG STRIX X470-I GAMING"], Family::IteMain, Labels {
+        volts: ASUS_8665_V,
+        temps: &[(0, "CPU"), (1, "Motherboard"), (2, "Thermistor Sensor"), (3, "PCIe x16"), (4, "VRM"), (5, "Temperature #6")],
+        fans: Some(&[(0, "CPU Fan"), (1, "Chassis Fan #1"), (2, "Chassis Fan #2")]),
+    }),
+    ite(Vendor::Asus, &["TUF GAMING B450-PLUS II"], Family::IteMain, Labels {
+        volts: &[
+            v(0, "Vcore"),
+            v(1, "Vccp2"),
+            vd(2, "+12V", 5.0, 1.0),
+            vd(3, "+5V", 1.5, 1.0),
+            vd(7, "3VSB", 10.0, 10.0),
+            vd(8, "VBat", 10.0, 10.0),
+        ],
+        temps: &[
+            (0, "CPU"),
+            (1, "Motherboard"),
+            (2, "Temperature #3"),
+            (3, "Temperature #4"),
+            (4, "Temperature #5"),
+            (5, "Temperature #6"),
+        ],
+        fans: Some(&[(0, "CPU Fan"), (1, "Chassis Fan #1"), (2, "Chassis Fan #2"), (3, "Chassis Fan #3"), (5, "AIO Pump")]),
+    }),
+    // Gigabyte, ITE IT8628E / IT8686E / IT8688E / IT8689E (main chip).
+    ite(Vendor::Gigabyte, &["Z170N-WIFI-CF"], Family::IteMain, Labels {
+        volts: &[
+            v(0, "Vcore"),
+            vd(1, "+3.3V", 6.5, 10.0),
+            vd(2, "+12V", 5.0, 1.0),
+            vd(3, "+5V", 1.5, 1.0),
+            v(5, "iGPU VAXG"),
+            v(6, "DIMM A/B"),
+            vd(7, "+3V Standby", 10.0, 10.0),
+            vd(8, "CMOS Battery", 10.0, 10.0),
+            vd(9, "AVCC3", 54.0, 10.0),
+        ],
+        temps: GB_Z390_T,
+        fans: Some(GB_FANS_2),
+    }),
+    ite(Vendor::Gigabyte, &["AX370-Gaming K7", "AX370-Gaming 5", "AB350-Gaming 3-CF"], Family::IteMain, Labels {
+        volts: &[
+            v(0, "Vcore"),
+            vd(1, "+3.3V", 0.65, 1.0),
+            vd(2, "+12V", 5.0, 1.0),
+            vd(3, "+5V", 1.5, 1.0),
+            v(4, "VSOC"),
+            v(5, "VDDP"),
+            v(6, "DIMM"),
+            vd(7, "+3V Standby", 10.0, 10.0),
+            vd(8, "CMOS Battery", 10.0, 10.0),
+            vd(9, "AVCC3", 7.53, 1.0),
+        ],
+        temps: &[(0, "System"), (1, "Chipset"), (2, "CPU"), (3, "PCIe x16"), (4, "VRM MOS")],
+        fans: None,
+    }),
+    ite(Vendor::Gigabyte, &["X399 AORUS Gaming 7"], Family::IteMain, Labels {
+        volts: &[
+            v(0, "Vcore"),
+            vd(1, "+3.3V", 6.5, 10.0),
+            vd(2, "+12V", 5.0, 1.0),
+            vd(3, "+5V", 1.5, 1.0),
+            v(4, "DIMM C/D"),
+            v(5, "Vcore SoC"),
+            v(6, "DIMM A/B"),
+            vd(7, "+3V Standby", 10.0, 10.0),
+            vd(8, "CMOS Battery", 10.0, 10.0),
+            vd(9, "AVCC3", 54.0, 10.0),
+        ],
+        temps: &[(0, "System #1"), (1, "Chipset"), (2, "CPU"), (3, "PCIe x16"), (4, "VRM")],
+        fans: None,
+    }),
+    ite(Vendor::Gigabyte, &["B450 AORUS PRO", "B450 AORUS PRO WIFI"], Family::IteMain, Labels {
+        volts: GB_AM4_V,
+        temps: GB_B450_T,
+        fans: Some(GB_FANS_5),
+    }),
+    ite(
+        Vendor::Gigabyte,
+        &["B450 GAMING X", "B450 AORUS ELITE", "B450 AORUS ELITE V2", "B450M AORUS ELITE", "B450M AORUS ELITE-CF"],
+        Family::IteMain,
+        Labels { volts: GB_AM4_V, temps: GB_B450_T, fans: Some(GB_FANS_4) },
+    ),
+    ite(
+        Vendor::Gigabyte,
+        &["B450M GAMING", "B450M GAMING-CF", "B450M AORUS M", "B450M AORUS M-CF"],
+        Family::IteMain,
+        Labels { volts: GB_AM4_V, temps: GB_B450M_T, fans: Some(GB_FANS_3) },
     ),
     ite(
         Vendor::Gigabyte,
         &[
-            "Z170*", "Z270*", "H270*", "B250*", "Z370*", "H370*", "B360*", "Z390*", "Z490*", "B460*", "H470*", "Z590*", "B560*",
-            "B450*", "B350*", "X370*", "AX370*", "X470*", "X570*", "B550*", "A520*",
+            "B450M I AORUS PRO WIFI", "B450M I AORUS PRO WIFI-CF", "B450M DS3H", "B450M DS3H WIFI", "B450M DS3H-CF",
+            "B450M DS3H WIFI-CF", "B450M DS3H V2", "B450M DS3H V2-CF", "B450M S2H", "B450M S2H V2", "B450M S2H-CF",
+            "B450M S2H V2-CF", "B450M H", "B450M H-CF", "B450M K", "B450M K-CF",
         ],
         Family::IteMain,
-        Labels { volts: GB_ERA_V, temps: GB_ERA_T, fans: Some(GB_FANS_5) },
+        Labels { volts: GB_AM4_V, temps: GB_B450M_T, fans: Some(GB_FANS_2) },
     ),
+    ite(Vendor::Gigabyte, &["X470 AORUS GAMING 7 WIFI-CF"], Family::IteMain, Labels {
+        volts: &[
+            v(0, "Vcore"),
+            vd(1, "+3.3V", 6.5, 10.0),
+            vd(2, "+12V", 5.0, 1.0),
+            vd(3, "+5V", 1.5, 1.0),
+            v(4, "Vcore SoC"),
+            v(5, "VDDP"),
+            v(6, "DIMM A/B"),
+            vd(7, "+3V Standby", 10.0, 10.0),
+            vd(8, "CMOS Battery", 10.0, 10.0),
+            vd(9, "AVCC3", 54.0, 10.0),
+        ],
+        temps: &[(0, "System #1"), (1, "Chipset"), (2, "CPU"), (3, "PCIe x16"), (4, "VRM"), (5, "Sensor #1"), (6, "Sensor #2")],
+        fans: None,
+    }),
+    ite(
+        Vendor::Gigabyte,
+        &["B560M AORUS ELITE", "B560M AORUS PRO", "B560M AORUS PRO AX", "B560I AORUS PRO AX"],
+        Family::IteMain,
+        Labels {
+            volts: &[
+                v(0, "Vcore"),
+                vd(1, "+3.3V", 29.4, 45.3),
+                vd(2, "+12V", 10.0, 2.0),
+                vd(3, "+5V", 15.0, 10.0),
+                v(4, "iGPU VAGX"),
+                v(5, "CPU System Agent"),
+                v(6, "DIMM"),
+                vd(7, "+3V Standby", 10.0, 10.0),
+                vd(8, "CMOS Battery", 10.0, 10.0),
+                vd(9, "AVCC3", 59.9, 9.8),
+            ],
+            temps: GB_Z390_T,
+            fans: Some(GB_FANS_5),
+        },
+    ),
+    ite(Vendor::Gigabyte, &["A320M-S2H-CF"], Family::IteMain, Labels {
+        volts: &[
+            v(0, "Vcore"),
+            vd(1, "+3.3V", 29.4, 45.3),
+            vd(2, "+12V", 10.0, 2.0),
+            vd(3, "+5V", 15.0, 10.0),
+            v(4, "CPU Vcore SoC"),
+            v(5, "CPU VDDP"),
+            v(6, "DRAM"),
+            vd(7, "+3V Standby", 1.0, 1.0),
+            vd(8, "CMOS Battery", 1.0, 1.0),
+            vd(9, "AVCC3", 1.0, 1.0),
+        ],
+        temps: GB_B450_T,
+        fans: Some(GB_FANS_2),
+    }),
+    ite(Vendor::Gigabyte, &["B360M H"], Family::IteMain, Labels {
+        volts: &[
+            v(0, "Vcore"),
+            vd(1, "+3.3V", 29.4, 45.3),
+            vd(2, "+12V", 10.0, 2.0),
+            vd(3, "+5V", 15.0, 10.0),
+            v(5, "VCCSA"),
+            v(6, "DIMM A/B"),
+            vd(7, "+3V Standby", 1.0, 1.0),
+            vd(8, "CMOS Battery", 1.0, 1.0),
+        ],
+        temps: &[(0, "System"), (1, "PCH"), (2, "CPU"), (4, "VRM MOS")],
+        fans: Some(GB_FANS_2),
+    }),
+    ite(Vendor::Gigabyte, &["B360 AORUS GAMING 3 WIFI-CF"], Family::IteMain, Labels {
+        volts: &[
+            v(0, "Vcore"),
+            vd(1, "+3.3V", 29.4, 45.3),
+            vd(2, "+12V", 10.0, 2.0),
+            vd(3, "+5V", 15.0, 10.0),
+            v(4, "CPU Vcore"),
+            v(5, "CPU System Agent"),
+            v(6, "DIMM A/B"),
+            vd(7, "+3V Standby", 1.0, 1.0),
+            vd(8, "CMOS Battery", 1.0, 1.0),
+        ],
+        temps: &[(0, "System #1"), (1, "Sensor #1"), (2, "CPU"), (3, "PCIe x16"), (4, "VRM MOS"), (5, "PCH")],
+        fans: Some(GB_X570_F),
+    }),
+    ite(Vendor::Gigabyte, &["X570 AORUS MASTER", "X570 AORUS ULTRA"], Family::IteMain, Labels {
+        volts: &GB_X570_MASTER_V,
+        temps: &[(0, "System #1"), (1, "Sensor #1"), (2, "CPU"), (3, "PCIe x16"), (4, "VRM MOS"), (5, "PCH")],
+        fans: Some(GB_X570_F),
+    }),
+    ite(Vendor::Gigabyte, &["X570 AORUS PRO"], Family::IteMain, Labels {
+        volts: &GB_X570_PRO_V,
+        temps: &[(0, "System #1"), (1, "External #1"), (2, "CPU"), (3, "PCIe x16"), (4, "VRM MOS"), (5, "PCH")],
+        fans: Some(GB_X570_F),
+    }),
+    ite(Vendor::Gigabyte, &["X570 GAMING X"], Family::IteMain, Labels {
+        volts: &[
+            v(0, "Vcore"),
+            vd(1, "+3.3V", 29.4, 45.3),
+            vd(2, "+12V", 10.0, 2.0),
+            vd(3, "+5V", 15.0, 10.0),
+            v(4, "Vcore SoC"),
+            v(5, "VDDP"),
+            v(6, "DIMM A/B"),
+        ],
+        temps: &[(0, "System #1"), (1, "System #2"), (2, "CPU"), (3, "PCIe x16"), (4, "VRM MOS"), (5, "PCH")],
+        fans: Some(GB_X570_F),
+    }),
+    ite(Vendor::Gigabyte, &["Z390 M GAMING-CF", "Z390 AORUS ULTRA", "Z390 UD"], Family::IteMain, Labels {
+        volts: &[
+            v(0, "Vcore"),
+            vd(1, "+3.3V", 6.49, 10.0),
+            vd(2, "+12V", 5.0, 1.0),
+            vd(3, "+5V", 1.5, 1.0),
+            v(4, "CPU VCCGT"),
+            v(5, "CPU System Agent"),
+            v(6, "VDDQ"),
+            v(7, "DDRVTT"),
+            v(8, "PCHCore"),
+            v(9, "CPU VCCIO"),
+            v(10, "DDRVPP"),
+        ],
+        temps: GB_Z390_T,
+        fans: Some(GB_FANS_4),
+    }),
+    // LHM's +3V Standby / CMOS Battery / AVCC3 on inputs 8-10 add a fixed offset (`vf`), not representable here.
+    ite(Vendor::Gigabyte, &["Z390 AORUS PRO-CF"], Family::IteMain, Labels {
+        volts: &[
+            v(0, "Vcore"),
+            vd(1, "+3.3V", 6.49, 10.0),
+            vd(2, "+12V", 5.0, 1.0),
+            vd(3, "+5V", 1.5, 1.0),
+            v(4, "CPU VCCGT"),
+            v(5, "CPU System Agent"),
+            v(6, "DDR"),
+        ],
+        temps: &[(0, "System #1"), (1, "PCH"), (2, "CPU"), (3, "PCIe x16"), (4, "VRM MOS"), (5, "Sensor #1/System #2")],
+        fans: Some(GB_FANS_5),
+    }),
+    ite(
+        Vendor::Gigabyte,
+        &[
+            "B550 AORUS MASTER", "B550 AORUS PRO", "B550 AORUS PRO V2", "B550 AORUS PRO AC", "B550 AORUS PRO AX", "B550 VISION D",
+            "B550 VISION D-P",
+        ],
+        Family::IteMain,
+        Labels {
+            volts: GB_AM4_V,
+            temps: &[(0, "System #1"), (1, "External #1"), (2, "CPU"), (3, "PCIe x16"), (4, "VRM MOS"), (5, "Chipset")],
+            fans: Some(GB_FANS_5),
+        },
+    ),
+    ite(
+        Vendor::Gigabyte,
+        &[
+            "B550 AORUS ELITE", "B550 AORUS ELITE V2", "B550 AORUS ELITE AX", "B550 AORUS ELITE AX V2", "B550 AORUS ELITE AX V3",
+            "B550 GAMING X", "B550 GAMING X V2", "B550 UD AC", "B550 UD AC-Y1", "B550M AORUS PRO", "B550M AORUS PRO-P",
+            "B550M AORUS PRO AX",
+        ],
+        Family::IteMain,
+        Labels {
+            volts: GB_AM4_V,
+            temps: &[(0, "System #1"), (1, "System #2"), (2, "CPU"), (3, "PCIe x16"), (4, "VRM MOS"), (5, "Chipset")],
+            fans: Some(GB_FANS_5),
+        },
+    ),
+    ite(
+        Vendor::Gigabyte,
+        &["B550I AORUS PRO AX", "B550M AORUS ELITE", "B550M GAMING", "B550M DS3H", "B550M DS3H AC", "B550M S2H", "B550M H"],
+        Family::IteMain,
+        Labels {
+            volts: GB_AM4_V,
+            temps: &[(0, "System"), (1, "VSoC MOS"), (2, "CPU"), (4, "VRM MOS"), (5, "Chipset")],
+            fans: Some(GB_FANS_3),
+        },
+    ),
+    // Gigabyte, second chip (IT8792E / IT879xE).
+    ite(
+        Vendor::Gigabyte,
+        &[
+            "X570 AORUS MASTER", "X570 AORUS PRO", "X570 AORUS ULTRA", "B550 AORUS MASTER", "B550 AORUS PRO", "B550 AORUS PRO V2",
+            "B550 AORUS PRO AC", "B550 AORUS PRO AX", "B550 VISION D", "B550 VISION D-P",
+        ],
+        Family::IteSecond,
+        Labels {
+            volts: &[
+                v(0, "VIN0"),
+                v(1, "DDRVTT AB"),
+                v(2, "Chipset Core"),
+                v(4, "CPU VDD18"),
+                v(5, "PM_CLDO12"),
+                vd(7, "+3V Standby", 1.0, 1.0),
+                vd(8, "CMOS Battery", 1.0, 1.0),
+            ],
+            temps: &[(0, "PCIe x8"), (1, "External #2"), (2, "System #2")],
+            fans: Some(GB_SECOND_F),
+        },
+    ),
+    ite(Vendor::Gigabyte, &["X470 AORUS GAMING 7 WIFI-CF"], Family::IteSecond, Labels {
+        volts: &[
+            v(0, "VIN0"),
+            v(1, "DDR VTT"),
+            v(2, "Chipset Core"),
+            v(3, "VIN3"),
+            v(4, "CPU VDD18"),
+            vd(5, "Chipset Core +2.5V", 0.5, 1.0),
+            vd(6, "+3V Standby", 1.0, 10.0),
+            vd(7, "CMOS Battery", 0.7, 1.0),
+        ],
+        temps: &[(0, "PCIe x8"), (2, "System #2")],
+        fans: None,
+    }),
+    ite(Vendor::Gigabyte, &["Z390 AORUS PRO-CF"], Family::IteSecond, Labels {
+        volts: &[
+            v(0, "VCore"),
+            v(1, "DDRVTT AB"),
+            v(2, "Chipset Core"),
+            v(4, "VCCIO"),
+            v(6, "DDR VPP"),
+            vd(7, "+3V Standby", 1.0, 1.0),
+            vd(8, "CMOS Battery", 1.0, 1.0),
+        ],
+        temps: &[(0, "PCIe x8"), (1, "External #2"), (2, "System #2")],
+        fans: Some(GB_SECOND_F),
+    }),
 ];
 
 #[cfg(test)]
@@ -974,20 +1580,30 @@ mod tests {
 
     #[test]
     fn era_boards() {
-        // Prefix families resolve; recent exact tables still win; unknown vendors/families don't.
-        let a = find(Vendor::Asus, "ROG STRIX Z390-E GAMING", Family::Nuvoton(Some(0))).unwrap();
+        // Only the exact models LHM identifies get a table; the rest of the era stays generic.
+        let a = find(Vendor::Asus, "ROG MAXIMUS XI HERO (WI-FI)", Family::Nuvoton(Some(0))).unwrap();
         assert_eq!(a.volts[4].name, "+12V");
         assert!((a.volts[4].mult() - 12.0).abs() < 1e-12);
-        assert!(find(Vendor::Asus, "TUF GAMING B550-PLUS", Family::Nuvoton(Some(0))).is_some());
-        assert!(find(Vendor::Asus, "ROG STRIX Z390-E GAMING", Family::IteMain).is_none());
+        let z = find(Vendor::Asus, "Z170-A", Family::Nuvoton(Some(0))).unwrap();
+        assert!((z.volts[0].mult() - 2.0).abs() < 1e-12);
+        assert!(find(Vendor::Asus, "ROG STRIX Z390-E GAMING", Family::Nuvoton(Some(0))).is_none());
+        assert!(find(Vendor::Asus, "TUF GAMING B550-PLUS", Family::Nuvoton(Some(0))).is_none());
+        assert!(find(Vendor::Asus, "ROG STRIX B450-F GAMING", Family::IteMain).is_some());
+        assert!(find(Vendor::Asus, "ROG STRIX B450-F GAMING", Family::Nuvoton(Some(0))).is_none());
         let g = find(Vendor::Gigabyte, "X570 AORUS MASTER", Family::IteMain).unwrap();
         assert!((g.volts[2].mult() - 6.0).abs() < 1e-12);
         assert!((g.volts[1].mult() - 1.649).abs() < 1e-3);
+        assert!((g.volts[7].mult() - 1.1).abs() < 1e-12);
+        let p = find(Vendor::Gigabyte, "X570 AORUS PRO", Family::IteMain).unwrap();
+        assert!((p.volts[7].mult() - 2.0).abs() < 1e-12);
+        assert_eq!(find(Vendor::Gigabyte, "X570 AORUS PRO", Family::IteSecond).unwrap().temps[0], (0, "PCIe x8"));
         assert!(find(Vendor::Gigabyte, "B450M DS3H", Family::IteMain).is_some());
+        assert!(find(Vendor::Gigabyte, "Z370 AORUS GAMING 7", Family::IteMain).is_none());
+        assert!(find(Vendor::Gigabyte, "X570 AORUS ELITE", Family::IteMain).is_none());
         assert!(find(Vendor::Msi, "B450 TOMAHAWK", Family::Nuvoton(Some(0))).is_none());
         // Source-addressed temperatures: position differs per chip table.
-        assert_eq!(temp_index(S_PECI0_CAL, |s| [16, 2, 1, 28].iter().position(|&x| x == s)), Some(3));
-        assert_eq!(temp_index(S_PECI0_CAL, |s| [16, 2, 1].iter().position(|&x| x == s)), None);
+        assert_eq!(temp_index(SRC + 28, |s| [16, 2, 1, 28].iter().position(|&x| x == s)), Some(3));
+        assert_eq!(temp_index(SRC + 28, |s| [16, 2, 1].iter().position(|&x| x == s)), None);
         assert_eq!(temp_index(5, |_| None), Some(5));
     }
 

@@ -32,9 +32,37 @@ const JC42_CONFIG: u8 = 0x01;
 const JC42_TEMP: u8 = 0x05;
 const JC42_MANID: u8 = 0x06;
 const JC42_DEVID: u8 = 0x07;
-/// JEDEC manufacturer IDs of jc42 temperature sensors (Linux jc42 driver): Atmel, Maxim, Microchip, IDT/Renesas, ST,
-/// Analog Devices, NXP, ON/CAT, Giantec.
-const JC42_MANIDS: [u16; 10] = [0x001F, 0x004D, 0x0054, 0x00B3, 0x104A, 0x11D4, 0x1131, 0x1B09, 0x1C68, 0x132D];
+/// TSE2004 (DDR4 TSOD) device id and mask (Linux jc42.c `TSE2004_DEVID`/`TSE2004_DEVID_MASK`).
+const TSE2004: (u16, u16) = (0x2200, 0xFF00);
+/// `(manid, devid, devid_mask)` as Linux `drivers/hwmon/jc42.c` `jc42_chips[]` (its duplicated ON TSE2004 row once).
+const JC42_CHIPS: [(u16, u16, u16); 26] = [
+    (0x11D4, 0x0801, 0xFFFF), // ADT7408
+    (0x001F, 0x8201, 0xFFFF), // Atmel AT30TS00
+    (0x1114, 0x2200, 0xFF00), // Atmel (2nd id) TSE2004
+    (0x1C68, 0x2200, 0xFF00), // Giantec TSE2004
+    (0x132D, 0x3300, 0xFF00), // Giantec GT34TS02
+    (0x00B3, 0x2200, 0xFF00), // IDT TSE2004
+    (0x00B3, 0x2900, 0xFF00), // IDT TS3000/TSE2002
+    (0x00B3, 0x3000, 0xFF00), // IDT TS3001
+    (0x004D, 0x3E00, 0xFFFF), // Maxim MAX6604
+    (0x0054, 0x0200, 0xFFFC), // Microchip MCP9804
+    (0x0054, 0x0400, 0xFFFC), // Microchip MCP9808
+    (0x0054, 0x2000, 0xFFFC), // Microchip MCP98242
+    (0x0054, 0x2100, 0xFFFC), // Microchip MCP98243
+    (0x0054, 0x2200, 0xFF00), // Microchip TSE2004
+    (0x0054, 0x0000, 0xFFFE), // Microchip MCP9843/MCP9805
+    (0x1131, 0xA200, 0xFFFC), // NXP SE97
+    (0x1B09, 0x0800, 0xFFE0), // ON CAT6095/CAT34TS02
+    (0x1B09, 0x0A00, 0xFFF0), // ON CAT34TS02C
+    (0x1B09, 0x2200, 0xFF00), // ON TSE2004
+    (0x1131, 0xA100, 0xFFFC), // NXP SE98
+    (0x1C85, 0x2200, 0xFF00), // Seiko TSE2004
+    (0x104A, 0x0101, 0xFFFF), // ST STTS424
+    (0x104A, 0x0000, 0xFFFE), // ST STTS424E
+    (0x104A, 0x0300, 0xFFFF), // ST STTS2002
+    (0x104A, 0x2200, 0xFF00), // ST TSE2004
+    (0x104A, 0x0200, 0xFFFF), // ST STTS3000
+];
 
 /// SPD5118 temperature: 11-bit two's complement in bits 12..2, 0.25 °C per step.
 fn decode(low: u8, high: u8) -> f64 {
@@ -49,10 +77,16 @@ fn decode_jc42(reg: u16) -> f64 {
     f64::from(if v & 0x1000 != 0 { v - 0x2000 } else { v }) * 0.0625
 }
 
-/// Linux jc42 detect: known manufacturer, plausible capability (upper byte 0) and config (bits 15:11 clear) words,
-/// and a device id that is not an empty/floating bus.
+/// Linux `jc42_detect`: capability upper byte clear, config bits 15:11 and 5 clear, a TSE2004 device must report
+/// capability bits 0x0062, and `(manid, devid & mask)` must be a listed chip.
 fn jc42_valid(cap: u16, config: u16, manid: u16, devid: u16) -> bool {
-    cap & 0xFF00 == 0 && config & 0xF800 == 0 && JC42_MANIDS.contains(&manid) && devid != 0 && devid != 0xFFFF
+    if cap & 0xFF00 != 0 || config & 0xF820 != 0 {
+        return false;
+    }
+    if devid & TSE2004.1 == TSE2004.0 && cap & 0x0062 != 0x0062 {
+        return false;
+    }
+    JC42_CHIPS.iter().any(|&(m, d, mask)| manid == m && devid & mask == d)
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -232,13 +266,21 @@ mod tests {
 
     #[test]
     fn jc42_identification() {
-        // IDT/Renesas TSE2004 style: cap 0x00B7, config 0, manid 0x00B3, devid 0x2221.
-        assert!(jc42_valid(0x00B7, 0x0000, 0x00B3, 0x2221));
-        assert!(!jc42_valid(0x00B7, 0x0000, 0x1234, 0x2221));
+        // IDT/Renesas TSE2004 style: cap 0x0067 (Linux requires bits 0x0062 on TSE2004), config 0, manid 0x00B3, devid 0x2221.
+        assert!(jc42_valid(0x0067, 0x0000, 0x00B3, 0x2221));
+        assert!(!jc42_valid(0x0067, 0x0000, 0x1234, 0x2221));
         assert!(!jc42_valid(0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF));
-        assert!(!jc42_valid(0x01B7, 0x0000, 0x00B3, 0x2221));
-        assert!(!jc42_valid(0x00B7, 0x0800, 0x00B3, 0x2221));
-        assert!(!jc42_valid(0x00B7, 0x0000, 0x00B3, 0x0000));
+        assert!(!jc42_valid(0x0167, 0x0000, 0x00B3, 0x2221));
+        assert!(!jc42_valid(0x0067, 0x0800, 0x00B3, 0x2221));
+        assert!(!jc42_valid(0x0067, 0x0000, 0x00B3, 0x0000));
+        // Config bit 5 set; TSE2004 without capability bits 0x0062; IDT id outside its listed families.
+        assert!(!jc42_valid(0x0067, 0x0020, 0x00B3, 0x2221));
+        assert!(!jc42_valid(0x0005, 0x0000, 0x00B3, 0x2221));
+        assert!(!jc42_valid(0x0067, 0x0000, 0x00B3, 0x5100));
+        // Seiko and Atmel's second id (TSE2004); Microchip MCP9843 has device id 0.
+        assert!(jc42_valid(0x0067, 0x0000, 0x1C85, 0x2201));
+        assert!(jc42_valid(0x0067, 0x0000, 0x1114, 0x2201));
+        assert!(jc42_valid(0x0001, 0x0000, 0x0054, 0x0001));
     }
 }
 
