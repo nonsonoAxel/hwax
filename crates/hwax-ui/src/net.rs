@@ -23,23 +23,25 @@ pub enum NetEvent {
 }
 
 /// Background WebSocket client. Exits when the UI drops its `Sender`/`Receiver`.
-pub fn spawn(wake: crate::shell::Waker) -> (Sender<ClientMessage>, Receiver<NetEvent>) {
+/// A `()` on the second sender cuts a pending retry wait short (resume from sleep, service just started).
+pub fn spawn(wake: crate::shell::Waker) -> (Sender<ClientMessage>, Sender<()>, Receiver<NetEvent>) {
     let (cmd_tx, cmd_rx) = channel();
+    let (kick_tx, kick_rx) = channel();
     let (ev_tx, ev_rx) = channel();
     thread::Builder::new()
         .name("ws-client".into())
-        .spawn(move || run(&wake, &cmd_rx, &ev_tx))
+        .spawn(move || run(&wake, &cmd_rx, &kick_rx, &ev_tx))
         .expect("spawn ws-client thread");
-    (cmd_tx, ev_rx)
+    (cmd_tx, kick_tx, ev_rx)
 }
 
 /// `Ok(())` = UI gone, stop; `Err` = connection failed/lost, retry.
 type Session = Result<(), String>;
 
-fn run(wake: &crate::shell::Waker, cmd_rx: &Receiver<ClientMessage>, ev_tx: &Sender<NetEvent>) {
+fn run(wake: &crate::shell::Waker, cmd_rx: &Receiver<ClientMessage>, kick_rx: &Receiver<()>, ev_tx: &Sender<NetEvent>) {
     let mut backoff = BACKOFF_MIN;
     loop {
-        let error = match session(wake, cmd_rx, ev_tx, &mut backoff) {
+        let error = match session(wake, cmd_rx, kick_rx, ev_tx, &mut backoff) {
             Ok(()) => return,
             Err(e) => e,
         };
@@ -47,16 +49,20 @@ fn run(wake: &crate::shell::Waker, cmd_rx: &Receiver<ClientMessage>, ev_tx: &Sen
             return;
         }
         wake();
-        let deadline = std::time::Instant::now() + backoff;
+        let kicked = match kick_rx.recv_timeout(backoff) {
+            Ok(()) => true,
+            Err(RecvTimeoutError::Timeout) => false,
+            Err(RecvTimeoutError::Disconnected) => return,
+        };
+        // Commands issued while offline are stale: drop them.
         loop {
-            let left = deadline.saturating_duration_since(std::time::Instant::now());
-            match cmd_rx.recv_timeout(left) {
+            match cmd_rx.try_recv() {
                 Ok(_) => {}
-                Err(RecvTimeoutError::Timeout) => break,
-                Err(RecvTimeoutError::Disconnected) => return,
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => return,
             }
         }
-        backoff = (backoff * 2).min(BACKOFF_MAX);
+        backoff = if kicked { BACKOFF_MIN } else { (backoff * 2).min(BACKOFF_MAX) };
     }
 }
 
@@ -68,6 +74,7 @@ fn send(ws: &mut WebSocket<TcpStream>, m: &ClientMessage) -> Session {
 fn session(
     wake: &crate::shell::Waker,
     cmd_rx: &Receiver<ClientMessage>,
+    kick_rx: &Receiver<()>,
     ev_tx: &Sender<NetEvent>,
     backoff: &mut Duration,
 ) -> Session {
@@ -78,6 +85,8 @@ fn session(
     let (mut ws, _) = tungstenite::client(ws_url(), stream).map_err(|e| e.to_string())?;
     ws.get_ref().set_read_timeout(Some(POLL)).map_err(|e| e.to_string())?;
     *backoff = BACKOFF_MIN;
+    // Kicks are for the retry wait; one left from before this connection must not skip the next backoff.
+    while kick_rx.try_recv().is_ok() {}
     let emit = |ev: NetEvent| {
         let ok = ev_tx.send(ev).is_ok();
         wake();

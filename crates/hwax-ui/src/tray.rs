@@ -14,9 +14,11 @@ use windows_sys::Win32::UI::Shell::{
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu,
     DestroyWindow, GetCursorPos, GetSystemMetrics, GetWindowLongPtrW, LoadImageW, PostMessageW, RegisterClassW,
-    RegisterWindowMessageW, SetForegroundWindow, SetWindowLongPtrW, TrackPopupMenu, GWLP_USERDATA, HICON, ICONINFO,
-    IMAGE_ICON, LR_DEFAULTCOLOR, MF_STRING, SM_CXSMICON, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_LBUTTONUP, WM_NULL,
-    WM_RBUTTONUP, WNDCLASSW,
+    RegisterWindowMessageW, SetForegroundWindow, SetWindowLongPtrW, TrackPopupMenu, DBT_DEVICEARRIVAL,
+    DBT_DEVICEREMOVECOMPLETE, DBT_DEVNODES_CHANGED, GWLP_USERDATA, HICON, HMENU, ICONINFO, IMAGE_ICON, LR_DEFAULTCOLOR,
+    MENU_ITEM_FLAGS, MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, PBT_APMRESUMEAUTOMATIC,
+    PBT_APMRESUMESUSPEND, SM_CXSMICON, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_DEVICECHANGE, WM_LBUTTONUP, WM_NULL,
+    WM_POWERBROADCAST, WM_RBUTTONUP, WNDCLASSW,
 };
 use winit::event_loop::EventLoopProxy;
 
@@ -24,9 +26,60 @@ const CALLBACK: u32 = WM_APP + 1;
 const ID_OPEN: i32 = 1;
 const ID_EXIT: i32 = 2;
 const ID_WIDGET: i32 = 3;
+const ID_HORIZONTAL: i32 = 4;
+const ID_VERTICAL: i32 = 5;
+const ID_TRAY_AUTO: i32 = 6;
+const ID_TRAY_NONE: i32 = 7;
+const ID_CLICK_THROUGH: i32 = 8;
+/// Sensor items of the tray-value submenu: `ID_TRAY_SENSOR + index` into `TrayMenu::sensors`.
+const ID_TRAY_SENSOR: i32 = 1000;
 
 pub fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
+}
+
+/// Snapshot of app state for the context menu, built only when it opens.
+pub struct TrayMenu {
+    /// Same meaning as `Prefs::tray_sensor`: `None` = automatic, `Some("")` = logo only, else a sensor id.
+    pub tray_sensor: Option<String>,
+    /// Sensors offered for the icon: `(id, label)`.
+    pub sensors: Vec<(String, String)>,
+    pub widget_shown: bool,
+    pub widget_horizontal: bool,
+    pub widget_click_through: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TrayCmd {
+    Show,
+    ToggleWidget,
+    ToggleClickThrough,
+    Quit,
+    /// New `Prefs::tray_sensor` value.
+    TraySensor(Option<String>),
+    WidgetHorizontal(bool),
+}
+
+fn cmd_for(id: i32, m: &TrayMenu) -> Option<TrayCmd> {
+    Some(match id {
+        ID_OPEN => TrayCmd::Show,
+        ID_WIDGET => TrayCmd::ToggleWidget,
+        ID_CLICK_THROUGH => TrayCmd::ToggleClickThrough,
+        ID_EXIT => TrayCmd::Quit,
+        ID_HORIZONTAL => TrayCmd::WidgetHorizontal(true),
+        ID_VERTICAL => TrayCmd::WidgetHorizontal(false),
+        ID_TRAY_AUTO => TrayCmd::TraySensor(None),
+        ID_TRAY_NONE => TrayCmd::TraySensor(Some(String::new())),
+        _ => {
+            let i = usize::try_from(id.checked_sub(ID_TRAY_SENSOR)?).ok()?;
+            TrayCmd::TraySensor(Some(m.sensors.get(i)?.0.clone()))
+        }
+    })
+}
+
+/// Menu text: `&` would be taken as a mnemonic marker.
+fn menu_text(s: &str) -> Vec<u16> {
+    wide(&s.replace('&', "&&"))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -261,9 +314,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             return 0;
         }
         if msg == CALLBACK {
+            // The menu needs app state: the shell builds it from `Ev::TrayMenu` and calls `Tray::popup`.
             let ev = match lp as u32 & 0xFFFF {
                 WM_LBUTTONUP => Some(Ev::Show),
-                WM_RBUTTONUP => menu(hwnd),
+                WM_RBUTTONUP => Some(Ev::TrayMenu),
                 _ => None,
             };
             if let Some(ev) = ev {
@@ -271,31 +325,64 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             return 0;
         }
+        // Broadcast to top-level windows, so this hidden one gets them without RegisterDeviceNotification.
+        if msg == WM_POWERBROADCAST {
+            if matches!(wp as u32, PBT_APMRESUMEAUTOMATIC | PBT_APMRESUMESUSPEND) {
+                let _ = t.proxy.send_event(Ev::Resumed);
+            }
+            return 1;
+        }
+        if msg == WM_DEVICECHANGE {
+            if matches!(wp as u32, DBT_DEVICEARRIVAL | DBT_DEVICEREMOVECOMPLETE | DBT_DEVNODES_CHANGED) {
+                let _ = t.proxy.send_event(Ev::DevicesChanged);
+            }
+            return 1;
+        }
     }
     unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
 }
 
-/// Modal popup at the cursor; `SetForegroundWindow` + `WM_NULL` are required for it to dismiss on outside click.
-fn menu(hwnd: HWND) -> Option<Ev> {
-    // SAFETY: the menu is created, tracked and destroyed within this call.
-    let cmd = unsafe {
-        let m = CreatePopupMenu();
-        AppendMenuW(m, MF_STRING, ID_OPEN as usize, wide(crate::tr::tr().open_app).as_ptr());
-        AppendMenuW(m, MF_STRING, ID_WIDGET as usize, wide(crate::tr::tr().widget_tray).as_ptr());
-        AppendMenuW(m, MF_STRING, ID_EXIT as usize, wide(crate::tr::tr().exit).as_ptr());
-        let mut pt = POINT { x: 0, y: 0 };
-        GetCursorPos(&mut pt);
-        SetForegroundWindow(hwnd);
-        let cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd, null());
-        PostMessageW(hwnd, WM_NULL, 0, 0);
-        DestroyMenu(m);
-        cmd
-    };
-    match cmd {
-        ID_OPEN => Some(Ev::Show),
-        ID_WIDGET => Some(Ev::ToggleWidget),
-        ID_EXIT => Some(Ev::Quit),
-        _ => None,
+impl Tray {
+    /// Modal popup at the cursor; `SetForegroundWindow` + `WM_NULL` are required for it to dismiss on outside click.
+    pub fn popup(&self, m: &TrayMenu) -> Option<TrayCmd> {
+        let t = crate::tr::tr();
+        let check = |on: bool| if on { MF_CHECKED } else { 0 };
+        let sel = m.tray_sensor.as_deref();
+        // SAFETY: the menus are created, tracked and destroyed within this call (destroying `root` frees its submenus).
+        let cmd = unsafe {
+            let item = |menu: HMENU, flags: MENU_ITEM_FLAGS, id: i32, text: &str| {
+                AppendMenuW(menu, MF_STRING | flags, id as usize, menu_text(text).as_ptr());
+            };
+            let sensors = CreatePopupMenu();
+            item(sensors, check(sel.is_none()), ID_TRAY_AUTO, t.tray_auto);
+            item(sensors, check(sel == Some("")), ID_TRAY_NONE, t.tray_none);
+            AppendMenuW(sensors, MF_SEPARATOR, 0, null());
+            if m.sensors.is_empty() {
+                item(sensors, MF_GRAYED, 0, t.tray_no_favorites);
+            }
+            for (i, (id, label)) in m.sensors.iter().enumerate() {
+                item(sensors, check(sel == Some(id.as_str())), ID_TRAY_SENSOR + i as i32, label);
+            }
+            let layout = CreatePopupMenu();
+            item(layout, check(m.widget_horizontal), ID_HORIZONTAL, t.widget_horizontal);
+            item(layout, check(!m.widget_horizontal), ID_VERTICAL, t.widget_vertical);
+            let root = CreatePopupMenu();
+            item(root, 0, ID_OPEN, t.open_app);
+            item(root, check(m.widget_shown), ID_WIDGET, t.widget_tray);
+            item(root, check(m.widget_click_through), ID_CLICK_THROUGH, t.widget_click_through);
+            AppendMenuW(root, MF_POPUP, layout as usize, menu_text(t.widget_layout).as_ptr());
+            AppendMenuW(root, MF_POPUP, sensors as usize, menu_text(t.tray_value).as_ptr());
+            AppendMenuW(root, MF_SEPARATOR, 0, null());
+            item(root, 0, ID_EXIT, t.exit);
+            let mut pt = POINT { x: 0, y: 0 };
+            GetCursorPos(&mut pt);
+            SetForegroundWindow(self.hwnd);
+            let cmd = TrackPopupMenu(root, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, self.hwnd, null());
+            PostMessageW(self.hwnd, WM_NULL, 0, 0);
+            DestroyMenu(root);
+            cmd
+        };
+        cmd_for(cmd, m)
     }
 }
 
@@ -312,6 +399,34 @@ mod tests {
                 assert!(p.contains(&0xFFFFB020) && p.contains(&0xFF1E1E22), "{px} {v}");
             }
         }
+    }
+
+    #[test]
+    fn menu_ids_map_to_commands() {
+        let m = TrayMenu {
+            tray_sensor: None,
+            sensors: vec![
+                ("cpu.0.temp.package".into(), "CPU — Package".into()),
+                ("gpu.0.temp.core".into(), "GPU".into()),
+            ],
+            widget_shown: false,
+            widget_click_through: false,
+            widget_horizontal: true,
+        };
+        assert_eq!(cmd_for(ID_OPEN, &m), Some(TrayCmd::Show));
+        assert_eq!(cmd_for(ID_WIDGET, &m), Some(TrayCmd::ToggleWidget));
+        assert_eq!(cmd_for(ID_CLICK_THROUGH, &m), Some(TrayCmd::ToggleClickThrough));
+        assert_eq!(cmd_for(ID_EXIT, &m), Some(TrayCmd::Quit));
+        assert_eq!(cmd_for(ID_HORIZONTAL, &m), Some(TrayCmd::WidgetHorizontal(true)));
+        assert_eq!(cmd_for(ID_VERTICAL, &m), Some(TrayCmd::WidgetHorizontal(false)));
+        assert_eq!(cmd_for(ID_TRAY_AUTO, &m), Some(TrayCmd::TraySensor(None)));
+        assert_eq!(cmd_for(ID_TRAY_NONE, &m), Some(TrayCmd::TraySensor(Some(String::new()))));
+        assert_eq!(cmd_for(ID_TRAY_SENSOR + 1, &m), Some(TrayCmd::TraySensor(Some("gpu.0.temp.core".into()))));
+        // Dismissed menu (0), disabled placeholder, out-of-range and unknown ids do nothing.
+        for id in [0, -1, 999, ID_TRAY_SENSOR + 2, i32::MAX] {
+            assert_eq!(cmd_for(id, &m), None, "{id}");
+        }
+        assert_eq!(menu_text("A&B"), wide("A&&B"));
     }
 
     #[test]

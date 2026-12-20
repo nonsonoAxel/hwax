@@ -1145,9 +1145,74 @@ impl AutoRecord {
     }
 }
 
+/// Trailing debounce for bursts of system events (device hot-plug, resume): each `bump` pushes the deadline
+/// to `now + delay`, never past `first + max`, so a steady stream still fires.
+#[derive(Default)]
+pub struct Debounce {
+    first: Option<Instant>,
+    due: Option<Instant>,
+}
+
+impl Debounce {
+    pub fn bump(&mut self, now: Instant, delay: Duration, max: Duration) {
+        let first = *self.first.get_or_insert(now);
+        let at = (now + delay).min(first + max.max(delay));
+        self.due = Some(self.due.map_or(at, |d| d.max(at)));
+    }
+
+    pub fn due(&self) -> Option<Instant> {
+        self.due
+    }
+
+    /// Moves a pending deadline later (e.g. past a cooldown) without starting a new burst.
+    pub fn defer(&mut self, at: Instant) {
+        if let Some(d) = &mut self.due {
+            *d = (*d).max(at);
+        }
+    }
+
+    pub fn clear(&mut self) {
+        *self = Self::default();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn debounce_coalesces_bursts_and_caps_the_wait() {
+        let (t0, s) = (Instant::now(), Duration::from_secs);
+        let mut d = Debounce::default();
+        assert_eq!(d.due(), None);
+        d.bump(t0, s(2), s(10));
+        assert_eq!(d.due(), Some(t0 + s(2)));
+        // A burst keeps pushing the deadline out...
+        for k in 1..=4 {
+            d.bump(t0 + s(k), s(2), s(10));
+        }
+        assert_eq!(d.due(), Some(t0 + s(6)));
+        // ...but never past first + max.
+        for k in 5..=20 {
+            d.bump(t0 + s(k), s(2), s(10));
+        }
+        assert_eq!(d.due(), Some(t0 + s(10)));
+        // A shorter delay never pulls an existing deadline earlier (device event right after resume).
+        let mut r = Debounce::default();
+        r.bump(t0, s(3), s(10));
+        r.bump(t0 + Duration::from_millis(100), Duration::from_millis(500), s(10));
+        assert_eq!(r.due(), Some(t0 + s(3)));
+        // Deferral (cooldown) only moves later; clear starts over.
+        r.defer(t0 + s(1));
+        assert_eq!(r.due(), Some(t0 + s(3)));
+        r.defer(t0 + s(5));
+        assert_eq!(r.due(), Some(t0 + s(5)));
+        r.clear();
+        r.defer(t0 + s(9));
+        assert_eq!(r.due(), None);
+        r.bump(t0 + s(20), s(2), s(10));
+        assert_eq!(r.due(), Some(t0 + s(22)));
+    }
 
     #[test]
     fn stats_ring_and_pills() {

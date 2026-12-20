@@ -49,7 +49,7 @@ jobs:
             installer/Output/HWAX-Setup-${{ env.VERSION }}.exe
             installer/Output/com.hwax.monitor.streamDeckPlugin
           if-no-files-found: error
-      # Optional code signing (SignPath Foundation, see SIGNING.md): skipped while the
+      # Optional code signing (SignPath Foundation, see README.md "Release signing"): skipped while the
       # SIGNPATH_ORGANIZATION_ID repository variable is unset, so releases stay unsigned.
       - name: Upload unsigned installer for signing
         id: unsigned

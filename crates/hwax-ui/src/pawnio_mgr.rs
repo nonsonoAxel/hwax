@@ -343,7 +343,7 @@ fn map_exit_code(code: u32) -> Result<bool, String> {
     }
 }
 
-fn run_elevated_and_wait(path: &Path, args: &str, held_file: File) -> Result<u32, String> {
+pub(crate) fn run_elevated_and_wait(path: &Path, args: &str, held_file: File) -> Result<u32, String> {
     let verb = wide("runas");
     let file = wide(&path.to_string_lossy());
     let params = wide(args);

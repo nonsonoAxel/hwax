@@ -9,6 +9,7 @@ mod pawnio_mgr;
 mod raster;
 mod record;
 mod shell;
+mod svc;
 mod theme;
 mod tr;
 mod tray;
@@ -106,6 +107,9 @@ fn sensor_key(id: &str) -> String {
 const ALERT_WARN_PREFIX: &str = "alert_warn:";
 const ALERT_CRIT_PREFIX: &str = "alert_crit:";
 const REFRESH_COOLDOWN: Duration = Duration::from_secs(3);
+const DEVICE_REFRESH_DEBOUNCE: Duration = Duration::from_secs(2);
+const RESUME_REFRESH_DELAY: Duration = Duration::from_secs(3);
+const HW_REFRESH_MAX_WAIT: Duration = Duration::from_secs(10);
 const SETTLE_FLASH_DUR: Duration = Duration::from_millis(320);
 const DRAG_LIFT_SECS: f32 = 0.10;
 const CHART_PANEL_H: f32 = 190.0;
@@ -162,8 +166,13 @@ enum Row {
 
 struct App {
     tx: Sender<ClientMessage>,
+    /// Cuts the network thread's retry wait short.
+    kick: Sender<()>,
     rx: Receiver<NetEvent>,
     conn: Conn,
+    svc: svc::SvcRepair,
+    /// Pending `sensors.refresh` after resume / device hot-plug.
+    hw_refresh: model::Debounce,
     version: Option<String>,
     kernel: Option<KernelStatus>,
     last_error: Option<String>,
@@ -246,13 +255,16 @@ const SYS_THEME_EVERY: Duration = Duration::from_secs(3);
 
 impl App {
     fn new(wake: shell::Waker) -> Self {
-        let (tx, rx) = net::spawn(wake.clone());
+        let (tx, kick, rx) = net::spawn(wake.clone());
         let prefs = Prefs::load();
         let collapsed: HashSet<String> = prefs.collapsed_groups.iter().cloned().collect();
         App {
             tx,
+            kick,
             rx,
             conn: Conn::Connecting,
+            svc: svc::SvcRepair::new(wake.clone()),
+            hw_refresh: model::Debounce::default(),
             version: None,
             kernel: None,
             last_error: None,
@@ -329,6 +341,61 @@ impl App {
         } else {
             false
         }
+    }
+
+    /// Retry the daemon connection now instead of waiting out the backoff.
+    fn reconnect_now(&mut self) {
+        if matches!(self.conn, Conn::Retry { .. }) && self.kick.send(()).is_ok() {
+            self.conn = Conn::Connecting;
+        }
+    }
+
+    /// Sends the debounced hardware refresh once due and connected, respecting the manual-refresh cooldown.
+    fn pump_hw_refresh(&mut self, ctx: &egui::Context) {
+        let Some(due) = self.hw_refresh.due() else { return };
+        let now = Instant::now();
+        if now < due {
+            return ctx.request_repaint_after(due - now);
+        }
+        // Not connected: fires right after the next `Connected` (drained just before this in `logic`).
+        if !matches!(self.conn, Conn::Connected) {
+            return;
+        }
+        if self.request_refresh(now) {
+            self.hw_refresh.clear();
+        } else if let Some(until) = self.refresh_cooldown_until.filter(|&u| u > now) {
+            self.hw_refresh.defer(until);
+            ctx.request_repaint_after(until - now);
+        } else {
+            self.hw_refresh.clear();
+        }
+    }
+
+    /// After a failed connection attempt, and while a repair is running or its outcome is pending a reconnect.
+    fn show_service_fix(&self) -> bool {
+        match self.conn {
+            Conn::Connected => false,
+            Conn::Retry { .. } => true,
+            Conn::Connecting => *self.svc.op() != svc::RepairOp::Idle,
+        }
+    }
+
+    /// "Start / repair service" button and its outcome, shown while the daemon is unreachable.
+    fn service_fix_ui(&mut self, ui: &mut Ui) {
+        let t = tr();
+        let busy = *self.svc.op() == svc::RepairOp::Busy;
+        if ui.add_enabled(!busy, egui::Button::new(t.svc_fix_btn)).on_hover_text(t.svc_fix_tip).clicked() {
+            self.svc.start();
+        }
+        let (text, col) = match self.svc.op() {
+            svc::RepairOp::Idle => return,
+            svc::RepairOp::Busy => (Cow::Borrowed(t.svc_fix_busy), pal().text_dim),
+            svc::RepairOp::Done(svc::Fix::Start) => (Cow::Borrowed(t.svc_started), pal().ok),
+            svc::RepairOp::Done(svc::Fix::Install) => (Cow::Borrowed(t.svc_installed), pal().ok),
+            svc::RepairOp::Done(svc::Fix::None) => (Cow::Borrowed(t.svc_running), pal().text_dim),
+            svc::RepairOp::Failed(e) => (Cow::Owned((t.svc_failed)(e)), pal().bad),
+        };
+        ui.add(egui::Label::new(RichText::new(text.as_ref()).size(12.0).color(col)).truncate());
     }
 
     fn toggle_favorite(&mut self, id: &str) {
@@ -635,6 +702,7 @@ impl App {
                 NetEvent::Connected => {
                     diag::write("INFO", "connected to the service");
                     self.conn = Conn::Connected;
+                    self.svc.reset();
                     self.list_ok = false;
                     self.sent = None;
                     self.sent_interval_ms = None;
@@ -1735,6 +1803,9 @@ impl App {
                         theme::dot(ui, pal().bad);
                         ui.label(small((t.retry)(secs as u64))).on_hover_text(error);
                     }
+                }
+                if !self.sensors.is_empty() && self.show_service_fix() {
+                    self.service_fix_ui(ui);
                 }
                 if avail >= 820.0 {
                     if let Some(v) = &self.version {
@@ -3300,6 +3371,10 @@ impl shell::App for App {
     fn logic(&mut self, ctx: &egui::Context, minimized: bool) {
         self.apply_theme(ctx);
         self.drain();
+        if self.svc.poll() {
+            self.reconnect_now();
+        }
+        self.pump_hw_refresh(ctx);
         if let Some(u) = &mut self.updater {
             u.poll();
         }
@@ -3411,6 +3486,64 @@ impl shell::App for App {
         }
     }
 
+    fn tray_menu(&self) -> tray::TrayMenu {
+        let label = |i: usize| format!("{} — {}", self.sensors[i].d.device, self.display_name(i));
+        let mut sensors: Vec<(String, String)> = self
+            .prefs
+            .favorites
+            .iter()
+            .filter_map(|id| self.index.get(id).map(|&i| (id.clone(), label(i))))
+            .collect();
+        // A non-favorite pick from Settings stays visible (and checked) here.
+        if let Some((id, &i)) = self
+            .prefs
+            .tray_sensor
+            .as_deref()
+            .filter(|id| !self.prefs.favorites.contains(*id))
+            .and_then(|id| self.index.get_key_value(id))
+        {
+            sensors.insert(0, (id.clone(), label(i)));
+        }
+        tray::TrayMenu {
+            tray_sensor: self.prefs.tray_sensor.clone(),
+            sensors,
+            widget_shown: self.compact,
+            widget_horizontal: self.prefs.widget_horizontal,
+            widget_click_through: self.prefs.widget_click_through,
+        }
+    }
+
+    fn on_tray_cmd(&mut self, cmd: tray::TrayCmd) {
+        match cmd {
+            tray::TrayCmd::TraySensor(v) if self.prefs.tray_sensor != v => {
+                self.prefs.tray_sensor = v;
+                self.refresh_tray();
+            }
+            tray::TrayCmd::WidgetHorizontal(h) if self.prefs.widget_horizontal != h => {
+                self.prefs.widget_horizontal = h;
+                self.widget_horiz_w = None;
+                self.widget_horiz_sig.clear();
+            }
+            _ => return,
+        }
+        if let Err(e) = self.prefs.save() {
+            self.last_error = Some(e);
+        }
+    }
+
+    fn on_resumed(&mut self) -> Option<Instant> {
+        diag::write("INFO", "resumed from sleep");
+        self.reconnect_now();
+        // Drivers and the daemon's providers need a moment after resume before a re-probe is useful.
+        self.hw_refresh.bump(Instant::now(), RESUME_REFRESH_DELAY, HW_REFRESH_MAX_WAIT);
+        self.hw_refresh.due()
+    }
+
+    fn on_devices_changed(&mut self) -> Option<Instant> {
+        self.hw_refresh.bump(Instant::now(), DEVICE_REFRESH_DEBOUNCE, HW_REFRESH_MAX_WAIT);
+        self.hw_refresh.due()
+    }
+
     fn ui(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
         if self.compact {
@@ -3444,7 +3577,14 @@ impl shell::App for App {
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(pal().bg).inner_margin(Margin::symmetric(8, 0)))
             .show(ui, |ui| {
-                if self.sensors.is_empty() {
+                if self.sensors.is_empty() && self.show_service_fix() {
+                    ui.vertical_centered(|ui| {
+                        ui.add_space((ui.available_height() / 2.0 - 40.0).max(0.0));
+                        ui.label(RichText::new(tr().connecting_daemon).color(pal().text_dim));
+                        ui.add_space(8.0);
+                        self.service_fix_ui(ui);
+                    });
+                } else if self.sensors.is_empty() {
                     ui.centered_and_justified(|ui| {
                         ui.label(
                             RichText::new(if matches!(self.conn, Conn::Connected) {
