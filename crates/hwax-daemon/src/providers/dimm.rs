@@ -1,15 +1,18 @@
-//! DDR5 module temperatures from the SPD5118 hub's thermal sensor, over the AMD FCH SMBus (PawnIO SmbusPIIX4).
+//! DDR5 module temperatures from the SPD5118 hub's thermal sensor, over the chipset SMBus: AMD FCH (PawnIO
+//! SmbusPIIX4) or Intel PCH (PawnIO SmbusI801), picked by CPU vendor.
 //! Read-only by construction: the only transfer issued is SMBus "read byte data" of hub registers MR0..MR127 at
-//! 0x50..=0x57 (register addresses < 0x80 never touch the SPD EEPROM), on the port the BIOS left selected; ports,
-//! pages and clock are never changed. Every access holds the SMBus mutex shared with other monitoring tools.
+//! 0x50..=0x57 (register addresses < 0x80 never touch the SPD EEPROM). PIIX4: on the port the BIOS left selected;
+//! ports, pages and clock are never changed. i801 has no port mux (DIMMs sit on the host bus) and a fixed clock.
+//! Every access holds the SMBus mutex shared with other monitoring tools.
 use super::desc;
-use super::pawnio::{Lib, Module};
+use super::pawnio::{intel_cpu, Lib, Module};
 use super::superio::{IsaLock, SMBUS_MUTEX};
 use crate::provider::{HardwareProvider, Readings};
 use anyhow::{bail, Result};
 use hwax_protocol::{SensorCategory::Memory as Cat, SensorDescriptor, SensorId, SensorUnit as U};
 
 static PIIX4_MODULE: &[u8] = include_bytes!("../../pawnio/SmbusPIIX4.bin");
+static I801_MODULE: &[u8] = include_bytes!("../../pawnio/SmbusI801.bin");
 pub const NAME: &str = "dimm";
 
 const READ: u64 = 1;
@@ -28,9 +31,33 @@ fn decode(low: u8, high: u8) -> f64 {
     f64::from(v) * 0.25
 }
 
-struct Smbus(Module);
+#[derive(Clone, Copy, PartialEq)]
+enum Controller {
+    Piix4,
+    I801,
+}
+
+impl Controller {
+    fn for_cpu() -> Self {
+        if intel_cpu() { Controller::I801 } else { Controller::Piix4 }
+    }
+
+    fn module(self) -> &'static [u8] {
+        match self {
+            Controller::Piix4 => PIIX4_MODULE,
+            Controller::I801 => I801_MODULE,
+        }
+    }
+}
+
+/// Both modules share the `ioctl_smbus_xfer` ABI: in [addr, read(1)/write(0), command, protocol], out [byte].
+struct Smbus(Module, Controller);
 
 impl Smbus {
+    fn open(c: Controller) -> Result<Self> {
+        Ok(Smbus(Lib::load()?.open_module(c.module())?, c))
+    }
+
     fn read(&self, addr: u8, reg: u8) -> Option<u8> {
         debug_assert!(HUBS.contains(&addr) && reg < 0x80);
         let mut out = [0u64];
@@ -38,9 +65,18 @@ impl Smbus {
             .then(|| out[0] as u8)
     }
 
+    /// PIIX4 only: `u64::MAX` is -1, "no change", returns the current port.
     fn port(&self) -> Option<u64> {
         let mut out = [0u64];
         (self.0.exec(b"ioctl_piix4_port_sel\0", &[u64::MAX], &mut out)? == 1).then_some(out[0])
+    }
+
+    /// The bus currently reaches the DIMMs. PIIX4: port 0 (another tool may have switched the mux since).
+    fn on_dimm_bus(&self) -> bool {
+        match self.1 {
+            Controller::Piix4 => self.port() == Some(0),
+            Controller::I801 => true,
+        }
     }
 
     fn temp(&self, addr: u8) -> Option<f64> {
@@ -61,19 +97,19 @@ impl HardwareProvider for Dimm {
 
     fn probe(&mut self) -> Result<Vec<SensorDescriptor>> {
         let lock = IsaLock::new(SMBUS_MUTEX).ok_or_else(|| anyhow::anyhow!("SMBus mutex unavailable"))?;
-        let bus = Smbus(Lib::load()?.open_module(PIIX4_MODULE)?);
+        let bus = Smbus::open(Controller::for_cpu())?;
         let dev = super::memory::status_device();
         let mut out = Vec::new();
         {
             let _g = lock.hold().ok_or_else(|| anyhow::anyhow!("SMBus busy"))?;
-            // `u64::MAX` is -1: "no change", returns the current port. DIMMs sit on port 0.
-            if bus.port() != Some(0) {
+            if !bus.on_dimm_bus() {
                 bail!("SMBus not on the DIMM port");
             }
             for addr in HUBS {
+                // Short-circuit: an empty slot NAKs once instead of once per register.
                 let spd5118 = bus.read(addr, MR_TYPE_MSB) == Some(0x51) && bus.read(addr, MR_TYPE_LSB) == Some(0x18);
-                let ts_on = bus.read(addr, MR_TS_CONFIG).is_some_and(|c| c & 1 == 0);
-                if spd5118 && ts_on && bus.temp(addr).is_some() {
+                let ts_on = spd5118 && bus.read(addr, MR_TS_CONFIG).is_some_and(|c| c & 1 == 0);
+                if ts_on && bus.temp(addr).is_some() {
                     let id = format!("ram.dimm.{}.temp", addr - 0x50);
                     let name = format!("DIMM {} Temperature", addr - 0x50 + 1);
                     out.push(desc(id.clone(), &dev, &name, Cat, U::Celsius, 20.0, 95.0));
@@ -97,7 +133,7 @@ impl HardwareProvider for Dimm {
         }
         let Some(_g) = lock.hold() else { return out };
         // Another tool may have switched the SMBus mux since probe: never read 0x50..=0x57 on another port.
-        if bus.port() != Some(0) {
+        if !bus.on_dimm_bus() {
             return out;
         }
         out.extend(want.into_iter().filter_map(|(id, a)| bus.temp(*a).map(|t| (id.clone(), t))));
@@ -126,12 +162,14 @@ mod hw {
     fn dimm_bus_dump() {
         use super::*;
         let lock = IsaLock::new(SMBUS_MUTEX).expect("mutex");
-        let bus = match Lib::load().and_then(|l| l.open_module(PIIX4_MODULE)) {
-            Ok(m) => Smbus(m),
+        let bus = match Smbus::open(Controller::for_cpu()) {
+            Ok(b) => b,
             Err(e) => return println!("module: {e:#}"),
         };
         let _g = lock.hold().expect("lock");
-        println!("port {:?}", bus.port());
+        if bus.1 == Controller::Piix4 {
+            println!("port {:?}", bus.port());
+        }
         for a in HUBS {
             let r = |m| bus.read(a, m);
             println!(

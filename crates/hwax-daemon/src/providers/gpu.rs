@@ -27,6 +27,7 @@ struct Gpu {
     vram_segs: Vec<u32>,
     last_busy: Option<(Instant, Vec<i64>)>,
     fan_from_kmt: bool,
+    temp_from_kmt: bool,
     nv: Option<NvGpu>,
     amd: Option<AdlxGpu>,
     intel: Option<IgclGpu>,
@@ -150,6 +151,7 @@ impl HardwareProvider for GpuKmt {
                 vram_segs: Vec::new(),
                 last_busy: None,
                 fan_from_kmt: caps.MaxFanRPM > 0,
+                temp_from_kmt: pd.Temperature > 0 || caps.TemperatureMax > 0,
                 nv: None,
                 amd: None,
                 intel: None,
@@ -175,9 +177,11 @@ impl HardwareProvider for GpuKmt {
             let mut add = |m: &str, n: &str, u: U, min: f64, max: f64| {
                 out.push(desc(format!("gpu.{i}.{m}"), &dev, n, Cat, u, min, max))
             };
-            if pd.Temperature > 0 || caps.TemperatureMax > 0 {
+            if g.temp_from_kmt {
                 let max = if caps.TemperatureMax > 0 { caps.TemperatureMax as f64 / 10.0 } else { 95.0 };
                 add("temp.core", "GPU Core Temperature", U::Celsius, 20.0, max);
+            } else if g.intel.as_ref().is_some_and(IgclGpu::has_gpu_temp) {
+                add("temp.core", "GPU Core Temperature", U::Celsius, 20.0, 105.0);
             }
             if g.nv.as_ref().is_some_and(NvGpu::has_hotspot) || g.amd.as_ref().is_some_and(AdlxGpu::has_hotspot) {
                 add("temp.hotspot", "GPU Hot Spot Temperature", U::Celsius, 20.0, 110.0);
@@ -195,6 +199,8 @@ impl HardwareProvider for GpuKmt {
             }
             if let Some((_, max)) = core.filter(|&(_, f)| f > 0) {
                 add("clock.core", "GPU Core Clock", U::Mhz, 0.0, max as f64 / 1e6);
+            } else if g.intel.as_ref().is_some_and(IgclGpu::has_gpu_clock) {
+                add("clock.core", "GPU Core Clock", U::Mhz, 0.0, 3000.0);
             }
             if pd.MemoryFrequency > 0 || pd.MaxMemoryFrequency > 0 {
                 let max = pd.MaxMemoryFrequency.max(pd.MemoryFrequency) as f64 / 1e6;
@@ -253,10 +259,15 @@ impl HardwareProvider for GpuKmt {
                 && metrics.iter().any(|m| {
                     matches!(*m, "power" | "temp.memory" | "throttle.thermal" | "throttle.power")
                         || (*m == "fan.0.rpm" && !g.fan_from_kmt)
+                        || (*m == "temp.core" && !g.temp_from_kmt)
+                        || (*m == "clock.core" && g.core_node.is_none())
                 });
             for m in metrics {
                 let v = match m {
-                    "temp.core" => pd.map(|p| p.Temperature as f64 / 10.0),
+                    "temp.core" if g.temp_from_kmt => pd.map(|p| p.Temperature as f64 / 10.0),
+                    "temp.core" => intel_metrics
+                        .get_or_insert_with(|| need_intel.then(|| g.intel.as_mut().and_then(IgclGpu::read_metrics)).flatten())
+                        .and_then(|x| x.gpu_temp),
                     "temp.hotspot" => nv_thermals
                         .get_or_insert_with(|| g.nv.as_mut().and_then(NvGpu::read_thermals))
                         .and_then(|t| t.hotspot)
@@ -308,7 +319,12 @@ impl HardwareProvider for GpuKmt {
                         );
                         flags.map(|(th, pw)| if if m == "throttle.thermal" { th } else { pw } { 1.0 } else { 0.0 })
                     }
-                    "clock.core" => g.core_node.and_then(|n| node_perf(g.h, n)).map(|p| p.Frequency as f64 / 1e6),
+                    "clock.core" if g.core_node.is_some() => {
+                        g.core_node.and_then(|n| node_perf(g.h, n)).map(|p| p.Frequency as f64 / 1e6)
+                    }
+                    "clock.core" => intel_metrics
+                        .get_or_insert_with(|| need_intel.then(|| g.intel.as_mut().and_then(IgclGpu::read_metrics)).flatten())
+                        .and_then(|x| x.gpu_clock_mhz),
                     "vram.used_mb" | "vram.total_mb" => {
                         let (used, total) = *mem.get_or_insert_with(|| vram(g));
                         Some(if m == "vram.used_mb" { used } else { total })

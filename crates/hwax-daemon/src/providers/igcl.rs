@@ -1,4 +1,6 @@
-//! Intel GPU power, VRAM temperature, fan speed, and throttling via IGCL (`ControlLib.dll` from System32).
+//! Intel GPU (Arc A/B, Core Ultra Xe iGPU) power, GPU/VRAM temperature, core clock, fan speed, and throttling via
+//! IGCL (`ControlLib.dll` from System32). Load and VRAM come from D3DKMT (gpu.rs); temperature and clock here are
+//! fallbacks for adapters whose WDDM perf data leaves them empty.
 //! Struct layouts match `intel/drivers.gpu.control-library/master/include/igcl_api.h`.
 use std::ffi::c_void;
 use std::mem::size_of;
@@ -188,6 +190,8 @@ impl Drop for IgclRuntime {
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct IntelMetrics {
     pub power_w: Option<f64>,
+    pub gpu_temp: Option<f64>,
+    pub gpu_clock_mhz: Option<f64>,
     pub vram_temp: Option<f64>,
     pub fan_rpm: Option<f64>,
     pub throttle_thermal: bool,
@@ -198,6 +202,8 @@ pub struct IgclGpu {
     pub bus: u32,
     device: *mut c_void,
     has_power: bool,
+    has_gpu_temp: bool,
+    has_gpu_clock: bool,
     has_vram_temp: bool,
     has_fan_rpm: bool,
     use_total_card_energy: bool,
@@ -240,6 +246,16 @@ fn power_from_energy_delta(prev: (f64, f64), curr: (f64, f64)) -> Option<f64> {
 
 fn filter_vram_temp(v: f64) -> Option<f64> {
     (v.is_finite() && (1.0..=130.0).contains(&v)).then_some(v)
+}
+
+/// GPU die temperature (°C); 0 means "not sampled" on idle iGPUs.
+fn filter_gpu_temp(v: f64) -> Option<f64> {
+    filter_vram_temp(v)
+}
+
+/// `gpuCurrentClockFrequency` is in MHz; Arc/Xe boost tops out around 3 GHz.
+fn filter_gpu_clock(v: f64) -> Option<f64> {
+    (v.is_finite() && (0.0..=5000.0).contains(&v)).then_some(v)
 }
 
 fn filter_fan_rpm(v: f64) -> Option<f64> {
@@ -343,6 +359,9 @@ impl IgclGpu {
             let use_total_card_energy = total_e.is_some();
             let last_energy = ts.and_then(|time| total_e.or(gpu_e).map(|e| (e, time)));
             let has_power = last_energy.is_some();
+            let has_gpu_temp = decode_item(&t.gpu_current_temperature).and_then(filter_gpu_temp).is_some();
+            // A supported clock may legitimately read 0 MHz on an idle iGPU (RC6): `b_supported` is enough.
+            let has_gpu_clock = decode_item(&t.gpu_current_clock_frequency).and_then(filter_gpu_clock).is_some();
             let has_vram_temp = decode_item(&t.vram_current_temperature).and_then(filter_vram_temp).is_some();
             let has_fan_rpm = decode_item(&t.fan_speed[0]).and_then(filter_fan_rpm).is_some();
 
@@ -350,6 +369,8 @@ impl IgclGpu {
                 bus: u32::from(props.adapter_bdf.bus),
                 device,
                 has_power,
+                has_gpu_temp,
+                has_gpu_clock,
                 has_vram_temp,
                 has_fan_rpm,
                 use_total_card_energy,
@@ -362,6 +383,14 @@ impl IgclGpu {
 
     pub fn has_power(&self) -> bool {
         self.has_power
+    }
+
+    pub fn has_gpu_temp(&self) -> bool {
+        self.has_gpu_temp
+    }
+
+    pub fn has_gpu_clock(&self) -> bool {
+        self.has_gpu_clock
     }
 
     pub fn has_vram_temp(&self) -> bool {
@@ -392,6 +421,8 @@ impl IgclGpu {
         let fan_rpm = decode_item(&t.fan_speed[0]).and_then(filter_fan_rpm);
         Some(IntelMetrics {
             power_w,
+            gpu_temp: decode_item(&t.gpu_current_temperature).and_then(filter_gpu_temp),
+            gpu_clock_mhz: decode_item(&t.gpu_current_clock_frequency).and_then(filter_gpu_clock),
             vram_temp,
             fan_rpm,
             throttle_thermal: t.gpu_temperature_limited != 0,
@@ -425,6 +456,8 @@ mod tests {
         assert_eq!(offset_of!(CtlDeviceAdapterProperties, reserved), 208);
 
         assert_eq!(size_of::<CtlPowerTelemetry>(), 1024);
+        assert_eq!(offset_of!(CtlPowerTelemetry, gpu_current_clock_frequency), 80);
+        assert_eq!(offset_of!(CtlPowerTelemetry, gpu_current_temperature), 104);
         assert_eq!(offset_of!(CtlPowerTelemetry, gpu_power_limited), 200);
         assert_eq!(offset_of!(CtlPowerTelemetry, gpu_temperature_limited), 201);
         assert_eq!(offset_of!(CtlPowerTelemetry, vram_current_temperature), 352);
@@ -476,6 +509,17 @@ mod tests {
         // NaN / Inf.
         assert_eq!(power_from_energy_delta((f64::NAN, 0.0), (100.0, 1.0)), None);
         assert_eq!(power_from_energy_delta((0.0, 0.0), (100.0, f64::INFINITY)), None);
+    }
+
+    #[test]
+    fn gpu_temp_and_clock_filters() {
+        assert_eq!(filter_gpu_temp(54.0), Some(54.0));
+        assert_eq!(filter_gpu_temp(0.0), None);
+        assert_eq!(filter_gpu_temp(f64::NAN), None);
+        assert_eq!(filter_gpu_clock(2850.0), Some(2850.0));
+        assert_eq!(filter_gpu_clock(0.0), Some(0.0));
+        assert_eq!(filter_gpu_clock(-1.0), None);
+        assert_eq!(filter_gpu_clock(1e9), None);
     }
 
     #[test]
