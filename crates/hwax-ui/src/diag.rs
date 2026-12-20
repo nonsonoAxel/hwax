@@ -77,3 +77,101 @@ pub fn export() -> Result<PathBuf, String> {
     w.flush().map_err(err)?;
     Ok(out)
 }
+
+/// `10.0.<build>.<UBR> <display version>` from the registry; no user-specific data. `"unknown"` if unreadable.
+pub fn windows_version() -> String {
+    use std::ptr::null_mut;
+    use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RRF_RT_REG_SZ};
+    const KEY: &str = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion";
+    let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
+    let key = wide(KEY);
+    let text = |name: &str| {
+        let name = wide(name);
+        let mut buf = [0u16; 64];
+        let mut bytes = std::mem::size_of_val(&buf) as u32;
+        let rc = unsafe {
+            RegGetValueW(HKEY_LOCAL_MACHINE, key.as_ptr(), name.as_ptr(), RRF_RT_REG_SZ, null_mut(), buf.as_mut_ptr().cast(), &mut bytes)
+        };
+        let n = (bytes as usize / 2).saturating_sub(1).min(buf.len());
+        (rc == 0).then(|| String::from_utf16_lossy(&buf[..n]))
+    };
+    let ubr = {
+        let name = wide("UBR");
+        let (mut v, mut bytes) = (0u32, 4u32);
+        let rc = unsafe {
+            RegGetValueW(HKEY_LOCAL_MACHINE, key.as_ptr(), name.as_ptr(), RRF_RT_REG_DWORD, null_mut(), (&raw mut v).cast(), &mut bytes)
+        };
+        (rc == 0).then_some(v)
+    };
+    let Some(build) = text("CurrentBuildNumber") else { return "unknown".into() };
+    let mut s = format!("10.0.{build}");
+    if let Some(u) = ubr {
+        s.push_str(&format!(".{u}"));
+    }
+    if let Some(v) = text("DisplayVersion") {
+        s.push_str(&format!(" {v}"));
+    }
+    s
+}
+
+/// Plain-text report with the same sensor table as `hwax-daemon --dump`, built from what the UI already received.
+/// Sensors without a value render as `-`. Contains no user name, host name, path or serial number.
+pub fn diagnostics_text(
+    windows: &str,
+    connection: &str,
+    daemon_version: Option<&str>,
+    kernel: Option<&hwax_protocol::KernelStatus>,
+    rows: &[(&hwax_protocol::SensorDescriptor, Option<f64>)],
+) -> String {
+    let mut s = format!("HWAX {} diagnostics\nWindows {windows}\n", env!("CARGO_PKG_VERSION"));
+    s.push_str(&format!("Service: {connection}, version {}\n", daemon_version.unwrap_or("-")));
+    match kernel {
+        Some(k) => s.push_str(&format!("{k:?}\n")),
+        None => s.push_str("kernel status unknown\n"),
+    }
+    for (d, v) in rows {
+        let val = v.map_or_else(|| "-".into(), |x| format!("{x:.3} {:?}", d.unit));
+        s.push_str(&format!("{:<26} {:<34} {:<30} {val}\n", d.id, d.device, d.name));
+    }
+    s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::diagnostics_text;
+    use hwax_protocol::{KernelStatus, SensorCategory, SensorDescriptor, SensorUnit};
+
+    fn d(id: &str, name: &str, unit: SensorUnit) -> SensorDescriptor {
+        SensorDescriptor {
+            id: id.into(),
+            device: "Dev".into(),
+            name: name.into(),
+            category: SensorCategory::Cpu,
+            unit,
+            min_expected: 0.0,
+            max_expected: 100.0,
+        }
+    }
+
+    #[test]
+    fn windows_version_reads_build() {
+        assert!(super::windows_version().starts_with("10.0."));
+    }
+
+    #[test]
+    fn report_matches_dump_format_and_marks_missing_values() {
+        let (a, b) = (d("cpu.0.temp", "CPU Temp", SensorUnit::Celsius), d("cpu.0.power", "CPU Power", SensorUnit::Watt));
+        let k = KernelStatus::Active { driver: "pawnio".into() };
+        let t = diagnostics_text("10.0.26100.1 24H2", "connected", Some("0.7.0"), Some(&k), &[(&a, Some(45.0)), (&b, None)]);
+        let lines: Vec<&str> = t.lines().collect();
+        assert_eq!(lines[0], format!("HWAX {} diagnostics", env!("CARGO_PKG_VERSION")));
+        assert_eq!(lines[1], "Windows 10.0.26100.1 24H2");
+        assert_eq!(lines[2], "Service: connected, version 0.7.0");
+        assert_eq!(lines[3], r#"Active { driver: "pawnio" }"#);
+        assert_eq!(lines[4], format!("{:<26} {:<34} {:<30} 45.000 Celsius", "cpu.0.temp", "Dev", "CPU Temp"));
+        assert_eq!(lines[5], format!("{:<26} {:<34} {:<30} -", "cpu.0.power", "Dev", "CPU Power"));
+        assert_eq!(lines.len(), 6);
+        let none = diagnostics_text("unknown", "not connected", None, None, &[]);
+        assert!(none.contains("version -") && none.contains("kernel status unknown"));
+    }
+}

@@ -225,6 +225,9 @@ struct App {
     drag_requested: bool,
     prefs_save_at: Option<Instant>,
     refresh_cooldown_until: Option<Instant>,
+    /// While set, the subscription covers every sensor until this instant, then the diagnostics text is copied.
+    diag_collect: Option<Instant>,
+    diag_copied_until: Option<Instant>,
     chart_sensors: Vec<SensorId>,
     chart_history: HashMap<SensorId, VecDeque<(f64, f64)>>,
     chart_epoch: Instant,
@@ -315,6 +318,8 @@ impl App {
             drag_requested: false,
             prefs_save_at: None,
             refresh_cooldown_until: None,
+            diag_collect: None,
+            diag_copied_until: None,
             chart_sensors: Vec::new(),
             chart_history: HashMap::new(),
             chart_epoch: Instant::now(),
@@ -1154,7 +1159,7 @@ impl App {
         } else {
             self.visible.clone()
         };
-        let mut extra: Vec<usize> = if self.rec.is_some() {
+        let mut extra: Vec<usize> = if self.rec.is_some() || self.diag_collect.is_some() {
             (0..self.sensors.len()).collect()
         } else if self.prefs.notify_alerts {
             self.prefs.alerts.keys().filter_map(|k| self.index.get(k).copied()).collect()
@@ -1699,11 +1704,21 @@ impl App {
             }
         }
         let mut export = false;
+        let mut diag_click = false;
         let mut show_ids_flip = false;
+        let diag_busy = self.diag_collect.is_some();
+        let diag_done = self.diag_copied_until.is_some_and(|u| Instant::now() < u);
         theme::card(ui, t.sections[4], |ui| {
             let hint = diag::dir().map(|d| d.display().to_string()).unwrap_or_default();
             theme::setting_row(ui, true, t.log_export, &[(t.log_export_sub, dim), (&hint, dim)], 120.0, |ui| {
                 export = ui.button(t.log_export_btn).clicked();
+            });
+            let mut notes = vec![(t.diag_copy_sub, dim)];
+            if diag_done {
+                notes.push((t.diag_copied, p.ok));
+            }
+            theme::setting_row(ui, false, t.diag_copy, &notes, 130.0, |ui| {
+                diag_click = ui.add_enabled(!diag_busy, egui::Button::new(t.diag_copy_btn)).clicked();
             });
             theme::setting_row(ui, false, t.show_sensor_ids, &[(t.show_sensor_ids_sub, dim)], 42.0, |ui| {
                 show_ids_flip = theme::toggle(ui, self.prefs.show_sensor_ids, "", true).clicked();
@@ -1715,6 +1730,9 @@ impl App {
                 self.last_error = Some(e);
             }
         }
+        if diag_click {
+            self.start_diagnostics(ui.ctx());
+        }
         if export && !cfg!(test) {
             match diag::export() {
                 Ok(p) => {
@@ -1723,6 +1741,33 @@ impl App {
                 Err(e) => self.last_error = Some((t.log_export_failed)(&e)),
             }
         }
+    }
+
+    /// Connected: subscribe to every sensor for a couple of ticks (rates need two polls), then copy. Otherwise copy now.
+    fn start_diagnostics(&mut self, ctx: &egui::Context) {
+        if matches!(self.conn, Conn::Connected) && self.list_ok {
+            let wait = Duration::from_millis(hwax_protocol::clamp_interval(self.prefs.interval_ms) * 2 + 500);
+            self.diag_collect = Some(Instant::now() + wait);
+            ctx.request_repaint_after(wait);
+        } else {
+            self.copy_diagnostics(ctx);
+        }
+    }
+
+    fn copy_diagnostics(&mut self, ctx: &egui::Context) {
+        self.diag_collect = None;
+        let conn = match &self.conn {
+            Conn::Connected => "connected".to_owned(),
+            Conn::Connecting => "connecting".to_owned(),
+            Conn::Retry { error, .. } => format!("not connected ({error})"),
+        };
+        let rows: Vec<_> =
+            self.sensors.iter().filter(|s| !model::is_virtual_sensor(&s.d.id)).map(|s| (&s.d, s.stats.cur)).collect();
+        let text = diag::diagnostics_text(&diag::windows_version(), &conn, self.version.as_deref(), self.kernel.as_ref(), &rows);
+        ctx.copy_text(text);
+        let shown = Duration::from_secs(4);
+        self.diag_copied_until = Some(Instant::now() + shown);
+        ctx.request_repaint_after(shown);
     }
 
     fn status_bar(&mut self, ui: &mut Ui) {
@@ -3612,6 +3657,9 @@ impl shell::App for App {
             if until > now {
                 ctx.request_repaint_after(until - now);
             }
+        }
+        if self.diag_collect.is_some_and(|at| Instant::now() >= at) {
+            self.copy_diagnostics(&ctx);
         }
         if matches!(self.conn, Conn::Retry { .. }) {
             ctx.request_repaint_after(Duration::from_millis(500));
