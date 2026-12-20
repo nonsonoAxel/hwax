@@ -801,7 +801,11 @@ fn fan_names(labels: Option<&Labels>, count: usize) -> Vec<(usize, String)> {
 fn nct_cands(lpc: &Lpc, c: &Chip, n: &Nct, labels: Option<&Labels>) -> Vec<Cand> {
     let vbat_off = lpc.read(c, N_VBAT_CTRL).is_some_and(|v| v & 1 == 0);
     let temps: Vec<(usize, String)> = match labels {
-        Some(l) => l.temps.iter().map(|&(i, name)| (usize::from(i), temp_name(name))).collect(),
+        Some(l) => l
+            .temps
+            .iter()
+            .filter_map(|&(i, name)| Some((boards::temp_index(i, |s| n.temps.iter().position(|e| e.src == s))?, temp_name(name))))
+            .collect(),
         None => n.temps.iter().enumerate().take(7).filter_map(|(i, e)| generic_nct_temp(e.src).map(|name| (i, temp_name(name)))).collect(),
     };
     let volts = labels.map_or(boards::NUVOTON_GENERIC_VOLTS, |l| l.volts);
@@ -1108,9 +1112,13 @@ mod tests {
         assert_eq!(T_GROUP_B[23].src, VIRTUAL);
         assert_eq!(T_6701D[21].src, PECI0_CAL);
         assert_eq!(T_6701D[26].reg, 0x409);
+        // Source-addressed entries resolve on every NCT679x table that has the source (PECI0_CAL: all but NCT6792DA).
+        for n in NCT679X.iter().filter(|n| n.id != 0xC913) {
+            assert!(n.temps.iter().any(|e| e.src == PECI0_CAL) && n.temps.iter().any(|e| e.src == SYSTIN), "{}", n.name);
+        }
         // Every temperature a board table names exists in the table of the chip it ships with.
         for b in boards::BOARDS.iter().filter(|b| matches!(b.family, Family::Nuvoton(_))) {
-            let max = b.labels.temps.iter().map(|t| usize::from(t.0)).max().unwrap_or(0);
+            let max = b.labels.temps.iter().filter(|t| t.0 < 128).map(|t| usize::from(t.0)).max().unwrap_or(0);
             assert!(max < T_6701D.len(), "{:?}", b.models);
         }
         assert!(ITE.iter().filter(|d| ite_second(d)).count() == 3);
