@@ -1,4 +1,4 @@
-//! AMD GPU power, hotspot temperature, and fan speed via ADLX (`amdadlx64.dll` from System32).
+//! AMD GPU power, hotspot/edge/memory temperature, and fan speed/duty via ADLX (`amdadlx64.dll` from System32).
 //! Uses the official C vtables from `GPUOpen-LibrariesAndSDKs/ADLX`.
 use std::ffi::c_void;
 use std::rc::Rc;
@@ -83,18 +83,34 @@ struct IADLXGPUMetrics {
 struct IADLXGPUMetricsVtbl {
     _acquire: *const c_void,
     release: unsafe extern "system" fn(*mut IADLXGPUMetrics) -> i32,
-    _query_interface: *const c_void,
+    query_interface: unsafe extern "system" fn(*mut IADLXGPUMetrics, *const u16, *mut *mut c_void) -> i32,
     _time_stamp: *const c_void,
     _gpu_usage: *const c_void,
     _gpu_clock_speed: *const c_void,
     _gpu_vram_clock_speed: *const c_void,
-    _gpu_temperature: *const c_void,
+    gpu_temperature: unsafe extern "system" fn(*mut IADLXGPUMetrics, *mut f64) -> i32,
     gpu_hotspot_temperature: unsafe extern "system" fn(*mut IADLXGPUMetrics, *mut f64) -> i32,
     gpu_power: unsafe extern "system" fn(*mut IADLXGPUMetrics, *mut f64) -> i32,
     gpu_total_board_power: unsafe extern "system" fn(*mut IADLXGPUMetrics, *mut f64) -> i32,
     gpu_fan_speed: unsafe extern "system" fn(*mut IADLXGPUMetrics, *mut i32) -> i32,
     _unused_12_14: [*const c_void; 3],
 }
+
+/// `IADLXGPUMetrics3` (IPerformanceMonitoring3.h): `IADLXGPUMetrics1` adds the memory temperature and NPU slots,
+/// `IADLXGPUMetrics2` the shared memory, `IADLXGPUMetrics3` the fan duty. Only the slots of the level obtained
+/// through QueryInterface may be called.
+#[repr(C)]
+struct IADLXGPUMetrics3Vtbl {
+    base: IADLXGPUMetricsVtbl,
+    gpu_memory_temperature: unsafe extern "system" fn(*mut IADLXGPUMetrics, *mut f64) -> i32,
+    _npu_frequency: *const c_void,
+    _npu_activity_level: *const c_void,
+    _gpu_shared_memory: *const c_void,
+    gpu_fan_duty: unsafe extern "system" fn(*mut IADLXGPUMetrics, *mut i32) -> i32,
+}
+
+/// Extended metrics interface levels, highest first: (interface id, level).
+const METRICS_EXT: [(&str, u8); 2] = [("IADLXGPUMetrics3", 3), ("IADLXGPUMetrics1", 1)];
 
 struct AdlxRuntime {
     perf_services: *mut IADLXPerformanceMonitoringServices,
@@ -175,6 +191,12 @@ pub struct AmdMetrics {
     pub power_w: Option<f64>,
     pub hotspot_c: Option<f64>,
     pub fan_rpm: Option<f64>,
+    /// Edge temperature (fallback when the WDDM perf data has none).
+    pub temp_c: Option<f64>,
+    /// VRAM temperature (`IADLXGPUMetrics1`, RDNA2+ with recent drivers).
+    pub mem_temp_c: Option<f64>,
+    /// Fan duty in % (`IADLXGPUMetrics3`).
+    pub fan_pct: Option<f64>,
 }
 
 pub struct AdlxGpu {
@@ -183,6 +205,11 @@ pub struct AdlxGpu {
     has_power: bool,
     has_hotspot: bool,
     has_fan_rpm: bool,
+    has_temp: bool,
+    has_mem_temp: bool,
+    has_fan_pct: bool,
+    /// Highest extended metrics interface the driver answered at probe (0 = none).
+    ext: u8,
     // Dropped after `gpu` is released in Drop::drop.
     rt: Rc<AdlxRuntime>,
 }
@@ -219,6 +246,10 @@ fn filter_fan_rpm(v: i32) -> Option<f64> {
     (f.is_finite() && (0.0..=10_000.0).contains(&f)).then_some(f)
 }
 
+fn filter_fan_pct(v: i32) -> Option<f64> {
+    (0..=100).contains(&v).then_some(f64::from(v))
+}
+
 fn release_gpu(gpu: *mut IADLXGPU) {
     if !gpu.is_null() {
         // SAFETY: caller owns a reference to gpu; vtbl is checked non-null before Release.
@@ -231,7 +262,8 @@ fn release_gpu(gpu: *mut IADLXGPU) {
     }
 }
 
-fn read_metrics_raw(perf: *mut IADLXPerformanceMonitoringServices, gpu: *mut IADLXGPU) -> Option<AmdMetrics> {
+/// One metrics sample plus the extended interface level that answered (`max_ext` caps the levels tried).
+fn read_metrics_raw(perf: *mut IADLXPerformanceMonitoringServices, gpu: *mut IADLXGPU, max_ext: u8) -> Option<(AmdMetrics, u8)> {
     if perf.is_null() || gpu.is_null() {
         return None;
     }
@@ -274,7 +306,41 @@ fn read_metrics_raw(perf: *mut IADLXPerformanceMonitoringServices, gpu: *mut IAD
     let rpm_ok = unsafe { ((*m_vtbl).gpu_fan_speed)(metrics, &mut rpm) } == ADLX_OK;
     let fan_rpm = rpm_ok.then(|| filter_fan_rpm(rpm)).flatten();
 
-    Some(AmdMetrics { power_w, hotspot_c, fan_rpm })
+    let mut t = 0.0f64;
+    // SAFETY: m_vtbl is non-null and t is a valid out pointer.
+    let t_ok = unsafe { ((*m_vtbl).gpu_temperature)(metrics, &mut t) } == ADLX_OK;
+    let temp_c = t_ok.then(|| filter_hotspot(t)).flatten();
+
+    let (level, mem_temp_c, fan_pct) = read_ext(metrics, m_vtbl, max_ext);
+    Some((AmdMetrics { power_w, hotspot_c, fan_rpm, temp_c, mem_temp_c, fan_pct }, level))
+}
+
+/// Memory temperature and fan duty from the highest extended metrics interface up to `max_ext`.
+fn read_ext(metrics: *mut IADLXGPUMetrics, m_vtbl: *const IADLXGPUMetricsVtbl, max_ext: u8) -> (u8, Option<f64>, Option<f64>) {
+    for (iid, level) in METRICS_EXT.into_iter().filter(|&(_, l)| l <= max_ext) {
+        let iid = super::wide(iid);
+        let mut p: *mut c_void = std::ptr::null_mut();
+        // SAFETY: m_vtbl is non-null; iid is a NUL-terminated UTF-16 interface name; p is a valid out pointer.
+        if unsafe { ((*m_vtbl).query_interface)(metrics, iid.as_ptr(), &mut p) } != ADLX_OK || p.is_null() {
+            continue;
+        }
+        let ext = p.cast::<IADLXGPUMetrics>();
+        // Released through the base slots, which every extended vtable starts with.
+        let _guard = GpuMetricsGuard(ext);
+        // SAFETY: ext is non-null; QueryInterface for `iid` returned an interface whose vtable has the level's slots.
+        let vt = unsafe { (*ext).p_vtbl }.cast::<IADLXGPUMetrics3Vtbl>();
+        if vt.is_null() {
+            return (0, None, None);
+        }
+        let mut mt = 0.0f64;
+        // SAFETY: level >= 1 exposes GPUMemoryTemperature; mt is a valid out pointer.
+        let mem = (unsafe { ((*vt).gpu_memory_temperature)(ext, &mut mt) } == ADLX_OK).then(|| filter_hotspot(mt)).flatten();
+        let mut duty = 0i32;
+        // SAFETY: only called when level 3 (IADLXGPUMetrics3) exposes GPUFanDuty; duty is a valid out pointer.
+        let fan = (level >= 3 && unsafe { ((*vt).gpu_fan_duty)(ext, &mut duty) } == ADLX_OK).then(|| filter_fan_pct(duty)).flatten();
+        return (level, mem, fan);
+    }
+    (0, None, None)
 }
 
 impl AdlxGpu {
@@ -371,16 +437,25 @@ impl AdlxGpu {
                 release_gpu(gpu);
                 continue;
             }
-            let Some(sample) = read_metrics_raw(rt.perf_services, gpu) else {
+            let Some((sample, ext)) = read_metrics_raw(rt.perf_services, gpu, u8::MAX) else {
                 release_gpu(gpu);
                 continue;
             };
-            let (has_power, has_hotspot, has_fan_rpm) =
-                (sample.power_w.is_some(), sample.hotspot_c.is_some(), sample.fan_rpm.is_some());
-            if has_power || has_hotspot || has_fan_rpm {
-                out.push(AdlxGpu { bus: bus_from_unique_id(uid), gpu, has_power, has_hotspot, has_fan_rpm, rt: Rc::clone(&rt) });
-            } else {
-                release_gpu(gpu);
+            let g = AdlxGpu {
+                bus: bus_from_unique_id(uid),
+                gpu,
+                has_power: sample.power_w.is_some(),
+                has_hotspot: sample.hotspot_c.is_some(),
+                has_fan_rpm: sample.fan_rpm.is_some(),
+                has_temp: sample.temp_c.is_some(),
+                has_mem_temp: sample.mem_temp_c.is_some(),
+                has_fan_pct: sample.fan_pct.is_some(),
+                ext,
+                rt: Rc::clone(&rt),
+            };
+            // Dropping `g` releases the GPU interface.
+            if g.has_power || g.has_hotspot || g.has_fan_rpm || g.has_temp || g.has_mem_temp || g.has_fan_pct {
+                out.push(g);
             }
         }
         out
@@ -398,8 +473,20 @@ impl AdlxGpu {
         self.has_fan_rpm
     }
 
+    pub fn has_temp(&self) -> bool {
+        self.has_temp
+    }
+
+    pub fn has_mem_temp(&self) -> bool {
+        self.has_mem_temp
+    }
+
+    pub fn has_fan_pct(&self) -> bool {
+        self.has_fan_pct
+    }
+
     pub fn read_metrics(&mut self) -> Option<AmdMetrics> {
-        read_metrics_raw(self.rt.perf_services, self.gpu)
+        read_metrics_raw(self.rt.perf_services, self.gpu, self.ext).map(|(m, _)| m)
     }
 }
 
@@ -416,6 +503,7 @@ mod tests {
         assert_eq!(size_of::<IADLXGPUVtbl>(), 19 * p);
         assert_eq!(size_of::<IADLXPerformanceMonitoringServicesVtbl>(), 23 * p);
         assert_eq!(size_of::<IADLXGPUMetricsVtbl>(), 15 * p);
+        assert_eq!(size_of::<IADLXGPUMetrics3Vtbl>(), 20 * p);
     }
 
     #[test]
@@ -449,6 +537,11 @@ mod tests {
         assert_eq!(filter_fan_rpm(1800), Some(1800.0));
         assert_eq!(filter_fan_rpm(10_000), Some(10_000.0));
         assert_eq!(filter_fan_rpm(10_001), None);
+
+        assert_eq!(filter_fan_pct(-1), None);
+        assert_eq!(filter_fan_pct(0), Some(0.0));
+        assert_eq!(filter_fan_pct(100), Some(100.0));
+        assert_eq!(filter_fan_pct(101), None);
     }
 
     #[test]

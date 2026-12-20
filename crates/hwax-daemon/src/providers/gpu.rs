@@ -27,6 +27,7 @@ struct Gpu {
     vram_segs: Vec<u32>,
     last_busy: Option<(Instant, Vec<i64>)>,
     fan_from_kmt: bool,
+    temp_from_kmt: bool,
     nv: Option<NvGpu>,
     amd: Option<AdlxGpu>,
     intel: Option<IgclGpu>,
@@ -150,6 +151,7 @@ impl HardwareProvider for GpuKmt {
                 vram_segs: Vec::new(),
                 last_busy: None,
                 fan_from_kmt: caps.MaxFanRPM > 0,
+                temp_from_kmt: pd.Temperature > 0 || caps.TemperatureMax > 0,
                 nv: None,
                 amd: None,
                 intel: None,
@@ -175,14 +177,17 @@ impl HardwareProvider for GpuKmt {
             let mut add = |m: &str, n: &str, u: U, min: f64, max: f64| {
                 out.push(desc(format!("gpu.{i}.{m}"), &dev, n, Cat, u, min, max))
             };
-            if pd.Temperature > 0 || caps.TemperatureMax > 0 {
+            if g.temp_from_kmt || g.amd.as_ref().is_some_and(AdlxGpu::has_temp) {
                 let max = if caps.TemperatureMax > 0 { caps.TemperatureMax as f64 / 10.0 } else { 95.0 };
                 add("temp.core", "GPU Core Temperature", U::Celsius, 20.0, max);
             }
             if g.nv.as_ref().is_some_and(NvGpu::has_hotspot) || g.amd.as_ref().is_some_and(AdlxGpu::has_hotspot) {
                 add("temp.hotspot", "GPU Hot Spot Temperature", U::Celsius, 20.0, 110.0);
             }
-            if g.nv.as_ref().is_some_and(NvGpu::has_memory_temp) || g.intel.as_ref().is_some_and(IgclGpu::has_vram_temp) {
+            if g.nv.as_ref().is_some_and(NvGpu::has_memory_temp)
+                || g.intel.as_ref().is_some_and(IgclGpu::has_vram_temp)
+                || g.amd.as_ref().is_some_and(AdlxGpu::has_mem_temp)
+            {
                 add("temp.memory", "GPU Memory Junction Temperature", U::Celsius, 20.0, 110.0);
             }
             if g.nodes > 0 {
@@ -216,6 +221,9 @@ impl HardwareProvider for GpuKmt {
             } else if g.amd.as_ref().is_some_and(AdlxGpu::has_fan_rpm) || g.intel.as_ref().is_some_and(IgclGpu::has_fan_rpm) {
                 add("fan.0.rpm", "GPU Fan Speed", U::Rpm, 0.0, 4000.0);
             }
+            if g.amd.as_ref().is_some_and(AdlxGpu::has_fan_pct) {
+                add("fan.0.percent", "GPU Fan #0", U::Percent, 0.0, 100.0);
+            }
             if g.nv.as_ref().is_some_and(NvGpu::has_throttle) || g.intel.as_ref().is_some_and(IgclGpu::has_throttle) {
                 add("throttle.thermal", "GPU Thermal Throttling", U::Count, 0.0, 1.0);
                 add("throttle.power", "GPU Power Throttling", U::Count, 0.0, 1.0);
@@ -248,7 +256,11 @@ impl HardwareProvider for GpuKmt {
             let mut amd_metrics = None;
             let mut intel_metrics = None;
             let need_amd = g.amd.is_some()
-                && metrics.iter().any(|m| matches!(*m, "power" | "temp.hotspot") || (*m == "fan.0.rpm" && !g.fan_from_kmt));
+                && metrics.iter().any(|m| {
+                    matches!(*m, "power" | "temp.hotspot" | "temp.memory" | "fan.0.percent")
+                        || (*m == "fan.0.rpm" && !g.fan_from_kmt)
+                        || (*m == "temp.core" && !g.temp_from_kmt)
+                });
             let need_intel = g.intel.is_some()
                 && metrics.iter().any(|m| {
                     matches!(*m, "power" | "temp.memory" | "throttle.thermal" | "throttle.power")
@@ -256,7 +268,13 @@ impl HardwareProvider for GpuKmt {
                 });
             for m in metrics {
                 let v = match m {
-                    "temp.core" => pd.map(|p| p.Temperature as f64 / 10.0),
+                    "temp.core" if g.temp_from_kmt => pd.map(|p| p.Temperature as f64 / 10.0),
+                    "temp.core" => amd_metrics
+                        .get_or_insert_with(|| need_amd.then(|| g.amd.as_mut().and_then(AdlxGpu::read_metrics)).flatten())
+                        .and_then(|a| a.temp_c),
+                    "fan.0.percent" => amd_metrics
+                        .get_or_insert_with(|| need_amd.then(|| g.amd.as_mut().and_then(AdlxGpu::read_metrics)).flatten())
+                        .and_then(|a| a.fan_pct),
                     "temp.hotspot" => nv_thermals
                         .get_or_insert_with(|| g.nv.as_mut().and_then(NvGpu::read_thermals))
                         .and_then(|t| t.hotspot)
@@ -272,6 +290,11 @@ impl HardwareProvider for GpuKmt {
                             intel_metrics
                                 .get_or_insert_with(|| need_intel.then(|| g.intel.as_mut().and_then(IgclGpu::read_metrics)).flatten())
                                 .and_then(|x| x.vram_temp)
+                        })
+                        .or_else(|| {
+                            amd_metrics
+                                .get_or_insert_with(|| need_amd.then(|| g.amd.as_mut().and_then(AdlxGpu::read_metrics)).flatten())
+                                .and_then(|a| a.mem_temp_c)
                         }),
                     "clock.memory" => pd.map(|p| p.MemoryFrequency as f64 / 1e6),
                     "power.percent" => pd.map(|p| p.Power as f64 / 10.0),
