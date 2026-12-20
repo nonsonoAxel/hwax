@@ -40,6 +40,8 @@ const entries = new Map<string, Entry>();
 const values = new Map<string, number>();
 const history = new Map<string, number[]>();
 let byId = new Map<string, Sensor>();
+// Sensor names follow the Stream Deck app language (Italian, else English).
+const lang = (): string => streamDeck.info.application.language;
 
 const subs = new Subscriptions(
   (p) => client.subscribe(p.sensors, p.intervalMs),
@@ -80,7 +82,7 @@ const draw = (e: Entry, force = false): void => {
   const v = e.sensorId ? values.get(e.sensorId) : undefined;
   const state: State = !e.sensorId ? "no-sensor" : !client.connected ? (client.disabled ? "disabled" : "offline") : v === undefined ? "waiting" : "ok";
   const input = {
-    label: e.label || (sensor ? sensorLabel(labels.labels, sensor) : (e.sensorId ?? "")),
+    label: e.label || (sensor ? sensorLabel(labels.labels, sensor, lang()) : (e.sensorId ?? "")),
     value: v,
     unit: sensor?.unit,
     min: sensor?.min_expected,
@@ -111,7 +113,7 @@ const sortedSensors = () =>
       unit: s.unit,
       color: CATEGORY_COLOR[s.category],
       device: deviceLabel(labels.labels, s.category, s.device),
-      name: sensorLabel(labels.labels, s),
+      name: sensorLabel(labels.labels, s, lang()),
     }))
     .sort(compareSensors);
 

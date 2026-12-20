@@ -1,6 +1,7 @@
 import { stat, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { Sensor } from "./protocol.ts";
+import { sensorName } from "./sensor-names.ts";
 
 export type Labels = Record<string, string>;
 
@@ -19,7 +20,8 @@ export const parseLabels = (text: string): Labels => {
 };
 
 export const deviceLabel = (l: Labels, category: string, device: string): string => l[`device:${category}|${device}`] ?? device;
-export const sensorLabel = (l: Labels, s: Pick<Sensor, "id" | "name">): string => l[`sensor:${s.id}`] ?? s.name;
+// A user rename from labels.json wins over the (localized) daemon name.
+export const sensorLabel = (l: Labels, s: Pick<Sensor, "id" | "name">, lang?: string): string => l[`sensor:${s.id}`] ?? sensorName(s.name, lang);
 
 export class LabelStore {
   labels: Labels = {};
