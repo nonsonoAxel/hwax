@@ -1,13 +1,14 @@
 //! Optional kernel-mode CPU sensors through the signed PawnIO driver (https://pawnio.eu).
 //! AMD Zen (family 17h-1Ah): Tctl/Tdie + CCD temperatures (SMN), package power (RAPL energy MSR).
-//! Intel: package temperature (DTS) + package power (RAPL).
-//! Per core (thread pinned to the core): AMD effective clock (APERF) + power; Intel clock (PERF_STATUS) + temperature.
+//! Intel (Core 2nd gen .. Core Ultra 200): package temperature (DTS vs TjMax) + RAPL power (package, cores, iGPU, DRAM).
+//! Per core (thread pinned to the core): effective clock (APERF) on both vendors; AMD core power; Intel temperature,
+//! with P-/E-core labels on hybrid parts (CPUID leaf 1Ah).
 use super::cpu::cpu_name;
 use super::{desc, reg_sz, wide};
 use crate::provider::{HardwareProvider, Readings};
 use anyhow::{anyhow, bail, Result};
 use hwax_protocol::{KernelStatus, SensorCategory::Cpu as Cat, SensorDescriptor, SensorId, SensorUnit};
-use std::arch::x86_64::__cpuid;
+use std::arch::x86_64::{__cpuid, __cpuid_count};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use windows_sys::core::HRESULT;
@@ -37,6 +38,16 @@ const INTEL_TEMP_TARGET: u64 = 0x1A2;
 const INTEL_PKG_THERM: u64 = 0x1B1;
 const INTEL_RAPL_UNIT: u64 = 0x606;
 const INTEL_PKG_ENERGY: u64 = 0x611;
+const INTEL_DRAM_ENERGY: u64 = 0x619;
+const INTEL_PP0_ENERGY: u64 = 0x639;
+const INTEL_PP1_ENERGY: u64 = 0x641;
+const INTEL_APERF: u64 = 0xE8;
+/// Optional Intel RAPL domains: (MSR, sensor id, name, max W). Not every part implements every domain.
+const INTEL_RAPL_DOMAINS: [(u64, &str, &str, f64); 3] = [
+    (INTEL_PP0_ENERGY, "cpu.0.power.cores", "CPU Cores Power", 250.0),
+    (INTEL_PP1_ENERGY, "cpu.0.power.graphics", "CPU Graphics Power", 60.0),
+    (INTEL_DRAM_ENERGY, "cpu.0.power.dram", "CPU Memory Power", 60.0),
+];
 const AMD_CORE_ENERGY: u64 = 0xC001_029A;
 const AMD_APERF_RO: u64 = 0xC000_00E8;
 const INTEL_PERF_STATUS: u64 = 0x198;
@@ -249,6 +260,11 @@ fn cpu_vendor() -> Option<Vendor> {
     }
 }
 
+/// The SMBus controller is the CPU vendor's chipset: Intel PCH (i801) vs AMD FCH (PIIX4).
+pub(super) fn intel_cpu() -> bool {
+    matches!(cpu_vendor(), Some(Vendor::Intel))
+}
+
 /// AMD Tctl reports Tdie + offset on some early Zen parts.
 fn tctl_offset(name: &str) -> f64 {
     const TABLE: &[(&str, f64)] = &[
@@ -278,6 +294,61 @@ fn intel_throttle_power(r: u64) -> f64 {
     if r & (1 << 10) != 0 { 1.0 } else { 0.0 }
 }
 
+/// MSR_TEMPERATURE_TARGET (0x1A2) bits 23:16 = TjMax, the reference of every DTS readout. The TCC activation
+/// offset (bits 29:24) only moves where PROCHOT# asserts; Linux coretemp/intel_tcc ignore it for readouts too.
+/// Unreadable or implausible values fall back to 100 °C like coretemp.
+fn intel_tj_max(raw: Option<u64>) -> f64 {
+    raw.map(|r| ((r >> 16) & 0xFF) as f64).filter(|t| (60.0..=130.0).contains(t)).unwrap_or(100.0)
+}
+
+/// IA32_PACKAGE_THERM_STATUS / IA32_THERM_STATUS bits 22:16 = degrees below TjMax.
+fn intel_dts(tj_max: f64, r: u64) -> f64 {
+    tj_max - ((r >> 16) & 0x7F) as f64
+}
+
+/// IA32_THERM_STATUS: the readout is only meaningful with bit 31 (Reading Valid) set.
+fn intel_core_temp(tj_max: f64, r: u64) -> Option<f64> {
+    (r >> 31 & 1 == 1).then(|| intel_dts(tj_max, r))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum CoreKind {
+    Performance,
+    Efficient,
+}
+
+/// CPUID leaf 1Ah EAX bits 31:24: 40h = Core (P-core), 20h = Atom (E-core, Meteor Lake LP E-cores included).
+fn intel_core_kind(eax_1a: u32) -> Option<CoreKind> {
+    match eax_1a >> 24 {
+        0x40 => Some(CoreKind::Performance),
+        0x20 => Some(CoreKind::Efficient),
+        _ => None,
+    }
+}
+
+/// CPUID.07H:EDX[15] (Hybrid), with leaf 1Ah available.
+fn intel_hybrid() -> bool {
+    __cpuid(0).eax >= 0x1A && __cpuid_count(7, 0).edx >> 15 & 1 == 1
+}
+
+fn core_label(kind: Option<CoreKind>) -> &'static str {
+    match kind {
+        Some(CoreKind::Performance) => "P-Core",
+        Some(CoreKind::Efficient) => "E-Core",
+        None => "Core",
+    }
+}
+
+/// RAPL energy counters are 32-bit and wrap: `wrapping_sub` is exact across one wrap.
+fn rapl_watts(prev: u32, cur: u32, unit_j: f64, dt: f64) -> Option<f64> {
+    (dt > 0.05).then(|| f64::from(cur.wrapping_sub(prev)) * unit_j / dt)
+}
+
+/// RAPL power unit MSR bits 12:8: energy status unit = 1 / 2^ESU joules (same layout on AMD and Intel).
+fn rapl_unit_j(unit_msr: u64) -> f64 {
+    0.5f64.powi(((unit_msr >> 8) & 0x1F) as i32)
+}
+
 fn amd_throttle_thermal(tctl_c: f64) -> f64 {
     if tctl_c >= AMD_THROTTLE_TEMP_C { 1.0 } else { 0.0 }
 }
@@ -292,16 +363,17 @@ impl Energy {
     fn new(m: &Module, unit_msr: u64, msr: u64) -> Option<Self> {
         let unit = m.msr(unit_msr)?;
         m.msr(msr)?;
-        Some(Energy { msr, unit_j: 0.5f64.powi(((unit >> 8) & 0x1F) as i32), last: None })
+        Some(Energy { msr, unit_j: rapl_unit_j(unit), last: None })
+    }
+    /// Optional domains: a counter still at 0 since power-on is not implemented on this part.
+    fn new_active(m: &Module, unit_msr: u64, msr: u64) -> Option<Self> {
+        Self::new(m, unit_msr, msr).filter(|_| m.msr(msr).is_some_and(|e| e as u32 != 0))
     }
     /// Watts since the previous call (None on the first call).
     fn watts(&mut self, m: &Module) -> Option<f64> {
         let e = m.msr(self.msr)? as u32;
         let now = Instant::now();
-        let w = self.last.and_then(|(pe, pt)| {
-            let dt = now.duration_since(pt).as_secs_f64();
-            (dt > 0.05).then(|| f64::from(e.wrapping_sub(pe)) * self.unit_j / dt)
-        });
+        let w = self.last.and_then(|(pe, pt)| rapl_watts(pe, e, self.unit_j, now.duration_since(pt).as_secs_f64()));
         self.last = Some((e, now));
         w
     }
@@ -345,17 +417,21 @@ fn on_cpu<T>(cpu: u32, f: impl FnOnce() -> T) -> T {
 
 struct Core {
     cpus: Vec<u32>,
+    /// APERF MSR for the effective clock; None on Intel without APERF: PERF_STATUS ratio instead.
+    aperf_msr: Option<u64>,
     aperf: Vec<Option<(u64, Instant)>>,
     energy: Option<Energy>,
 }
 
 impl Core {
-    /// AMD: mean effective clock (MHz) of the core's threads since the last sample.
+    /// Mean effective clock (MHz) of the core's threads since the last sample: APERF counts at the actual clock
+    /// only in C0, so ΔAPERF / Δt is the HWiNFO-style effective clock (idle time pulls it down). Same on AMD/Intel.
     fn effective_mhz(&mut self, m: &Module) -> Option<f64> {
+        let msr = self.aperf_msr?;
         let mut sum = 0.0;
         let mut n = 0;
         for (i, &cpu) in self.cpus.iter().enumerate() {
-            let Some(a) = on_cpu(cpu, || m.msr(AMD_APERF_RO)) else { continue };
+            let Some(a) = on_cpu(cpu, || m.msr(msr)) else { continue };
             let now = Instant::now();
             if let Some((pa, pt)) = self.aperf[i] {
                 let dt = now.duration_since(pt).as_secs_f64();
@@ -378,6 +454,7 @@ pub struct PawnCpu {
     ccd: Vec<(SensorId, u64)>,
     tj_max: f64,
     power: Option<Energy>,
+    rapl: Vec<(&'static str, Energy)>,
     cores: Vec<Core>,
 }
 
@@ -387,13 +464,16 @@ impl PawnCpu {
         if id == PKG_POWER_ID {
             return self.power.as_mut()?.watts(m);
         }
+        if let Some((_, e)) = self.rapl.iter_mut().find(|(d, _)| *d == id) {
+            return e.watts(m);
+        }
         match self.vendor? {
             Vendor::Amd { .. } if id == TCTL_ID => m.smn(SMN_THM_TCON_CUR_TMP).map(|r| amd_tctl(r, self.tctl_offset)),
             Vendor::Amd { .. } if id == THROTTLE_THERMAL_ID => {
                 m.smn(SMN_THM_TCON_CUR_TMP).map(|r| amd_throttle_thermal(amd_tctl(r, self.tctl_offset)))
             }
             Vendor::Amd { .. } => self.ccd.iter().find(|(c, _)| c == id).and_then(|&(_, a)| amd_ccd(m.smn(a)?)),
-            Vendor::Intel if id == PKG_TEMP_ID => m.msr(INTEL_PKG_THERM).map(|r| self.tj_max - ((r >> 16) & 0x7F) as f64),
+            Vendor::Intel if id == PKG_TEMP_ID => m.msr(INTEL_PKG_THERM).map(|r| intel_dts(self.tj_max, r)),
             Vendor::Intel if id == THROTTLE_THERMAL_ID => m.msr(INTEL_PKG_THERM).map(intel_throttle_thermal),
             Vendor::Intel if id == THROTTLE_POWER_ID => m.msr(INTEL_PKG_THERM).map(intel_throttle_power),
             Vendor::Intel => None,
@@ -402,10 +482,11 @@ impl PawnCpu {
 
     fn probe_cores(&mut self, m: &Module, vendor: Vendor, device: &str, out: &mut Vec<SensorDescriptor>) {
         let amd = matches!(vendor, Vendor::Amd { .. });
+        let hybrid = !amd && intel_hybrid();
         for (n, cpus) in core_topology().into_iter().enumerate() {
             let first = cpus[0];
             let id = |s: &str| format!("{CORE_PREFIX}{n}.{s}");
-            let mut core = Core { aperf: vec![None; cpus.len()], cpus, energy: None };
+            let mut core = Core { aperf: vec![None; cpus.len()], aperf_msr: amd.then_some(AMD_APERF_RO), cpus, energy: None };
             if amd {
                 if on_cpu(first, || m.msr(AMD_APERF_RO)).is_none() {
                     return;
@@ -419,9 +500,14 @@ impl PawnCpu {
                 if on_cpu(first, || m.msr(INTEL_PERF_STATUS)).is_none() {
                     return;
                 }
-                out.push(desc(id("clock"), device, format!("Core #{n} Clock"), Cat, SensorUnit::Mhz, 0.0, 6000.0));
-                if self.tj_max > 0.0 && on_cpu(first, || m.msr(INTEL_THERM_STATUS)).is_some_and(|r| r >> 31 == 1) {
-                    out.push(desc(id("temp"), device, format!("Core #{n} Temperature"), Cat, SensorUnit::Celsius, 20.0, self.tj_max));
+                // CPUID runs on the current logical processor: pin to read this core's type.
+                let kind = if hybrid { on_cpu(first, || intel_core_kind(__cpuid(0x1A).eax)) } else { None };
+                let label = core_label(kind);
+                core.aperf_msr = on_cpu(first, || m.msr(INTEL_APERF)).map(|_| INTEL_APERF);
+                let clock = if core.aperf_msr.is_some() { "Effective Clock" } else { "Clock" };
+                out.push(desc(id("clock"), device, format!("{label} #{n} {clock}"), Cat, SensorUnit::Mhz, 0.0, 6500.0));
+                if on_cpu(first, || m.msr(INTEL_THERM_STATUS)).and_then(|r| intel_core_temp(self.tj_max, r)).is_some() {
+                    out.push(desc(id("temp"), device, format!("{label} #{n} Temperature"), Cat, SensorUnit::Celsius, 20.0, self.tj_max));
                 }
             }
             self.cores.push(core);
@@ -438,8 +524,10 @@ impl PawnCpu {
             let first = c.cpus[0];
             if let Some(id) = want("clock") {
                 let v = match vendor {
-                    Vendor::Amd { .. } => c.effective_mhz(m),
-                    Vendor::Intel => on_cpu(first, || m.msr(INTEL_PERF_STATUS)).map(|r| ((r >> 8) & 0xFF) as f64 * 100.0),
+                    Vendor::Intel if c.aperf_msr.is_none() => {
+                        on_cpu(first, || m.msr(INTEL_PERF_STATUS)).map(|r| ((r >> 8) & 0xFF) as f64 * 100.0)
+                    }
+                    _ => c.effective_mhz(m),
                 };
                 v.map(|v| out.insert(id, v));
             }
@@ -449,8 +537,8 @@ impl PawnCpu {
                 }
             }
             if let Some(id) = want("temp") {
-                if let Some(r) = on_cpu(first, || m.msr(INTEL_THERM_STATUS)).filter(|r| r >> 31 == 1) {
-                    out.insert(id, tj - ((r >> 16) & 0x7F) as f64);
+                if let Some(t) = on_cpu(first, || m.msr(INTEL_THERM_STATUS)).and_then(|r| intel_core_temp(tj, r)) {
+                    out.insert(id, t);
                 }
             }
         }
@@ -484,11 +572,9 @@ impl PawnCpu {
                 self.power = Energy::new(&m, AMD_PWR_UNIT, AMD_PKG_ENERGY);
             }
             Vendor::Intel => {
-                self.tj_max = m.msr(INTEL_TEMP_TARGET).map_or(100.0, |r| ((r >> 16) & 0xFF) as f64);
+                self.tj_max = intel_tj_max(m.msr(INTEL_TEMP_TARGET));
                 if m.msr(INTEL_PKG_THERM).is_some() {
-                    if self.tj_max > 0.0 {
-                        out.push(desc(PKG_TEMP_ID.into(), &device, "CPU Package Temperature", Cat, SensorUnit::Celsius, 20.0, self.tj_max));
-                    }
+                    out.push(desc(PKG_TEMP_ID.into(), &device, "CPU Package Temperature", Cat, SensorUnit::Celsius, 20.0, self.tj_max));
                     out.push(desc(THROTTLE_THERMAL_ID.into(), &device, "CPU Thermal Throttling", Cat, SensorUnit::Count, 0.0, 1.0));
                     out.push(desc(THROTTLE_POWER_ID.into(), &device, "CPU Power Throttling", Cat, SensorUnit::Count, 0.0, 1.0));
                 }
@@ -497,6 +583,14 @@ impl PawnCpu {
         }
         if self.power.is_some() {
             out.push(desc(PKG_POWER_ID.into(), &device, "CPU Package Power", Cat, SensorUnit::Watt, 0.0, 250.0));
+            if matches!(vendor, Vendor::Intel) {
+                for (msr, id, name, max) in INTEL_RAPL_DOMAINS {
+                    if let Some(e) = Energy::new_active(&m, INTEL_RAPL_UNIT, msr) {
+                        out.push(desc(id.into(), &device, name, Cat, SensorUnit::Watt, 0.0, max));
+                        self.rapl.push((id, e));
+                    }
+                }
+            }
         }
         self.probe_cores(&m, vendor, &device, &mut out);
         if out.is_empty() {
@@ -558,5 +652,55 @@ mod tests {
         assert_eq!(amd_throttle_thermal(94.9), 0.0);
         assert_eq!(amd_throttle_thermal(95.0), 1.0);
         assert_eq!(amd_throttle_thermal(100.0), 1.0);
+    }
+
+    #[test]
+    fn intel_temperature_decoding() {
+        // i9-13900K: TjMax 100 in bits 23:16, TCC offset (bits 29:24) is not part of the DTS reference.
+        assert_eq!(intel_tj_max(Some(100 << 16)), 100.0);
+        assert_eq!(intel_tj_max(Some((5 << 24) | (100 << 16) | 0x0A00)), 100.0);
+        assert_eq!(intel_tj_max(Some(105 << 16)), 105.0);
+        // Core Ultra mobile parts report 110.
+        assert_eq!(intel_tj_max(Some(110 << 16)), 110.0);
+        // Unreadable / zero / garbage -> 100 like coretemp.
+        assert_eq!(intel_tj_max(None), 100.0);
+        assert_eq!(intel_tj_max(Some(0)), 100.0);
+        assert_eq!(intel_tj_max(Some(0xFF << 16)), 100.0);
+
+        // Package: readout 35 below TjMax, upper bits (log/status flags) ignored.
+        assert_eq!(intel_dts(100.0, (35 << 16) | 0x8800_0003), 65.0);
+        // Readout is 7 bits: bit 23 must not leak in.
+        assert_eq!(intel_dts(100.0, (1 << 23) | (20 << 16)), 80.0);
+        // Core: Reading Valid (bit 31) required.
+        assert_eq!(intel_core_temp(100.0, (1 << 31) | (40 << 16)), Some(60.0));
+        assert_eq!(intel_core_temp(100.0, 40 << 16), None);
+    }
+
+    #[test]
+    fn intel_hybrid_core_kind() {
+        // CPUID.1Ah EAX: core type in 31:24, native model id in 23:0.
+        assert_eq!(intel_core_kind(0x4000_0001), Some(CoreKind::Performance));
+        assert_eq!(intel_core_kind(0x2000_0001), Some(CoreKind::Efficient));
+        assert_eq!(intel_core_kind(0), None);
+        assert_eq!(core_label(Some(CoreKind::Performance)), "P-Core");
+        assert_eq!(core_label(Some(CoreKind::Efficient)), "E-Core");
+        assert_eq!(core_label(None), "Core");
+    }
+
+    #[test]
+    fn rapl_decoding() {
+        // Intel default ESU = 14 -> 61.035 uJ; AMD ESU = 16 -> 15.259 uJ.
+        assert_eq!(rapl_unit_j(0x000A_0E03), 0.5f64.powi(14));
+        assert_eq!(rapl_unit_j(0x000A_1003), 0.5f64.powi(16));
+        let u = rapl_unit_j(0x0E00);
+        // 1 s, 1_000_000 units -> ~61 W.
+        let w = rapl_watts(1_000, 1_001_000, u, 1.0).unwrap();
+        assert!((w - 61.035).abs() < 0.01, "{w}");
+        // Wraparound of the 32-bit counter.
+        let w = rapl_watts(u32::MAX - 499_999, 500_000, u, 1.0).unwrap();
+        assert!((w - 61.035).abs() < 0.01, "{w}");
+        assert_eq!(rapl_watts(0, 0, u, 1.0), Some(0.0));
+        // Too short an interval.
+        assert_eq!(rapl_watts(0, 100, u, 0.01), None);
     }
 }

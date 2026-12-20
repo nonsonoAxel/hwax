@@ -285,6 +285,9 @@ impl Tr {
             "CPU Temperature (Tctl/Tdie)" => Some("Temperatura CPU (Tctl/Tdie)"),
             "CPU Package Temperature" => Some("Temperatura package CPU"),
             "CPU Package Power" => Some("Potenza package CPU"),
+            "CPU Cores Power" => Some("Potenza core CPU"),
+            "CPU Graphics Power" => Some("Potenza grafica integrata CPU"),
+            "CPU Memory Power" => Some("Potenza memoria CPU"),
             "CPU Thermal Throttling" => Some("Throttling termico CPU"),
             "CPU Power Throttling" => Some("Throttling potenza CPU"),
             // GPU
@@ -364,18 +367,19 @@ impl Tr {
                 return Cow::Owned(format!("Temperatura CPU CCD{n}"));
             }
         }
-        if let Some(rest) = raw.strip_prefix("Core #") {
+        // "Core #3 …", and Intel hybrid "P-Core #3 …" / "E-Core #3 …"
+        if let Some((k, rest)) = ["Core", "P-Core", "E-Core"].into_iter().find_map(|k| Some((k, raw.strip_prefix(k)?.strip_prefix(" #")?))) {
             if let Some(n) = rest.strip_suffix(" Effective Clock").filter(|n| is_digits(n)) {
-                return Cow::Owned(format!("Core #{n} — Frequenza effettiva"));
+                return Cow::Owned(format!("{k} #{n} — Frequenza effettiva"));
             }
             if let Some(n) = rest.strip_suffix(" Clock").filter(|n| is_digits(n)) {
-                return Cow::Owned(format!("Core #{n} — Frequenza"));
+                return Cow::Owned(format!("{k} #{n} — Frequenza"));
             }
             if let Some(n) = rest.strip_suffix(" Power").filter(|n| is_digits(n)) {
-                return Cow::Owned(format!("Core #{n} — Potenza"));
+                return Cow::Owned(format!("{k} #{n} — Potenza"));
             }
             if let Some(n) = rest.strip_suffix(" Temperature").filter(|n| is_digits(n)) {
-                return Cow::Owned(format!("Core #{n} — Temperatura"));
+                return Cow::Owned(format!("{k} #{n} — Temperatura"));
             }
         }
         if let Some(rest) = raw.strip_prefix("GPU Fan #") {
@@ -422,6 +426,12 @@ impl Tr {
             "Core Clock" => "Frequenza core",
             "Core Power" => "Potenza core",
             "Core Temperature" => "Temperatura core",
+            "P-Core Effective Clock" => "Frequenza effettiva P-Core",
+            "P-Core Clock" => "Frequenza P-Core",
+            "P-Core Temperature" => "Temperatura P-Core",
+            "E-Core Effective Clock" => "Frequenza effettiva E-Core",
+            "E-Core Clock" => "Frequenza E-Core",
+            "E-Core Temperature" => "Temperatura E-Core",
             "GPU Fan" => "Ventola GPU",
             "GPU Fan Speed" => "Velocità ventola GPU",
             "Temperature" => "Temperature",
@@ -1293,6 +1303,11 @@ mod tests {
             ("Core #3 Clock", "Core #3 — Frequenza"),
             ("Core #3 Power", "Core #3 — Potenza"),
             ("Core #3 Temperature", "Core #3 — Temperatura"),
+            ("P-Core #0 Effective Clock", "P-Core #0 — Frequenza effettiva"),
+            ("E-Core #12 Temperature", "E-Core #12 — Temperatura"),
+            ("CPU Cores Power", "Potenza core CPU"),
+            ("CPU Graphics Power", "Potenza grafica integrata CPU"),
+            ("CPU Memory Power", "Potenza memoria CPU"),
             ("GPU Core Temperature", "Temperatura core GPU"),
             ("GPU Hot Spot Temperature", "Temperatura Hot Spot GPU"),
             ("GPU Memory Junction Temperature", "Temperatura memoria GPU"),
@@ -1390,6 +1405,8 @@ mod tests {
             ("Core Clock", "Frequenza core"),
             ("Core Power", "Potenza core"),
             ("Core Temperature", "Temperatura core"),
+            ("P-Core Temperature", "Temperatura P-Core"),
+            ("E-Core Effective Clock", "Frequenza effettiva E-Core"),
             ("GPU Fan", "Ventola GPU"),
             ("GPU Fan Speed", "Velocità ventola GPU"),
             ("Temperature", "Temperature"),
