@@ -14,9 +14,9 @@ Ultra-light hardware monitor for Windows 10/11 x64 (hardware from 2016 on): a ba
 |---|---|
 | Windows (user mode) | CPU load per thread, clocks, RAM (including virtual commit usage), GPU (D3DKMT; NVIDIA NVAPI, AMD ADLX and Intel IGCL for board power, hot spot/VRAM temperature, fan speed and NVIDIA/Intel throttling where exposed), storage temperature (with SATA SMART fallback), throughput and activity %, extended NVMe health (`crit_warn`, life remaining, available spare, data written, power-on hours, unsafe shutdowns, media errors), SATA SMART (power-on hours, reallocated, pending and uncorrectable sectors; service only), network rates and session totals, laptop battery (charge, health, power, voltage, remaining runtime) |
 | PawnIO, AMD Zen 2–5 | Tctl/Tdie, CCD temperatures, package power, per-core effective clock and power, thermal throttling |
-| PawnIO, Intel | Package temperature and power, per-core clock and temperature, thermal/power throttling (untested) |
-| PawnIO, Super I/O | Nuvoton NCT6687D (MSI boards): fans, voltages, board temperatures. Nuvoton NCT6791D–NCT6799D and ITE IT86xx/IT87xx (register maps from LibreHardwareMonitor / Linux hwmon, untested on hardware): fans, temperatures, chip-internal voltages; other inputs as raw "Voltage #N" |
-| PawnIO, AMD FCH SMBus | DDR5 module temperatures (SPD5118 hub sensor), strictly read-only |
+| PawnIO, Intel Core 12th–14th gen / Core Ultra | Package temperature (TjMax from the CPU), package/cores/iGPU/DRAM power (RAPL, where exposed), per-core temperature and effective clock with P-core / E-core labels on hybrid CPUs, thermal/power throttling (untested on hardware) |
+| PawnIO, Super I/O | Nuvoton NCT6687D (MSI boards): fans, voltages, board temperatures. Nuvoton NCT679x/NCT6701D and ITE IT86xx/IT87xx: fans, temperatures, voltages, with named inputs and voltage dividers for many recent ASUS, ASRock, Gigabyte and MSI boards (AM5, Z690/Z790/B760; tables from LibreHardwareMonitor, untested on hardware); generic names on other boards |
+| PawnIO, chipset SMBus (AMD FCH / Intel PCH) | DDR5 module temperatures (SPD5118 hub sensor), strictly read-only (Intel untested on hardware) |
 
 `hwax-daemon.exe --dump` (as administrator for PawnIO sensors) prints every sensor with its current value.
 
@@ -80,8 +80,9 @@ From the UI (gear icon):
 - **Theme:** dark, light or follow Windows.
 - **Language:** Italian, English or follow Windows.
 - **External access:** allow or block the Stream Deck plugin and other local apps (the UI always works).
-- **PawnIO driver:** on/off.
-- **Close to tray:** the window close button hides HWAX in the notification area.
+- **PawnIO driver:** on/off, plus install / uninstall from Settings (official signed installer from GitHub, SHA-256 and Authenticode checked, UAC prompt).
+- **Close to tray** (off by default): the window close button hides HWAX in the notification area. Only one HWAX window runs at a time; launching it again brings the open one to the front.
+- **Tray menu:** right-click the tray icon to open HWAX, show the mini widget, switch it vertical/horizontal, toggle click-through, or pick the value shown in the icon (automatic, none, or one of your Favorites).
 - **Start with Windows:** opens HWAX hidden in the notification area when you sign in (the installer offers the same option).
 - **Alert notifications:** right-click a sensor to set separate warning and critical thresholds ("Avvisami sopra…" / "Soglia critica…") with Windows notifications (re-armed after dropping 3 % below, at most one every 5 minutes).
 - **Favorites, hidden sensors & custom order:** star sensors into the Favorites filter, hide unused sensors (toggle visibility anytime from the eye button in the bottom bar), and reorder groups or top-level sensors with animated drag-and-drop or the context menu (`Move up` / `Move down` / reset).
@@ -91,11 +92,13 @@ From the UI (gear icon):
 - **Value in the tray icon:** show a live number (default: CPU temperature) instead of the logo.
 - **Min / Max / Avg:** every sensor keeps its minimum, maximum and average since HWAX started; "Reset" clears them. Hidden in narrow windows.
 - **Total power (estimated):** CPU package power plus GPU board power, usable in the tray icon and recordings.
-- **Mini widget:** the widget or tray button turns the window into an always-on-top panel with up to 6 sensors (badged in the main table); supports colored row icons, vertical/horizontal layout toggle and configurable opacity. Drag it anywhere, double-click or × to go back.
+- **Mini widget:** the widget or tray button turns the window into an always-on-top panel with up to 6 sensors (badged in the main table); supports colored row icons, vertical/horizontal layout toggle and configurable opacity. Drag it anywhere, double-click or × to go back. In horizontal layout each value gets a short tag (CPU, GPU, RAM…, or your rename if short; can be turned off). Optional click-through lets mouse clicks pass to the window below (e.g. a game); turn it off from the tray menu. The main window reopens where you left it.
 - **Record gaming sessions automatically** (off by default): starts a recording when GPU load stays at 70 % or more for 60 s, stops it after 120 s below 30 %. Manual recordings are never stopped.
 - **Diagnostics:** "Export log" bundles the service and UI logs into `Documents\HWAX\hwax-log-<date>-<time>.txt` and shows it in Explorer. Optional "Show technical IDs in tooltips" reveals internal sensor IDs (e.g. `gpu.0.load.core`) alongside localized sensor descriptions.
+- **Service not running:** when the UI cannot reach the HWAX service it offers a "Start / repair service" button (UAC prompt; only for an installation under Program Files).
+- **Auto refresh:** sensors are re-detected after resuming from sleep and when devices are plugged in or removed.
 - **Check for updates:** once a day the UI asks GitHub (`api.github.com`) for the latest release; nothing else is sent. This is the only network request HWAX makes. "Installa" downloads the installer from the GitHub release, checks its SHA-256 against the digest GitHub publishes and runs it (UAC prompt), then HWAX reopens.
 
 ## License
 
-MIT, see `LICENSE`. The bundled PawnIO modules are LGPL-2.1.
+MIT, see `LICENSE`. The bundled PawnIO modules are LGPL-2.1. `crates/hwax-daemon/src/providers/superio_boards.rs` contains board tables transcribed from LibreHardwareMonitor and is MPL-2.0.
