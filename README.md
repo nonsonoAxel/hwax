@@ -16,7 +16,7 @@ Ultra-light hardware monitor for Windows 10/11 x64 (hardware from 2016 on): a ba
 | PawnIO, AMD Zen 2–5 | Tctl/Tdie, CCD temperatures, package power, per-core effective clock and power, thermal throttling |
 | PawnIO, Intel Core 12th–14th gen / Core Ultra | Package temperature (TjMax from the CPU), package/cores/iGPU/DRAM power (RAPL, where exposed), per-core temperature and effective clock with P-core / E-core labels on hybrid CPUs, thermal/power throttling (untested on hardware) |
 | PawnIO, Super I/O | Nuvoton NCT6687D (MSI boards): fans, voltages, board temperatures. Nuvoton NCT679x/NCT6701D and ITE IT86xx/IT87xx: fans, temperatures, voltages, with named inputs and voltage dividers for many recent ASUS, ASRock, Gigabyte and MSI boards (AM5, Z690/Z790/B760; tables from LibreHardwareMonitor, untested on hardware); generic names on other boards |
-| PawnIO, chipset SMBus (AMD FCH / Intel PCH) | DDR5 module temperatures (SPD5118 hub sensor), strictly read-only (Intel untested on hardware) |
+| PawnIO, chipset SMBus (AMD FCH / Intel PCH) | DDR5 module temperatures (SPD5118 hub sensor) or, on DDR4 boards, JEDEC TSE2004av/jc42 sensors at 0x18-0x1F (read-word only), strictly read-only (Intel and DDR4 untested on hardware) |
 
 `hwax-daemon.exe --dump` (as administrator for PawnIO sensors) prints every sensor with its current value.
 

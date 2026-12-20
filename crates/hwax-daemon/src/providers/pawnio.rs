@@ -260,18 +260,35 @@ fn cpu_vendor() -> Option<Vendor> {
     }
 }
 
+/// Intel display model (family 6 extended model folded in).
+fn intel_model() -> u32 {
+    let sig = __cpuid(1).eax;
+    ((sig >> 4) & 0xF) | (((sig >> 16) & 0xF) << 4)
+}
+
+/// Haswell-X, Broadwell-X, Skylake-X/Cascade/Cooper Lake, Ice Lake-X/D: the DRAM RAPL domain counts in a fixed
+/// 15.3 µJ unit (2^-16 J) instead of the unit MSR's ESU (Linux intel_rapl `rapl_defaults_hsw_server`).
+fn intel_dram_fixed_unit(model: u32) -> bool {
+    matches!(model, 0x3F | 0x4F | 0x55 | 0x6A | 0x6C)
+}
+
 /// The SMBus controller is the CPU vendor's chipset: Intel PCH (i801) vs AMD FCH (PIIX4).
 pub(super) fn intel_cpu() -> bool {
     matches!(cpu_vendor(), Some(Vendor::Intel))
 }
 
-/// AMD Tctl reports Tdie + offset on some early Zen parts.
-fn tctl_offset(name: &str) -> f64 {
+/// AMD Tctl reports Tdie + offset on some early Zen parts. Same table and prefix match as Linux k10temp
+/// (family 17h only): the Ryzen PRO variants and later generations get no offset.
+fn tctl_offset(family: u32, name: &str) -> f64 {
     const TABLE: &[(&str, f64)] = &[
-        ("1600X", 20.0), ("1700X", 20.0), ("1800X", 20.0), ("2700X", 10.0),
-        ("Threadripper 19", 27.0), ("Threadripper 29", 27.0),
+        ("AMD Ryzen 5 1600X", 20.0), ("AMD Ryzen 7 1700X", 20.0), ("AMD Ryzen 7 1800X", 20.0), ("AMD Ryzen 7 2700X", 10.0),
+        ("AMD Ryzen Threadripper 19", 27.0), ("AMD Ryzen Threadripper 29", 27.0),
     ];
-    TABLE.iter().find(|(k, _)| name.contains(k)).map_or(0.0, |&(_, o)| o)
+    let name = name.trim();
+    if family != 0x17 {
+        return 0.0;
+    }
+    TABLE.iter().find(|(k, _)| name.starts_with(k)).map_or(0.0, |&(_, o)| o)
 }
 
 fn amd_tctl(raw: u32, offset: f64) -> f64 {
@@ -473,7 +490,7 @@ impl PawnCpu {
                 m.smn(SMN_THM_TCON_CUR_TMP).map(|r| amd_throttle_thermal(amd_tctl(r, self.tctl_offset)))
             }
             Vendor::Amd { .. } => self.ccd.iter().find(|(c, _)| c == id).and_then(|&(_, a)| amd_ccd(m.smn(a)?)),
-            Vendor::Intel if id == PKG_TEMP_ID => m.msr(INTEL_PKG_THERM).map(|r| intel_dts(self.tj_max, r)),
+            Vendor::Intel if id == PKG_TEMP_ID => m.msr(INTEL_PKG_THERM).and_then(|r| intel_core_temp(self.tj_max, r)),
             Vendor::Intel if id == THROTTLE_THERMAL_ID => m.msr(INTEL_PKG_THERM).map(intel_throttle_thermal),
             Vendor::Intel if id == THROTTLE_POWER_ID => m.msr(INTEL_PKG_THERM).map(intel_throttle_power),
             Vendor::Intel => None,
@@ -492,7 +509,7 @@ impl PawnCpu {
                     return;
                 }
                 out.push(desc(id("clock"), device, format!("Core #{n} Effective Clock"), Cat, SensorUnit::Mhz, 0.0, 6000.0));
-                core.energy = on_cpu(first, || Energy::new(m, AMD_PWR_UNIT, AMD_CORE_ENERGY));
+                core.energy = on_cpu(first, || Energy::new_active(m, AMD_PWR_UNIT, AMD_CORE_ENERGY));
                 if core.energy.is_some() {
                     out.push(desc(id("power"), device, format!("Core #{n} Power"), Cat, SensorUnit::Watt, 0.0, 30.0));
                 }
@@ -554,7 +571,7 @@ impl PawnCpu {
         let mut out = Vec::new();
         match vendor {
             Vendor::Amd { family, model } => {
-                self.tctl_offset = tctl_offset(&device);
+                self.tctl_offset = tctl_offset(family, &device);
                 if m.smn(SMN_THM_TCON_CUR_TMP).is_some_and(|r| (1.0..125.0).contains(&amd_tctl(r, self.tctl_offset))) {
                     out.push(desc(TCTL_ID.into(), &device, "CPU Temperature (Tctl/Tdie)", Cat, SensorUnit::Celsius, 20.0, 95.0));
                     out.push(desc(THROTTLE_THERMAL_ID.into(), &device, "CPU Thermal Throttling", Cat, SensorUnit::Count, 0.0, 1.0));
@@ -569,12 +586,16 @@ impl PawnCpu {
                         self.ccd.push((id, addr));
                     }
                 }
-                self.power = Energy::new(&m, AMD_PWR_UNIT, AMD_PKG_ENERGY);
+                // Zen 1 parts may not implement the counter: a value stuck at 0 is not 0 W.
+                self.power = Energy::new_active(&m, AMD_PWR_UNIT, AMD_PKG_ENERGY);
             }
             Vendor::Intel => {
                 self.tj_max = intel_tj_max(m.msr(INTEL_TEMP_TARGET));
                 if m.msr(INTEL_PKG_THERM).is_some() {
-                    out.push(desc(PKG_TEMP_ID.into(), &device, "CPU Package Temperature", Cat, SensorUnit::Celsius, 20.0, self.tj_max));
+                    // Like coretemp: the readout counts only with Reading Valid (bit 31) set.
+                    if m.msr(INTEL_PKG_THERM).and_then(|r| intel_core_temp(self.tj_max, r)).is_some() {
+                        out.push(desc(PKG_TEMP_ID.into(), &device, "CPU Package Temperature", Cat, SensorUnit::Celsius, 20.0, self.tj_max));
+                    }
                     out.push(desc(THROTTLE_THERMAL_ID.into(), &device, "CPU Thermal Throttling", Cat, SensorUnit::Count, 0.0, 1.0));
                     out.push(desc(THROTTLE_POWER_ID.into(), &device, "CPU Power Throttling", Cat, SensorUnit::Count, 0.0, 1.0));
                 }
@@ -585,7 +606,10 @@ impl PawnCpu {
             out.push(desc(PKG_POWER_ID.into(), &device, "CPU Package Power", Cat, SensorUnit::Watt, 0.0, 250.0));
             if matches!(vendor, Vendor::Intel) {
                 for (msr, id, name, max) in INTEL_RAPL_DOMAINS {
-                    if let Some(e) = Energy::new_active(&m, INTEL_RAPL_UNIT, msr) {
+                    if let Some(mut e) = Energy::new_active(&m, INTEL_RAPL_UNIT, msr) {
+                        if msr == INTEL_DRAM_ENERGY && intel_dram_fixed_unit(intel_model()) {
+                            e.unit_j = 0.5f64.powi(16);
+                        }
                         out.push(desc(id.into(), &device, name, Cat, SensorUnit::Watt, 0.0, max));
                         self.rapl.push((id, e));
                     }
@@ -626,6 +650,28 @@ impl HardwareProvider for PawnCpu {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tctl_offsets_match_k10temp() {
+        assert_eq!(tctl_offset(0x17, "AMD Ryzen 7 1700X Eight-Core Processor"), 20.0);
+        assert_eq!(tctl_offset(0x17, "  AMD Ryzen 5 1600X Six-Core Processor  "), 20.0);
+        assert_eq!(tctl_offset(0x17, "AMD Ryzen 7 2700X Eight-Core Processor"), 10.0);
+        assert_eq!(tctl_offset(0x17, "AMD Ryzen Threadripper 1950X 16-Core Processor"), 27.0);
+        assert_eq!(tctl_offset(0x17, "AMD Ryzen Threadripper 2990WX 32-Core Processor"), 27.0);
+        // No offset: non-X Zen/Zen+, Zen 2 Threadripper, PRO, newer families.
+        assert_eq!(tctl_offset(0x17, "AMD Ryzen 7 1700 Eight-Core Processor"), 0.0);
+        assert_eq!(tctl_offset(0x17, "AMD Ryzen 7 PRO 1700X Eight-Core Processor"), 0.0);
+        assert_eq!(tctl_offset(0x17, "AMD Ryzen Threadripper 3970X 32-Core Processor"), 0.0);
+        assert_eq!(tctl_offset(0x19, "AMD Ryzen 7 5700X 8-Core Processor"), 0.0);
+    }
+
+    #[test]
+    fn dram_rapl_unit_models() {
+        assert!(intel_dram_fixed_unit(0x55));
+        assert!(intel_dram_fixed_unit(0x4F));
+        assert!(!intel_dram_fixed_unit(0x9E));
+        assert!(!intel_dram_fixed_unit(0xA7));
+    }
 
     #[test]
     fn amd_decoding() {
