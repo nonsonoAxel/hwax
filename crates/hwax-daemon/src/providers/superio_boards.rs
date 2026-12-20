@@ -54,6 +54,23 @@ impl Volt {
     }
 }
 
+/// Nuvoton temperature entry addressed by source instead of table position (the position differs between
+/// NCT679x generations): `SRC + source id`, resolved against the detected chip's table.
+const SRC: u8 = 128;
+const S_SYSTIN: u8 = SRC + 1;
+const S_CPUTIN: u8 = SRC + 2;
+const S_PECI0: u8 = SRC + 16;
+const S_PECI0_CAL: u8 = SRC + 28;
+
+/// Table position of a board-table temperature entry (`None`: source absent on this chip).
+pub fn temp_index(i: u8, position_of_source: impl Fn(u8) -> Option<usize>) -> Option<usize> {
+    if i >= SRC {
+        position_of_source(i - SRC)
+    } else {
+        Some(usize::from(i))
+    }
+}
+
 pub struct Labels {
     pub volts: &'static [Volt],
     pub temps: &'static [(u8, &'static str)],
@@ -227,6 +244,30 @@ const GB_FANS_5: &[(u8, &str)] =
     &[(0, "CPU Fan"), (1, "System Fan #1"), (2, "System Fan #2"), (3, "System Fan #3"), (4, "CPU Optional Fan")];
 const GB_SECOND_T: &[(u8, &str)] = &[(0, "PCIe x4"), (1, "External #2"), (2, "System #2")];
 const GB_SECOND_F: &[(u8, &str)] = &[(0, "System Fan #5 / Pump"), (1, "System Fan #6 / Pump"), (2, "System Fan #4")];
+
+// 2016-2021 boards: LHM-style per-board tables, written from memory of `SuperIOHardware.cs`, not tested on hardware.
+// ASUS NCT6791D-NCT6798D: the divider set LHM uses on ASUS boards of the era.
+const ASUS_ERA_V: &[Volt] = &[
+    v(0, "Vcore"),
+    vd(1, "+5V", 4.0, 1.0),
+    vd(2, "AVSB", 34.0, 34.0),
+    vd(3, "+3.3V", 34.0, 34.0),
+    vd(4, "+12V", 11.0, 1.0),
+    vd(7, "+3V Standby", 34.0, 34.0),
+    vd(8, "CMOS Battery", 34.0, 34.0),
+    v(9, "CPU Termination"),
+];
+const ASUS_ERA_T: &[(u8, &str)] = &[(S_PECI0, "CPU Core"), (S_CPUTIN, "CPU Socket"), (S_SYSTIN, "Motherboard"), (S_PECI0_CAL, "CPU")];
+// Gigabyte IT8620E/28E/86E/88E: 3.3V x1.649, 12V x6, 5V x2.5 on every board of the era.
+const GB_ERA_V: &[Volt] = &[
+    v(0, "Vcore"),
+    vd(1, "+3.3V", 6.49, 10.0),
+    vd(2, "+12V", 5.0, 1.0),
+    vd(3, "+5V", 1.5, 1.0),
+    vd(7, "+3V Standby", 10.0, 10.0),
+    vd(8, "CMOS Battery", 10.0, 10.0),
+];
+const GB_ERA_T: &[(u8, &str)] = &[(0, "System #1"), (1, "Chipset"), (2, "CPU"), (3, "PCIe x16"), (4, "VRM MOS")];
 
 const fn nb(vendor: Vendor, models: &'static [&'static str], labels: Labels) -> Board {
     Board { vendor, models, family: Family::Nuvoton(None), labels }
@@ -868,6 +909,31 @@ pub static BOARDS: &[Board] = &[
         temps: GB_SECOND_T,
         fans: Some(GB_SECOND_F),
     }),
+    // ---------------------------------------------------------------- 2016-2021, popular families (prefix matches)
+    nb(
+        Vendor::Asus,
+        &[
+            "ROG STRIX Z170-*", "ROG STRIX Z270*", "ROG MAXIMUS VIII *", "ROG MAXIMUS IX *", "ROG MAXIMUS X *", "ROG MAXIMUS XI *",
+            "ROG MAXIMUS XII *", "ROG MAXIMUS XIII *", "PRIME Z170-*", "PRIME Z270-*", "PRIME Z370-*", "PRIME Z390-*", "PRIME Z490-*",
+            "PRIME Z590-*", "PRIME B360*", "PRIME B460*", "PRIME B560*", "PRIME H370*", "ROG STRIX Z370-*", "ROG STRIX Z390-*",
+            "ROG STRIX Z490-*", "ROG STRIX Z590-*", "ROG STRIX B360-*", "ROG STRIX B460-*", "ROG STRIX B560-*", "TUF Z370-*",
+            "TUF Z390-*", "TUF GAMING Z490-*", "TUF GAMING Z590-*", "TUF B360*", "TUF GAMING B460*", "TUF GAMING B560*",
+            "ROG CROSSHAIR VI *", "ROG CROSSHAIR VII *", "ROG CROSSHAIR VIII *", "ROG STRIX X370-*", "ROG STRIX B350-*",
+            "ROG STRIX X470-*", "ROG STRIX B450-*", "ROG STRIX X570-*", "ROG STRIX B550-*", "PRIME X370-*", "PRIME B350*",
+            "PRIME X470-*", "PRIME B450*", "PRIME X570-*", "PRIME B550*", "PROART X570-*", "PROART B550-*", "TUF GAMING X570-*",
+            "TUF GAMING B550*", "TUF B450*", "TUF X470-*", "TUF B350*",
+        ],
+        Labels { volts: ASUS_ERA_V, temps: ASUS_ERA_T, fans: Some(ASUS_FANS_7) },
+    ),
+    ite(
+        Vendor::Gigabyte,
+        &[
+            "Z170*", "Z270*", "H270*", "B250*", "Z370*", "H370*", "B360*", "Z390*", "Z490*", "B460*", "H470*", "Z590*", "B560*",
+            "B450*", "B350*", "X370*", "AX370*", "X470*", "X570*", "B550*", "A520*",
+        ],
+        Family::IteMain,
+        Labels { volts: GB_ERA_V, temps: GB_ERA_T, fans: Some(GB_FANS_5) },
+    ),
 ];
 
 #[cfg(test)]
@@ -907,6 +973,25 @@ mod tests {
     }
 
     #[test]
+    fn era_boards() {
+        // Prefix families resolve; recent exact tables still win; unknown vendors/families don't.
+        let a = find(Vendor::Asus, "ROG STRIX Z390-E GAMING", Family::Nuvoton(Some(0))).unwrap();
+        assert_eq!(a.volts[4].name, "+12V");
+        assert!((a.volts[4].mult() - 12.0).abs() < 1e-12);
+        assert!(find(Vendor::Asus, "TUF GAMING B550-PLUS", Family::Nuvoton(Some(0))).is_some());
+        assert!(find(Vendor::Asus, "ROG STRIX Z390-E GAMING", Family::IteMain).is_none());
+        let g = find(Vendor::Gigabyte, "X570 AORUS MASTER", Family::IteMain).unwrap();
+        assert!((g.volts[2].mult() - 6.0).abs() < 1e-12);
+        assert!((g.volts[1].mult() - 1.649).abs() < 1e-3);
+        assert!(find(Vendor::Gigabyte, "B450M DS3H", Family::IteMain).is_some());
+        assert!(find(Vendor::Msi, "B450 TOMAHAWK", Family::Nuvoton(Some(0))).is_none());
+        // Source-addressed temperatures: position differs per chip table.
+        assert_eq!(temp_index(S_PECI0_CAL, |s| [16, 2, 1, 28].iter().position(|&x| x == s)), Some(3));
+        assert_eq!(temp_index(S_PECI0_CAL, |s| [16, 2, 1].iter().position(|&x| x == s)), None);
+        assert_eq!(temp_index(5, |_| None), Some(5));
+    }
+
+    #[test]
     fn dividers() {
         let l = find(Vendor::Gigabyte, "B650 AORUS ELITE AX", Family::IteMain).unwrap();
         let v12 = l.volts.iter().find(|v| v.name == "+12V").unwrap();
@@ -926,7 +1011,7 @@ mod tests {
                 Family::IteMain | Family::IteSecond => (13, 7),
             };
             assert!(l.volts.iter().all(|v| usize::from(v.idx) < nv && v.rf > 0.0), "{:?}", b.models);
-            assert!(l.temps.iter().all(|t| usize::from(t.0) < nt), "{:?}", b.models);
+            assert!(l.temps.iter().all(|t| usize::from(t.0) < nt || (matches!(b.family, Family::Nuvoton(_)) && t.0 >= SRC && t.0 - SRC < 40)), "{:?}", b.models);
             assert!(l.fans.unwrap_or(&[]).iter().all(|f| f.0 < 7), "{:?}", b.models);
             let mut idx: Vec<u8> = l.volts.iter().map(|v| v.idx).collect();
             idx.sort_unstable();
