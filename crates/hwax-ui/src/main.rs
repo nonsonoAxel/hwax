@@ -226,6 +226,8 @@ struct App {
 const WIDGET_W: f64 = 256.0;
 const WIDGET_ROW_H: f32 = 24.0;
 const WIDGET_HORIZ_H: f64 = 34.0;
+/// Width estimate per tag character (semibold 9.5 px caps) for the first horizontal-widget frame.
+const WIDGET_TAG_CHAR_W: f64 = 6.5;
 
 fn horiz_sensor_width(unit: SensorUnit) -> f64 {
     match unit {
@@ -400,14 +402,40 @@ impl App {
             let est = if ids.is_empty() {
                 180.0
             } else {
-                (106.0 + ids.iter().map(|&i| horiz_sensor_width(self.sensors[i].d.unit)).sum::<f64>()).clamp(160.0, 960.0)
+                let tags = |i: usize| {
+                    if self.prefs.widget_labels {
+                        self.widget_tag(i).chars().count() as f64 * WIDGET_TAG_CHAR_W + 4.0
+                    } else {
+                        0.0
+                    }
+                };
+                (106.0 + ids.iter().map(|&i| horiz_sensor_width(self.sensors[i].d.unit) + tags(i)).sum::<f64>())
+                    .clamp(160.0, 960.0)
             };
             let w = self.widget_horiz_w.filter(|_| self.widget_horiz_sig == ids).unwrap_or(est).clamp(160.0, 960.0);
             [w, WIDGET_HORIZ_H]
         } else {
             [WIDGET_W, 44.0 + ids.len().max(1) as f64 * (f64::from(WIDGET_ROW_H) + 2.0)]
         };
-        shell::CompactSpec { size, pos: self.prefs.widget_pos, alpha: self.prefs.widget_alpha.clamp(140, 255) }
+        shell::CompactSpec {
+            size,
+            pos: self.prefs.widget_pos,
+            alpha: self.prefs.widget_alpha.clamp(140, 255),
+            click_through: self.prefs.widget_click_through,
+        }
+    }
+
+    /// Short tag for sensor `i` in the horizontal widget (short rename, else derived from its id).
+    fn widget_tag(&self, i: usize) -> &str {
+        let s = &self.sensors[i];
+        model::widget_tag(&s.d.id, s.d.category, self.labels.get(&sensor_key(&s.d.id)))
+    }
+
+    fn toggle_click_through(&mut self) {
+        self.prefs.widget_click_through = !self.prefs.widget_click_through;
+        if let Err(e) = self.prefs.save() {
+            self.last_error = Some(e);
+        }
     }
 
     fn display_name(&self, i: usize) -> Cow<'_, str> {
@@ -1371,6 +1399,7 @@ impl App {
         let mut pick_interval: Option<u64> = None;
         let mut pick_alpha: Option<u8> = None;
         let mut pick_horiz: Option<bool> = None;
+        let (mut flip_labels, mut flip_click) = (false, false);
         theme::card(ui, t.sections[2], |ui| {
             theme::setting_row(ui, true, t.notify_alerts, &[(t.notify_alerts_sub, dim)], 42.0, |ui| {
                 flip[2] = theme::toggle(ui, self.prefs.notify_alerts, "", true).clicked();
@@ -1424,7 +1453,24 @@ impl App {
                     }
                 }
             });
+            theme::setting_row(ui, false, t.widget_labels, &[(t.widget_labels_sub, dim)], 42.0, |ui| {
+                flip_labels = theme::toggle(ui, self.prefs.widget_labels, "", true).clicked();
+            });
+            theme::setting_row(ui, false, t.widget_click_through, &[(t.widget_click_through_sub, dim)], 42.0, |ui| {
+                flip_click = theme::toggle(ui, self.prefs.widget_click_through, "", true).clicked();
+            });
         });
+        if flip_labels {
+            self.prefs.widget_labels = !self.prefs.widget_labels;
+            self.widget_horiz_w = None;
+            self.widget_horiz_sig.clear();
+            if let Err(e) = self.prefs.save() {
+                self.last_error = Some(e);
+            }
+        }
+        if flip_click {
+            self.toggle_click_through();
+        }
         if let Some(ms) = pick_interval {
             self.prefs.interval_ms = hwax_protocol::clamp_interval(ms);
             if let Err(e) = self.prefs.save() {
@@ -3090,6 +3136,9 @@ impl App {
                                 _ => theme::icon_color(p, s.icon),
                             };
                             theme::sensor_icon(ui, s.icon, icon_col);
+                            if self.prefs.widget_labels {
+                                ui.label(RichText::new(self.widget_tag(*i)).font(semibold(9.5)).color(p.text_dim));
+                            }
                             if let Some(v) = s.stats.cur {
                                 let (num, u) = model::format_parts(v, s.d.unit);
                                 let col = theme::status_color(p, st);
@@ -3335,6 +3384,23 @@ impl shell::App for App {
 
     fn widget_pos(&self) -> Option<[i32; 2]> {
         self.prefs.widget_pos
+    }
+
+    fn on_toggle_click_through(&mut self) {
+        self.toggle_click_through();
+    }
+
+    fn main_geometry(&self) -> (Option<[i32; 2]>, Option<[f64; 2]>) {
+        (self.prefs.main_pos, self.prefs.main_size)
+    }
+
+    fn on_main_geometry(&mut self, pos: [i32; 2], size: [f64; 2]) {
+        let size = model::sanitize_main_size(size).or(self.prefs.main_size);
+        if self.prefs.main_pos != Some(pos) || self.prefs.main_size != size {
+            self.prefs.main_pos = Some(pos);
+            self.prefs.main_size = size;
+            self.schedule_prefs_save();
+        }
     }
 
     fn flush_prefs(&mut self) {
@@ -3856,7 +3922,8 @@ mod tests {
         let ctx = egui::Context::default();
         theme::install(&ctx);
         let mut app = App::new(std::sync::Arc::new(|| {}));
-        app.prefs = Prefs::default();
+        // Default labels have no path: renames below never touch the real `labels.json`.
+        (app.prefs, app.labels) = (Prefs::default(), model::Labels::default());
         app.prefs.widget_alpha = 179;
         app.prefs.widget_horizontal = true;
         app.set_sensors(vec![
@@ -3895,16 +3962,59 @@ mod tests {
         for (i, v) in [64.0, 23.0, 88.0, 57.0].into_iter().enumerate() {
             app.sensors[i].stats.cur = Some(v);
         }
-        let spec4 = app.compact_spec();
-        assert_eq!(spec4.size[1], WIDGET_HORIZ_H);
-        assert!(spec4.size[0] < 420.0, "4 sensors est={}", spec4.size[0]);
-        let input = RawInput {
-            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(spec4.size[0] as f32, spec4.size[1] as f32))),
-            ..Default::default()
+        let measure = |app: &mut App| {
+            let spec = app.compact_spec();
+            assert_eq!(spec.size[1], WIDGET_HORIZ_H);
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(spec.size[0] as f32, spec.size[1] as f32))),
+                ..Default::default()
+            };
+            ctx.run_ui(input, |ui| shell::App::ui(app, ui)).textures_delta.clear();
+            (spec.size[0], app.widget_horiz_w.unwrap_or_default())
         };
-        ctx.run_ui(input, |ui| shell::App::ui(&mut app, ui)).textures_delta.clear();
-        let measured = app.widget_horiz_w;
-        assert!(measured.is_some_and(|w| (160.0..420.0).contains(&w)), "4 sensors measured={measured:?}");
+        // Default: short tags (CPU/CPU/GPU/RAM) before each value, still compact.
+        assert!(app.prefs.widget_labels);
+        let (est_l, meas_l) = measure(&mut app);
+        assert!(est_l < 500.0, "4 sensors + labels est={est_l}");
+        assert!((160.0..500.0).contains(&meas_l), "4 sensors + labels measured={meas_l}");
+        assert!((est_l - meas_l).abs() < 60.0, "labels estimate {est_l} vs measured {meas_l}");
+        // Without tags the widget shrinks back to the 0.6.0 width.
+        app.prefs.widget_labels = false;
+        app.widget_horiz_w = None;
+        app.widget_horiz_sig.clear();
+        let (est, meas) = measure(&mut app);
+        assert!(est < 420.0, "4 sensors est={est}");
+        assert!((160.0..420.0).contains(&meas) && meas < meas_l, "4 sensors measured={meas} (labels {meas_l})");
+        // A short rename (<= 6 chars) replaces the derived tag; the measured width follows the content.
+        app.prefs.widget_labels = true;
+        app.labels.set("sensor:gpu.0.load.core", "3D").unwrap();
+        let (_, meas_r) = measure(&mut app);
+        assert!(meas_r <= meas_l + 4.0 && meas_r > meas, "renamed tag measured={meas_r}");
+        assert_eq!(app.widget_tag(2), "3D");
+        assert_eq!(app.widget_tag(1), "CPU");
+        assert!(!app.compact_spec().click_through);
+        app.prefs.widget_click_through = true;
+        assert!(app.compact_spec().click_through);
+    }
+
+    #[test]
+    fn main_geometry_and_click_through_prefs() {
+        let mut app = App::new(std::sync::Arc::new(|| {}));
+        app.prefs = Prefs::default();
+        assert_eq!(shell::App::main_geometry(&app), (None, None));
+        shell::App::on_main_geometry(&mut app, [10, 20], [1000.0, 700.0]);
+        assert_eq!(shell::App::main_geometry(&app), (Some([10, 20]), Some([1000.0, 700.0])));
+        assert!(app.prefs_save_at.is_some(), "geometry changes are saved debounced");
+        app.prefs_save_at = None;
+        shell::App::on_main_geometry(&mut app, [10, 20], [1000.0, 700.0]);
+        assert!(app.prefs_save_at.is_none(), "unchanged geometry must not schedule a write");
+        shell::App::on_main_geometry(&mut app, [30, 40], [f64::NAN, 5.0]);
+        assert_eq!(shell::App::main_geometry(&app), (Some([30, 40]), Some([1000.0, 700.0])));
+        assert!(!app.prefs.widget_click_through);
+        shell::App::on_toggle_click_through(&mut app);
+        assert!(app.prefs.widget_click_through);
+        shell::App::on_toggle_click_through(&mut app);
+        assert!(!app.prefs.widget_click_through);
     }
 
     #[test]

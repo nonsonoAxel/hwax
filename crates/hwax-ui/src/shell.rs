@@ -10,12 +10,15 @@ use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::event::WindowEvent;
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
+use winit::monitor::MonitorHandle;
 use winit::window::{Window, WindowId, WindowLevel};
 
 pub struct CompactSpec {
     pub size: [f64; 2],
     pub pos: Option<[i32; 2]>,
     pub alpha: u8,
+    /// Mouse input passes through the widget (WS_EX_TRANSPARENT | WS_EX_LAYERED via winit's cursor hit-test).
+    pub click_through: bool,
 }
 
 pub trait App {
@@ -30,6 +33,12 @@ pub trait App {
     fn on_widget_moved(&mut self, pos: [i32; 2]);
     fn take_drag(&mut self) -> bool;
     fn widget_pos(&self) -> Option<[i32; 2]>;
+    /// Flips the widget click-through preference (Settings toggle or `Ev::ToggleClickThrough` from the tray).
+    fn on_toggle_click_through(&mut self);
+    /// Saved main-window outer position (physical px) and inner size (logical px).
+    fn main_geometry(&self) -> (Option<[i32; 2]>, Option<[f64; 2]>);
+    /// Main window (not the widget) moved or resized; the app persists it debounced.
+    fn on_main_geometry(&mut self, pos: [i32; 2], size: [f64; 2]);
     fn flush_prefs(&mut self);
 }
 
@@ -41,11 +50,14 @@ pub struct Options {
     pub start_hidden: bool,
 }
 
-/// Wake-ups for the event loop; `Show`/`ToggleWidget`/`Quit` come from the tray.
+/// Wake-ups for the event loop; `Show`/`ToggleWidget`/`ToggleClickThrough`/`Quit` come from the tray.
 pub enum Ev {
     Repaint(Instant),
     Show,
     ToggleWidget,
+    /// Flips widget click-through; the way back when the widget itself ignores the mouse.
+    #[allow(dead_code)]
+    ToggleClickThrough,
     Quit,
 }
 
@@ -75,8 +87,12 @@ struct Shell<A> {
     compact: bool,
     compact_size: Option<[f64; 2]>,
     compact_alpha: Option<u8>,
+    compact_click_through: bool,
     saved_normal: Option<SavedNormal>,
 }
+
+/// Rough non-client frame (borders + title bar, logical px) added to the inner size when fitting the main window.
+const FRAME_EST: [f64; 2] = [16.0, 39.0];
 
 pub type Waker = Arc<dyn Fn() + Send + Sync>;
 
@@ -115,14 +131,14 @@ pub fn run<A: App>(
         compact: false,
         compact_size: None,
         compact_alpha: None,
+        compact_click_through: false,
         saved_normal: None,
     };
     event_loop.run_app(&mut shell)
 }
 
-fn monitor_rects(window: &Window) -> Vec<([i32; 2], [u32; 2])> {
-    window
-        .available_monitors()
+fn monitor_rects(monitors: impl Iterator<Item = MonitorHandle>) -> Vec<([i32; 2], [u32; 2])> {
+    monitors
         .map(|m| {
             let p = m.position();
             let s = m.size();
@@ -173,6 +189,27 @@ impl<A: App> Shell<A> {
         self.next = Some(Instant::now());
     }
 
+    /// Reports the normal (non-widget) window's current geometry; the app debounces the `ui.json` write.
+    /// Skipped while hidden, minimized or maximized so the restored geometry is always a normal one.
+    fn record_main_geometry(&mut self) {
+        let Some(g) = &self.gfx else { return };
+        if self.hidden
+            || self.compact
+            || !g.window.is_visible().unwrap_or(true)
+            || g.window.is_minimized().unwrap_or(false)
+            || g.window.is_maximized()
+        {
+            return;
+        }
+        let size = g.window.inner_size();
+        let Ok(pos) = g.window.outer_position() else { return };
+        if size.width == 0 || size.height == 0 {
+            return;
+        }
+        let logical = size.to_logical::<f64>(g.window.scale_factor());
+        self.app.on_main_geometry([pos.x, pos.y], [logical.width, logical.height]);
+    }
+
     fn sync_window(&mut self) {
         let want = self.app.compact();
         let Some(g) = &self.gfx else { return };
@@ -195,7 +232,7 @@ impl<A: App> Shell<A> {
                 let _ = g.window.request_inner_size(LogicalSize::new(spec.size[0], spec.size[1]));
                 let sf = g.window.scale_factor();
                 let phys = [(spec.size[0] * sf).round() as u32, (spec.size[1] * sf).round() as u32];
-                let mons = monitor_rects(&g.window);
+                let mons = monitor_rects(g.window.available_monitors());
                 let target = spec.pos.unwrap_or_else(|| {
                     g.window.current_monitor().or_else(|| g.window.primary_monitor()).map_or([24, 24], |m| {
                         let p = m.position();
@@ -210,6 +247,11 @@ impl<A: App> Shell<A> {
                 }
                 let a = spec.alpha.clamp(140, 255);
                 self.compact_alpha = Some(a);
+                // winit rewrites the whole ex-style on hit-test changes: set it before the alpha's WS_EX_LAYERED.
+                self.compact_click_through = spec.click_through;
+                if spec.click_through {
+                    let _ = g.window.set_cursor_hittest(false);
+                }
                 set_window_alpha(&g.window, Some(a));
                 if self.hidden {
                     self.hidden = false;
@@ -225,7 +267,12 @@ impl<A: App> Shell<A> {
                     self.next = Some(Instant::now());
                 }
                 let a = spec.alpha.clamp(140, 255);
-                if self.compact_alpha != Some(a) {
+                let click_changed = self.compact_click_through != spec.click_through;
+                if click_changed {
+                    self.compact_click_through = spec.click_through;
+                    let _ = g.window.set_cursor_hittest(!spec.click_through);
+                }
+                if self.compact_alpha != Some(a) || click_changed {
                     self.compact_alpha = Some(a);
                     set_window_alpha(&g.window, Some(a));
                 }
@@ -235,6 +282,9 @@ impl<A: App> Shell<A> {
                 self.compact_size = None;
                 self.compact_alpha = None;
                 self.app.flush_prefs();
+                if std::mem::take(&mut self.compact_click_through) {
+                    let _ = g.window.set_cursor_hittest(true);
+                }
                 set_window_alpha(&g.window, None);
                 g.window.set_window_level(WindowLevel::Normal);
                 g.window.set_decorations(true);
@@ -307,12 +357,40 @@ impl<A: App> ApplicationHandler<Ev> for Shell<A> {
         if self.gfx.is_some() {
             return;
         }
-        let attrs = Window::default_attributes()
+        let (saved_pos, saved_size) = self.app.main_geometry();
+        let mut size = saved_size.unwrap_or(self.opts.size);
+        let mut pos = None;
+        if let Some(p) = saved_pos {
+            // Same clamping as the widget: a window saved on an unplugged monitor comes back on screen.
+            let mons = monitor_rects(el.available_monitors());
+            let sf = el
+                .available_monitors()
+                .find(|m| {
+                    let (mp, ms) = (m.position(), m.size());
+                    (mp.x..mp.x.saturating_add(ms.width as i32)).contains(&p[0])
+                        && (mp.y..mp.y.saturating_add(ms.height as i32)).contains(&p[1])
+                })
+                .or_else(|| el.primary_monitor())
+                .map_or(1.0, |m| m.scale_factor());
+            let outer = [0, 1].map(|k| ((size[k] + FRAME_EST[k]) * sf).round() as u32);
+            let (fp, fs) = crate::model::fit_window(p, outer, &mons);
+            if fs != outer {
+                size = [
+                    (f64::from(fs[0]) / sf - FRAME_EST[0]).max(self.opts.min_size[0]),
+                    (f64::from(fs[1]) / sf - FRAME_EST[1]).max(self.opts.min_size[1]),
+                ];
+            }
+            pos = Some(PhysicalPosition::new(fp[0], fp[1]));
+        }
+        let mut attrs = Window::default_attributes()
             .with_title(self.opts.title)
             .with_visible(!self.hidden)
             .with_window_icon(winit::platform::windows::IconExtWindows::from_resource(1, None).ok())
-            .with_inner_size(LogicalSize::new(self.opts.size[0], self.opts.size[1]))
+            .with_inner_size(LogicalSize::new(size[0], size[1]))
             .with_min_inner_size(LogicalSize::new(self.opts.min_size[0], self.opts.min_size[1]));
+        if let Some(p) = pos {
+            attrs = attrs.with_position(p);
+        }
         let window = match el.create_window(attrs) {
             Ok(w) => Rc::new(w),
             Err(_) => return el.exit(),
@@ -333,7 +411,7 @@ impl<A: App> ApplicationHandler<Ev> for Shell<A> {
             let clamped = crate::model::clamp_widget_pos(
                 pos,
                 [(240.0 * sf).round() as u32, (120.0 * sf).round() as u32],
-                &monitor_rects(&window),
+                &monitor_rects(window.available_monitors()),
             );
             if clamped != pos {
                 self.app.on_widget_moved(clamped);
@@ -345,6 +423,9 @@ impl<A: App> ApplicationHandler<Ev> for Shell<A> {
     }
 
     fn window_event(&mut self, el: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+        if matches!(event, WindowEvent::Moved(_) | WindowEvent::Resized(_)) && !self.compact {
+            self.record_main_geometry();
+        }
         let Some(g) = self.gfx.as_mut() else { return };
         match event {
             WindowEvent::CloseRequested if self.tray.is_some() && self.app.close_to_tray() => {
@@ -383,6 +464,11 @@ impl<A: App> ApplicationHandler<Ev> for Shell<A> {
                 if self.hidden {
                     self.show();
                 }
+                self.sync_window();
+                self.next = Some(Instant::now());
+            }
+            Ev::ToggleClickThrough => {
+                self.app.on_toggle_click_through();
                 self.sync_window();
                 self.next = Some(Instant::now());
             }
