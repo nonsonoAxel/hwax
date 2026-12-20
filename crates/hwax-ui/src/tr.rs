@@ -818,6 +818,7 @@ pub static IT: Tr = Tr {
     changelog_title: |v| format!("Novità in HWAX {v}"),
     changelog_close: "Chiudi",
     changelog_items: &[
+        "Nuovo: Impostazioni > Diagnostica > \"Copia diagnostica\" copia l'elenco dei sensori da mandare quando qualcosa non viene letto bene.",
         "Mini widget orizzontale con sigle (CPU, GPU, RAM…) e opzione \"non cliccabile\" per usarlo sopra i giochi.",
         "Menu rapido nell'icona della tray: valore dell'icona, orientamento del widget, click-through.",
         "Pulsante \"Avvia / ripara servizio\" quando il servizio HWAX non risponde.",
@@ -1025,6 +1026,7 @@ pub static EN: Tr = Tr {
     changelog_title: |v| format!("What's new in HWAX {v}"),
     changelog_close: "Close",
     changelog_items: &[
+        "New: Settings > Diagnostics > \"Copy diagnostics\" copies the sensor list to send when something is not read correctly.",
         "Horizontal mini widget with short tags (CPU, GPU, RAM…) and a click-through option to use it over games.",
         "Quick tray icon menu: icon value, widget orientation, click-through.",
         "\"Start / repair service\" button when the HWAX service does not respond.",
