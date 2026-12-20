@@ -277,6 +277,35 @@ fn contains_ci(haystack: &str, needle: &str) -> bool {
     h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
 }
 
+/// IT names for the per-board motherboard labels ("<what> Temperature", "<header> Fan #N[ / Pump]").
+fn mb_name_it(raw: &str) -> Option<String> {
+    let is_num = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let numbered = |s: &str, prefix: &str| s.strip_prefix(prefix).filter(|n| is_num(n)).map(str::to_string);
+    if let Some(what) = raw.strip_suffix(" Temperature") {
+        let it = match what {
+            "Motherboard" => "scheda madre".into(),
+            "CPU Core" => "core CPU".into(),
+            "CPU Socket" => "socket CPU".into(),
+            "Chipset" => "chipset".into(),
+            "Thermistor Sensor" => "termistore".into(),
+            "DIMM Thermistor" => "termistore DIMM".into(),
+            "CPU Calibrated" => "CPU calibrata".into(),
+            "VRM MOS" => "MOS VRM".into(),
+            "System (SYSTIN)" => "sistema (SYSTIN)".into(),
+            "VSoC MOS" => "MOS VSoC".into(),
+            "Virtual" => "virtuale".into(),
+            _ => {
+                let pairs = [("Thermistor Sensor #", "termistore #"), ("System #", "sistema #"), ("External #", "esterna #"), ("Auxiliary #", "ausiliaria #")];
+                pairs.iter().find_map(|(en, it)| numbered(what, en).map(|n| format!("{it}{n}"))).unwrap_or_else(|| what.to_string())
+            }
+        };
+        return Some(format!("Temperatura {it}"));
+    }
+    let (fan, pump) = raw.strip_suffix(" / Pump").map_or((raw, ""), |f| (f, " / Pompa"));
+    let pairs = [("Chassis Fan #", "Ventola case #"), ("CPU Fan #", "Ventola CPU #"), ("System Fan #", "Ventola sistema #")];
+    pairs.iter().find_map(|(en, it)| numbered(fan, en).map(|n| format!("{it}{n}{pump}")))
+}
+
 impl Tr {
     pub fn hidden<'a>(&self, s: &'a str) -> &'a str {
         HIDDEN_KEYS.iter().position(|k| k.contains(&s)).map_or(s, |i| self.hidden[i])
@@ -366,10 +395,23 @@ impl Tr {
             "CPU (CPUTIN)" => Some("CPU (CPUTIN)"),
             "CPU Fan" => Some("Ventola CPU"),
             "Pump Fan" => Some("Ventola pompa"),
+            "CPU Optional Fan" => Some("Ventola CPU opzionale"),
+            "Chassis Fan" => Some("Ventola case"),
+            "Chipset Fan" => Some("Ventola chipset"),
+            "Extra Flow Fan" => Some("Ventola Extra Flow"),
+            "AIO Pump" => Some("Pompa AIO"),
+            "Water Pump" => Some("Pompa liquido"),
+            "CMOS Battery" => Some("Batteria CMOS"),
             _ => None,
         };
         if let Some(s) = static_it {
             return Cow::Borrowed(s);
+        }
+        // Motherboard (superio_boards.rs) temperatures and numbered fan headers
+        if _id.starts_with("mb.") {
+            if let Some(s) = mb_name_it(raw) {
+                return Cow::Owned(s);
+            }
         }
         // Dynamic numbered names
         if let Some(n) = raw.strip_prefix("CPU Thread #").and_then(|s| s.strip_suffix(" Load")) {
@@ -1455,6 +1497,29 @@ mod tests {
             assert!(matches!(it, Cow::Borrowed(_)), "rail should borrow {rail}");
             assert_eq!(it.as_ref(), rail);
         }
+        // Per-board motherboard labels (only for mb.* ids)
+        for (raw, expected_it) in [
+            ("Motherboard Temperature", "Temperatura scheda madre"),
+            ("CPU Core Temperature", "Temperatura core CPU"),
+            ("VRM Temperature", "Temperatura VRM"),
+            ("PCIe x16 Temperature", "Temperatura PCIe x16"),
+            ("System #2 Temperature", "Temperatura sistema #2"),
+            ("Thermistor Sensor #3 Temperature", "Temperatura termistore #3"),
+            ("System (SYSTIN) Temperature", "Temperatura sistema (SYSTIN)"),
+            ("CPU Temperature", "Temperatura CPU"),
+            ("Temperature #3", "Temperatura #3"),
+            ("Chassis Fan #2", "Ventola case #2"),
+            ("System Fan #4 / Pump", "Ventola sistema #4 / Pompa"),
+            ("CPU Optional Fan", "Ventola CPU opzionale"),
+            ("AIO Pump", "Pompa AIO"),
+            ("CMOS Battery", "Batteria CMOS"),
+            ("+3V Standby", "+3V Standby"),
+        ] {
+            assert_eq!(IT.sensor_name("mb.0.temp.n2", raw).as_ref(), expected_it, "IT {raw}");
+            assert_eq!(EN.sensor_name("mb.0.temp.n2", raw).as_ref(), raw);
+        }
+        assert_eq!(IT.sensor_name("gpu.0.x", "Motherboard Temperature").as_ref(), "Motherboard Temperature");
+        assert_eq!(IT.sensor_name("mb.0.fan.1", "Chassis Fan #x").as_ref(), "Chassis Fan #x");
         // Non-numeric tokens do not trigger dynamic rules
         assert_eq!(IT.sensor_name("x", "Fan foo").as_ref(), "Fan foo");
         assert_eq!(IT.sensor_name("x", "DIMM abc Temperature").as_ref(), "DIMM abc Temperature");
