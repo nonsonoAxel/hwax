@@ -149,6 +149,8 @@ pub const MAX_GROUP_ORDER: usize = 128;
 pub const MAX_ITEM_ORDER_GROUPS: usize = 128;
 pub const MAX_ITEM_ORDER_PER_GROUP: usize = 256;
 pub const DEFAULT_WIDGET_ALPHA: u8 = 235;
+/// Longest user rename used verbatim as a horizontal-widget tag.
+pub const MAX_WIDGET_TAG: usize = 6;
 pub const CHART_HISTORY_LEN: usize = 300;
 pub const MAX_CHART_SENSORS: usize = 4;
 
@@ -174,7 +176,8 @@ impl AlertThreshold {
 /// "alerts":{"<id>":{"warn":f64,"crit":f64} | threshold},"favorites":["<id>"],"hidden":["<id>"],
 /// "collapsed_groups":["<key>"],"group_order":["<key>"],"item_order":{"<gkey>":["<ikey>"]},
 /// "interval_ms":u64,"widget_sensors":["<id>"],"widget_pos":[x,y],
-/// "widget_alpha":u8,"widget_horizontal":bool,"show_sensor_ids":bool,"last_seen_version":"<ver>"|null}`).
+/// "widget_alpha":u8,"widget_horizontal":bool,"widget_labels":bool,"widget_click_through":bool,
+/// "main_pos":[x,y],"main_size":[w,h],"show_sensor_ids":bool,"last_seen_version":"<ver>"|null}`).
 pub struct Prefs {
     pub theme: ThemeChoice,
     pub close_to_tray: bool,
@@ -194,6 +197,13 @@ pub struct Prefs {
     pub widget_pos: Option<[i32; 2]>,
     pub widget_alpha: u8,
     pub widget_horizontal: bool,
+    /// Short tag (CPU/GPU/RAM… or a short rename) before each value in the horizontal widget.
+    pub widget_labels: bool,
+    /// Widget ignores the mouse (WS_EX_TRANSPARENT); turned off from Settings or the tray.
+    pub widget_click_through: bool,
+    /// Main window outer position (physical px) and inner size (logical px), restored on launch.
+    pub main_pos: Option<[i32; 2]>,
+    pub main_size: Option<[f64; 2]>,
     pub show_sensor_ids: bool,
     pub last_seen_version: Option<String>,
     pub loaded_from_disk: bool,
@@ -221,6 +231,10 @@ impl Default for Prefs {
             widget_pos: None,
             widget_alpha: DEFAULT_WIDGET_ALPHA,
             widget_horizontal: false,
+            widget_labels: true,
+            widget_click_through: false,
+            main_pos: None,
+            main_size: None,
             show_sensor_ids: false,
             last_seen_version: None,
             loaded_from_disk: false,
@@ -306,6 +320,10 @@ impl Prefs {
             "widget_sensors": self.widget_sensors, "widget_pos": self.widget_pos,
             "widget_alpha": self.widget_alpha.clamp(140, 255),
             "widget_horizontal": self.widget_horizontal,
+            "widget_labels": self.widget_labels,
+            "widget_click_through": self.widget_click_through,
+            "main_pos": self.main_pos,
+            "main_size": self.main_size.and_then(sanitize_main_size),
             "show_sensor_ids": self.show_sensor_ids,
             "last_seen_version": self.last_seen_version,
         }))
@@ -481,14 +499,23 @@ fn parse(bytes: &[u8]) -> Prefs {
         }
         out
     });
-    let widget_pos = v.get("widget_pos").and_then(serde_json::Value::as_array).and_then(|arr| {
-        if arr.len() != 2 {
-            return None;
-        }
-        let x = i32::try_from(arr[0].as_i64()?).ok()?;
-        let y = i32::try_from(arr[1].as_i64()?).ok()?;
-        Some([x, y])
-    });
+    let pos = |k| {
+        v.get(k).and_then(serde_json::Value::as_array).and_then(|arr| {
+            if arr.len() != 2 {
+                return None;
+            }
+            let x = i32::try_from(arr[0].as_i64()?).ok()?;
+            let y = i32::try_from(arr[1].as_i64()?).ok()?;
+            Some([x, y])
+        })
+    };
+    let widget_pos = pos("widget_pos");
+    let main_pos = pos("main_pos");
+    let main_size = v
+        .get("main_size")
+        .and_then(serde_json::Value::as_array)
+        .filter(|arr| arr.len() == 2)
+        .and_then(|arr| sanitize_main_size([arr[0].as_f64()?, arr[1].as_f64()?]));
     let widget_alpha = v
         .get("widget_alpha")
         .and_then(serde_json::Value::as_u64)
@@ -519,6 +546,10 @@ fn parse(bytes: &[u8]) -> Prefs {
         widget_pos,
         widget_alpha,
         widget_horizontal: flag("widget_horizontal", false),
+        widget_labels: flag("widget_labels", true),
+        widget_click_through: flag("widget_click_through", false),
+        main_pos,
+        main_size,
         show_sensor_ids: flag("show_sensor_ids", false),
         last_seen_version,
         loaded_from_disk: false,
@@ -542,6 +573,60 @@ pub fn clamp_widget_pos(pos: [i32; 2], size: [u32; 2], monitors: &[([i32; 2], [u
         }
     }
     best.map_or(pos, |(_, p)| p)
+}
+
+/// Rejects non-finite or absurd main-window sizes (logical px) read from or written to `ui.json`.
+pub fn sanitize_main_size(s: [f64; 2]) -> Option<[f64; 2]> {
+    s.iter().all(|v| v.is_finite() && (100.0..=16384.0).contains(v)).then_some(s)
+}
+
+/// Fits a `size` window at `pos` onto the nearest monitor: the position as in `clamp_widget_pos`, then the
+/// size shrinks so the window does not extend past that monitor (all physical px).
+pub fn fit_window(pos: [i32; 2], size: [u32; 2], monitors: &[([i32; 2], [u32; 2])]) -> ([i32; 2], [u32; 2]) {
+    let p = clamp_widget_pos(pos, size, monitors);
+    let inside = |&&([mx, my], [mw, mh]): &&([i32; 2], [u32; 2])| {
+        (i64::from(mx)..i64::from(mx) + i64::from(mw)).contains(&i64::from(p[0]))
+            && (i64::from(my)..i64::from(my) + i64::from(mh)).contains(&i64::from(p[1]))
+    };
+    let Some(&([mx, my], [mw, mh])) = monitors.iter().find(inside) else { return (p, size) };
+    let room_w = u32::try_from(i64::from(mx) + i64::from(mw) - i64::from(p[0])).unwrap_or(0);
+    let room_h = u32::try_from(i64::from(my) + i64::from(mh) - i64::from(p[1])).unwrap_or(0);
+    (p, [size[0].min(room_w), size[1].min(room_h)])
+}
+
+/// Compact tag shown before a value in the horizontal widget: the user's rename when it fits in
+/// `MAX_WIDGET_TAG` chars, otherwise derived from the sensor id (falling back to its category).
+pub fn widget_tag<'a>(id: &str, category: SensorCategory, custom: Option<&'a str>) -> &'a str {
+    if let Some(c) = custom.map(str::trim).filter(|c| !c.is_empty() && c.chars().count() <= MAX_WIDGET_TAG) {
+        return c;
+    }
+    let mut parts = id.split('.');
+    let head = parts.next().unwrap_or_default();
+    let metric = parts.nth(1).unwrap_or_default();
+    match head {
+        "cpu" => "CPU",
+        "gpu" if metric == "vram" || id.contains("mem") => "VRAM",
+        "gpu" => "GPU",
+        "ram" => "RAM",
+        "storage" if metric.starts_with("read") => "RD",
+        "storage" if metric.starts_with("write") => "WR",
+        "storage" => "DISK",
+        "net" if metric.starts_with("rx") => "RX",
+        "net" if metric.starts_with("tx") => "TX",
+        "net" => "NET",
+        "fan" => "FAN",
+        "battery" => "BAT",
+        "mb" => "MB",
+        _ => match category {
+            SensorCategory::Cpu => "CPU",
+            SensorCategory::Gpu => "GPU",
+            SensorCategory::Memory => "RAM",
+            SensorCategory::Storage => "DISK",
+            SensorCategory::Network => "NET",
+            SensorCategory::Motherboard => "MB",
+            SensorCategory::Battery => "BAT",
+        },
+    }
 }
 
 pub const ALERT_COOLDOWN: Duration = Duration::from_secs(300);
@@ -1310,6 +1395,86 @@ mod tests {
         assert_eq!(clamp_widget_pos([5000, -50], [240, 100], &mons), [3600, 0]);
         assert_eq!(clamp_widget_pos([-300, 1200], [240, 100], &mons), [0, 980]);
         assert_eq!(clamp_widget_pos([i32::MIN, i32::MIN], [240, 100], &mons), [0, 0]);
+    }
+
+    #[test]
+    fn widget_labels_click_through_and_main_geometry_prefs() {
+        let d = Prefs::default();
+        assert!(d.widget_labels && !d.widget_click_through && d.main_pos.is_none() && d.main_size.is_none());
+        let dir = std::env::temp_dir().join(format!("hwax-main-geom-{}", std::process::id()));
+        let p = Prefs {
+            path: Some(dir.join("ui.json")),
+            widget_labels: false,
+            widget_click_through: true,
+            main_pos: Some([-1900, 30]),
+            main_size: Some([1100.0, 720.5]),
+            ..Prefs::default()
+        };
+        p.save().unwrap();
+        let loaded = parse(&std::fs::read(dir.join("ui.json")).unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(!loaded.widget_labels && loaded.widget_click_through);
+        assert_eq!((loaded.main_pos, loaded.main_size), (Some([-1900, 30]), Some([1100.0, 720.5])));
+
+        let old = parse(br#"{"theme":"dark"}"#);
+        assert!(old.widget_labels && !old.widget_click_through && old.main_pos.is_none() && old.main_size.is_none());
+        for bad in [
+            &br#"{"main_pos":[1],"main_size":[800]}"#[..],
+            br#"{"main_pos":"x","main_size":{"w":1}}"#,
+            br#"{"main_pos":[1e20,0],"main_size":[50,600]}"#,
+            br#"{"main_size":[800,1e9],"widget_labels":"yes","widget_click_through":1}"#,
+        ] {
+            let b = parse(bad);
+            assert_eq!((b.main_pos, b.main_size), (None, None));
+            assert!(b.widget_labels && !b.widget_click_through);
+        }
+        assert_eq!(sanitize_main_size([f64::NAN, 600.0]), None);
+    }
+
+    #[test]
+    fn fit_window_clamps_position_and_size() {
+        let mons = [([0, 0], [1920, 1080]), ([1920, 0], [2560, 1440])];
+        // Fits: unchanged.
+        assert_eq!(fit_window([100, 50], [1000, 700], &mons), ([100, 50], [1000, 700]));
+        // Off-screen (monitor unplugged): pulled onto the nearest monitor.
+        assert_eq!(fit_window([6000, 200], [1000, 700], &mons), ([3480, 200], [1000, 700]));
+        assert_eq!(fit_window([-5000, -5000], [1000, 700], &mons), ([0, 0], [1000, 700]));
+        // Larger than the monitor: placed at its origin and shrunk to it.
+        assert_eq!(fit_window([10, 10], [2500, 1300], &mons), ([0, 0], [1920, 1080]));
+        // No monitors known: unchanged.
+        assert_eq!(fit_window([7, 8], [9, 10], &[]), ([7, 8], [9, 10]));
+    }
+
+    #[test]
+    fn widget_tag_derivation_and_rename() {
+        use SensorCategory as C;
+        let cases = [
+            ("cpu.0.temp.package", C::Cpu, "CPU"),
+            ("cpu.0.load.total", C::Cpu, "CPU"),
+            ("gpu.0.load.core", C::Gpu, "GPU"),
+            ("gpu.0.temp.hotspot", C::Gpu, "GPU"),
+            ("gpu.0.vram.used_mb", C::Gpu, "VRAM"),
+            ("gpu.1.temp.memory", C::Gpu, "VRAM"),
+            ("ram.0.load", C::Memory, "RAM"),
+            ("ram.dimm.0.temp", C::Memory, "RAM"),
+            ("storage.0.active", C::Storage, "DISK"),
+            ("storage.1.read_mbps", C::Storage, "RD"),
+            ("storage.1.write_mbps", C::Storage, "WR"),
+            ("net.0.rx_kbps", C::Network, "RX"),
+            ("net.0.tx_gb", C::Network, "TX"),
+            ("fan.2.rpm", C::Motherboard, "FAN"),
+            ("battery.0.charge", C::Battery, "BAT"),
+            ("mb.0.vcore", C::Motherboard, "MB"),
+            ("total.power", C::Cpu, "CPU"),
+            ("x", C::Network, "NET"),
+        ];
+        for (id, cat, want) in cases {
+            assert_eq!(widget_tag(id, cat, None), want, "{id}");
+        }
+        assert_eq!(widget_tag("cpu.0.load.total", C::Cpu, Some(" Cores ")), "Cores");
+        assert_eq!(widget_tag("cpu.0.load.total", C::Cpu, Some("Kühler")), "Kühler");
+        assert_eq!(widget_tag("cpu.0.load.total", C::Cpu, Some("My CPU load")), "CPU");
+        assert_eq!(widget_tag("gpu.0.load.core", C::Gpu, Some("   ")), "GPU");
     }
 
     fn mk_desc(id: &str, category: SensorCategory, unit: SensorUnit, max_expected: f64) -> SensorDescriptor {
