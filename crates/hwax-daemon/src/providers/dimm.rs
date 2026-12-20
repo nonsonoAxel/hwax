@@ -1,7 +1,9 @@
-//! DDR5 module temperatures from the SPD5118 hub's thermal sensor, over the chipset SMBus: AMD FCH (PawnIO
-//! SmbusPIIX4) or Intel PCH (PawnIO SmbusI801), picked by CPU vendor.
-//! Read-only by construction: the only transfer issued is SMBus "read byte data" of hub registers MR0..MR127 at
-//! 0x50..=0x57 (register addresses < 0x80 never touch the SPD EEPROM). PIIX4: on the port the BIOS left selected;
+//! DIMM temperatures over the chipset SMBus: AMD FCH (PawnIO SmbusPIIX4) or Intel PCH (PawnIO SmbusI801), picked by
+//! CPU vendor. DDR5: the SPD5118 hub's thermal sensor. DDR4: the JEDEC TSE2004av / jc42 TSOD (scanned only when no
+//! DDR5 hub answered).
+//! Read-only by construction: the only transfers issued are SMBus "read byte data" of hub registers MR0..MR127 at
+//! 0x50..=0x57 (register addresses < 0x80 never touch the SPD EEPROM) and "read word data" of TSOD registers 0..=7
+//! (capability, config, temperature, IDs) at 0x18..=0x1F. PIIX4: on the port the BIOS left selected;
 //! ports, pages and clock are never changed. i801 has no port mux (DIMMs sit on the host bus) and a fixed clock.
 //! Every access holds the SMBus mutex shared with other monitoring tools.
 use super::desc;
@@ -17,18 +19,46 @@ pub const NAME: &str = "dimm";
 
 const READ: u64 = 1;
 const BYTE_DATA: u64 = 2;
+const WORD_DATA: u64 = 3;
 const HUBS: std::ops::RangeInclusive<u8> = 0x50..=0x57;
 const MR_TYPE_MSB: u8 = 0x00;
 const MR_TYPE_LSB: u8 = 0x01;
 const MR_TS_CONFIG: u8 = 0x1A;
 const MR_TS_LOW: u8 = 0x31;
 const MR_TS_HIGH: u8 = 0x32;
+const TSODS: std::ops::RangeInclusive<u8> = 0x18..=0x1F;
+const JC42_CAP: u8 = 0x00;
+const JC42_CONFIG: u8 = 0x01;
+const JC42_TEMP: u8 = 0x05;
+const JC42_MANID: u8 = 0x06;
+const JC42_DEVID: u8 = 0x07;
+/// JEDEC manufacturer IDs of jc42 temperature sensors (Linux jc42 driver): Atmel, Maxim, Microchip, IDT/Renesas, ST,
+/// Analog Devices, NXP, ON/CAT, Giantec.
+const JC42_MANIDS: [u16; 10] = [0x001F, 0x004D, 0x0054, 0x00B3, 0x104A, 0x11D4, 0x1131, 0x1B09, 0x1C68, 0x132D];
 
 /// SPD5118 temperature: 11-bit two's complement in bits 12..2, 0.25 °C per step.
 fn decode(low: u8, high: u8) -> f64 {
     let v = (u16::from_le_bytes([low, high]) >> 2) & 0x7FF;
     let v = if v & 0x400 != 0 { i32::from(v) - 0x800 } else { i32::from(v) };
     f64::from(v) * 0.25
+}
+
+/// jc42 temperature register: 13-bit two's complement in bits 12..0, 0.0625 °C per step (flags in 15..13).
+fn decode_jc42(reg: u16) -> f64 {
+    let v = i32::from(reg & 0x1FFF);
+    f64::from(if v & 0x1000 != 0 { v - 0x2000 } else { v }) * 0.0625
+}
+
+/// Linux jc42 detect: known manufacturer, plausible capability (upper byte 0) and config (bits 15:11 clear) words,
+/// and a device id that is not an empty/floating bus.
+fn jc42_valid(cap: u16, config: u16, manid: u16, devid: u16) -> bool {
+    cap & 0xFF00 == 0 && config & 0xF800 == 0 && JC42_MANIDS.contains(&manid) && devid != 0 && devid != 0xFFFF
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    Ddr5,
+    Ddr4,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -58,6 +88,15 @@ impl Smbus {
         Ok(Smbus(Lib::load()?.open_module(c.module())?, c))
     }
 
+    /// SMBus read word data returns the first wire byte in the low half; jc42 sends the MSB first, so swap
+    /// (Linux `i2c_smbus_read_word_swapped`).
+    fn read_word_be(&self, addr: u8, reg: u8) -> Option<u16> {
+        debug_assert!(TSODS.contains(&addr) && reg <= JC42_DEVID);
+        let mut out = [0u64];
+        (self.0.exec(b"ioctl_smbus_xfer\0", &[u64::from(addr), READ, u64::from(reg), WORD_DATA], &mut out)? >= 1)
+            .then(|| (out[0] as u16).swap_bytes())
+    }
+
     fn read(&self, addr: u8, reg: u8) -> Option<u8> {
         debug_assert!(HUBS.contains(&addr) && reg < 0x80);
         let mut out = [0u64];
@@ -79,15 +118,30 @@ impl Smbus {
         }
     }
 
-    fn temp(&self, addr: u8) -> Option<f64> {
-        Some(decode(self.read(addr, MR_TS_LOW)?, self.read(addr, MR_TS_HIGH)?)).filter(|t| (-20.0..=120.0).contains(t))
+    fn temp(&self, addr: u8, kind: Kind) -> Option<f64> {
+        let t = match kind {
+            Kind::Ddr5 => decode(self.read(addr, MR_TS_LOW)?, self.read(addr, MR_TS_HIGH)?),
+            Kind::Ddr4 => decode_jc42(self.read_word_be(addr, JC42_TEMP)?),
+        };
+        (-20.0..=120.0).contains(&t).then_some(t)
+    }
+
+    /// A jc42-compliant DDR4 TSOD answers at `addr`. An empty address NAKs on the first read.
+    fn is_tsod(&self, addr: u8) -> bool {
+        let Some(manid) = self.read_word_be(addr, JC42_MANID) else { return false };
+        let (Some(devid), Some(cap), Some(config)) =
+            (self.read_word_be(addr, JC42_DEVID), self.read_word_be(addr, JC42_CAP), self.read_word_be(addr, JC42_CONFIG))
+        else {
+            return false;
+        };
+        jc42_valid(cap, config, manid, devid)
     }
 }
 
 #[derive(Default)]
 pub struct Dimm {
     io: Option<(Smbus, IsaLock)>,
-    hubs: Vec<(SensorId, u8)>,
+    hubs: Vec<(SensorId, u8, Kind)>,
 }
 
 impl HardwareProvider for Dimm {
@@ -109,16 +163,26 @@ impl HardwareProvider for Dimm {
                 // Short-circuit: an empty slot NAKs once instead of once per register.
                 let spd5118 = bus.read(addr, MR_TYPE_MSB) == Some(0x51) && bus.read(addr, MR_TYPE_LSB) == Some(0x18);
                 let ts_on = spd5118 && bus.read(addr, MR_TS_CONFIG).is_some_and(|c| c & 1 == 0);
-                if ts_on && bus.temp(addr).is_some() {
+                if ts_on && bus.temp(addr, Kind::Ddr5).is_some() {
                     let id = format!("ram.dimm.{}.temp", addr - 0x50);
                     let name = format!("DIMM {} Temperature", addr - 0x50 + 1);
                     out.push(desc(id.clone(), &dev, &name, Cat, U::Celsius, 20.0, 95.0));
-                    self.hubs.push((id, addr));
+                    self.hubs.push((id, addr, Kind::Ddr5));
+                }
+            }
+            if out.is_empty() {
+                for addr in TSODS {
+                    if bus.is_tsod(addr) && bus.temp(addr, Kind::Ddr4).is_some() {
+                        let id = format!("ram.dimm.{}.temp", addr - 0x18);
+                        let name = format!("DIMM {} Temperature", addr - 0x18 + 1);
+                        out.push(desc(id.clone(), &dev, &name, Cat, U::Celsius, 20.0, 95.0));
+                        self.hubs.push((id, addr, Kind::Ddr4));
+                    }
                 }
             }
         }
         if out.is_empty() {
-            bail!("no DDR5 module with a temperature sensor");
+            bail!("no DDR5/DDR4 module with a temperature sensor");
         }
         self.io = Some((bus, lock));
         Ok(out)
@@ -127,23 +191,23 @@ impl HardwareProvider for Dimm {
     fn poll(&mut self, requested: &[SensorId]) -> Readings {
         let mut out = Readings::default();
         let Some((bus, lock)) = &self.io else { return out };
-        let want: Vec<_> = self.hubs.iter().filter(|(id, _)| requested.contains(id)).collect();
+        let want: Vec<_> = self.hubs.iter().filter(|(id, ..)| requested.contains(id)).collect();
         if want.is_empty() {
             return out;
         }
         let Some(_g) = lock.hold() else { return out };
-        // Another tool may have switched the SMBus mux since probe: never read 0x50..=0x57 on another port.
+        // Another tool may have switched the SMBus mux since probe: never read DIMM addresses on another port.
         if !bus.on_dimm_bus() {
             return out;
         }
-        out.extend(want.into_iter().filter_map(|(id, a)| bus.temp(*a).map(|t| (id.clone(), t))));
+        out.extend(want.into_iter().filter_map(|(id, a, k)| bus.temp(*a, *k).map(|t| (id.clone(), t))));
         out
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::decode;
+    use super::{decode, decode_jc42, jc42_valid};
 
     #[test]
     fn spd5118_temperature() {
@@ -152,6 +216,29 @@ mod tests {
         assert_eq!(decode(0xFC, 0x1F), -0.25);
         assert_eq!(decode(0xF0, 0x1F), -1.0);
         assert_eq!(decode(0x00, 0x00), 0.0);
+    }
+
+    #[test]
+    fn jc42_temperature() {
+        assert_eq!(decode_jc42(0x0190), 25.0);
+        assert_eq!(decode_jc42(0x0191), 25.0625);
+        // Flag bits 15..13 are ignored.
+        assert_eq!(decode_jc42(0xE190), 25.0);
+        assert_eq!(decode_jc42(0x1FFF), -0.0625);
+        assert_eq!(decode_jc42(0x1E70), -25.0);
+        assert_eq!(decode_jc42(0x0000), 0.0);
+        assert_eq!(decode_jc42(0x0640), 100.0);
+    }
+
+    #[test]
+    fn jc42_identification() {
+        // IDT/Renesas TSE2004 style: cap 0x00B7, config 0, manid 0x00B3, devid 0x2221.
+        assert!(jc42_valid(0x00B7, 0x0000, 0x00B3, 0x2221));
+        assert!(!jc42_valid(0x00B7, 0x0000, 0x1234, 0x2221));
+        assert!(!jc42_valid(0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF));
+        assert!(!jc42_valid(0x01B7, 0x0000, 0x00B3, 0x2221));
+        assert!(!jc42_valid(0x00B7, 0x0800, 0x00B3, 0x2221));
+        assert!(!jc42_valid(0x00B7, 0x0000, 0x00B3, 0x0000));
     }
 }
 
@@ -169,6 +256,17 @@ mod hw {
         let _g = lock.hold().expect("lock");
         if bus.1 == Controller::Piix4 {
             println!("port {:?}", bus.port());
+        }
+        for a in TSODS {
+            let w = |m| bus.read_word_be(a, m);
+            println!(
+                "{a:#x} cap {:?} cfg {:?} temp {:?} man {:?} dev {:?}",
+                w(JC42_CAP),
+                w(JC42_CONFIG),
+                w(JC42_TEMP),
+                w(JC42_MANID),
+                w(JC42_DEVID)
+            );
         }
         for a in HUBS {
             let r = |m| bus.read(a, m);
