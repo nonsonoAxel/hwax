@@ -1243,6 +1243,153 @@ pub static BOARDS: &[Board] = &[
         ],
         fans: Some(&[(0, "CPU Fan"), (1, "Chassis Fan #1"), (2, "Chassis Fan #2"), (3, "Chassis Fan #3"), (5, "AIO Pump")]),
     }),
+    // ASRock, Nuvoton NCT6796D / NCT6796D-R. LHM's A320M / B350 / B450 / X399 boards use the NCT6779D (unsupported).
+    nb(Vendor::Asrock, &["B550M Pro4"], Labels {
+        volts: &[
+            vd(0, "Vcore", 10.0, 10.0),
+            vd(1, "+5V", 2.0, 1.0),
+            vd(2, "AVCC", 10.0, 10.0),
+            vd(3, "+3.3V", 10.0, 10.0),
+            vd(4, "+12V", 56.0, 10.0),
+            v(5, "SoC"),
+            v(6, "DIMM"),
+            vd(7, "+3V Standby", 10.0, 10.0),
+            vd(8, "CMOS Battery", 34.0, 34.0),
+            vd(11, "VPPM", 3.0, 1.0),
+            vd(14, "+1.8V", 1.0, 1.0),
+        ],
+        temps: &[(2, "Motherboard"), (8, "CPU")],
+        fans: Some(&[(0, "Chassis #3"), (1, "CPU1"), (2, "CPU Pump"), (3, "Chassis #1"), (4, "Chassis #2"), (6, "Chassis #4")]),
+    }),
+    nb(Vendor::Asrock, &["X570 Taichi"], Labels {
+        volts: &[
+            vd(0, "Vcore", 10.0, 10.0),
+            vd(2, "AVCC", 34.0, 34.0),
+            vd(3, "+3.3V", 34.0, 34.0),
+            vd(7, "+3V Standby", 34.0, 34.0),
+            vd(8, "CMOS Battery", 34.0, 34.0),
+            v(9, "CPU Termination"),
+        ],
+        temps: &[(2, "Motherboard"), (8, "CPU"), (9, "Southbridge")],
+        fans: Some(&[
+            (0, "Chassis #3"),
+            (1, "CPU #1"),
+            (2, "CPU #2"),
+            (3, "Chassis #1"),
+            (4, "Chassis #2"),
+            (5, "Southbridge Fan"),
+            (6, "Chassis #4"),
+        ]),
+    }),
+    nb(Vendor::Asrock, &["X570 Phantom Gaming 4"], Labels {
+        volts: &[
+            vd(0, "Vcore", 1.0, 1.0),
+            vd(1, "+5V", 2.0, 1.0),
+            vd(2, "AVCC", 1.0, 1.0),
+            vd(3, "+3.3V", 1.0, 1.0),
+            vd(4, "+12V", 56.0, 10.0),
+            v(5, "CPU SoC"),
+            v(6, "DIMM"),
+            vd(7, "+3V Standby", 1.0, 1.0),
+            vd(8, "CMOS Battery", 1.0, 1.0),
+            v(9, "DIMM Termination"),
+            vd(11, "VPPM", 3.0, 1.0),
+            v(12, "PREM CPU SoC"),
+            v(13, "DIMM Write"),
+            vd(14, "+1.8V", 1.0, 1.0),
+        ],
+        temps: &[(8, "CPU"), (9, "Chipset"), (2, "Motherboard")],
+        fans: Some(&[
+            (0, "Chassis Fan #3"),
+            (1, "CPU Fan #1"),
+            (2, "CPU Fan #2"),
+            (3, "Chassis Fan #1"),
+            (4, "Chassis Fan #2"),
+            (5, "Chipset Fan"),
+        ]),
+    }),
+    // MSI, Nuvoton NCT6795D / NCT6797D.
+    nb(Vendor::Msi, &["B360M PRO-VDH (MS-7B24)"], Labels {
+        volts: &[
+            v(0, "Vcore"),
+            vd(1, "+5V", 4.0, 1.0),
+            vd(2, "AVCC", 34.0, 34.0),
+            vd(3, "+3.3V", 34.0, 34.0),
+            vd(4, "+12V", 11.0, 1.0),
+            v(6, "CPU I/O"),
+            vd(7, "+3V Standby", 34.0, 34.0),
+            v(9, "CPU Termination"),
+            v(10, "CPU System Agent"),
+            v(12, "Northbridge/SoC"),
+            vd(13, "DIMM", 1.0, 1.0),
+        ],
+        temps: &[(0, "CPU"), (1, "Auxiliary"), (2, "Motherboard"), (5, "Temperature #1")],
+        fans: Some(&[(1, "CPU Fan"), (2, "System Fan #1"), (3, "System Fan #2")]),
+    }),
+    nb(Vendor::Msi, &["Z270 PC MATE", "Z270 PC MATE (MS-7A72)"], Labels {
+        volts: &[
+            v(0, "Vcore"),
+            vd(1, "+5V", 4.0, 1.0),
+            vd(2, "AVCC", 34.0, 34.0),
+            vd(3, "+3.3V", 34.0, 34.0),
+            vd(4, "+12V", 11.0, 1.0),
+            v(6, "CPU I/O"),
+            vd(7, "+3V Standby", 34.0, 34.0),
+            v(9, "CPU Termination"),
+            v(10, "CPU System Agent"),
+            v(12, "PCH"),
+            vd(13, "DIMM", 1.0, 1.0),
+        ],
+        temps: &[(0, "CPU"), (1, "Auxiliary"), (2, "Motherboard")],
+        fans: Some(&[(0, "Pump Fan"), (1, "CPU Fan"), (2, "System Fan #1"), (3, "System Fan #2"), (4, "System Fan #3"), (5, "System Fan #4")]),
+    }),
+    // LHM also names temperatures 24 / 25; those sources (32, 33) cannot be reported by the 5-bit source register.
+    nb(Vendor::Msi, &["MEG X570 UNIFY", "MEG X570 UNIFY (MS-7C35)", "MEG X570 ACE", "MEG X570 ACE (MS-7C35)"], Labels {
+        volts: &[
+            v(0, "Vcore"),
+            vd(1, "+5V", 12.0, 3.0),
+            vd(2, "AVCC", 34.0, 34.0),
+            vd(3, "+3.3V", 34.0, 34.0),
+            vd(4, "+12V", 220.0, 20.0),
+            vd(7, "+3.3V Standby", 34.0, 34.0),
+            vd(8, "CMOS Battery", 34.0, 34.0),
+            v(9, "CPU 1.8V"),
+            v(10, "CPU VDDP"),
+            v(12, "CPU NB/SoC"),
+            vd(13, "DIMM", 1.0, 1.0),
+            vd(14, "+5V Standby", 768.0, 330.0),
+        ],
+        temps: &[(1, "CPU Socket"), (2, "System"), (3, "VRM MOS"), (5, "Chipset"), (23, "CPU")],
+        fans: Some(&[
+            (0, "Pump Fan"),
+            (1, "CPU Fan"),
+            (2, "System Fan #1"),
+            (3, "System Fan #2"),
+            (4, "System Fan #3"),
+            (5, "System Fan #4"),
+            (6, "Chipset Fan"),
+        ]),
+    }),
+    nb(Vendor::Msi, &["MPG Z390 GAMING EDGE AC (MS-7B17)"], Labels {
+        volts: &[
+            v(0, "Vcore"),
+            vd(1, "+5V", 4.0, 1.0),
+            vd(2, "AVCC", 34.0, 34.0),
+            vd(3, "+3.3V", 34.0, 34.0),
+            vd(8, "CMOS Battery", 34.0, 34.0),
+            v(9, "CPU Termination"),
+        ],
+        temps: &[(2, "System"), (1, "MOS"), (0, "CPU Core"), (3, "M.2"), (4, "PCI-E"), (5, "CPU Socket")],
+        fans: Some(&[
+            (0, "Pump Fan"),
+            (1, "CPU Fan"),
+            (5, "System Fan #1"),
+            (2, "System Fan #2"),
+            (4, "System Fan #3"),
+            (3, "System Fan #4"),
+            (6, "System Fan #5"),
+        ]),
+    }),
     // Gigabyte, ITE IT8628E / IT8686E / IT8688E / IT8689E (main chip).
     ite(Vendor::Gigabyte, &["Z170N-WIFI-CF"], Family::IteMain, Labels {
         volts: &[
@@ -1605,6 +1752,30 @@ mod tests {
         assert_eq!(temp_index(SRC + 28, |s| [16, 2, 1, 28].iter().position(|&x| x == s)), Some(3));
         assert_eq!(temp_index(SRC + 28, |s| [16, 2, 1].iter().position(|&x| x == s)), None);
         assert_eq!(temp_index(5, |_| None), Some(5));
+    }
+
+    #[test]
+    fn asrock_and_msi_era_boards() {
+        let nct = |vendor, product| find(vendor, product, Family::Nuvoton(Some(0)));
+        let a = nct(Vendor::Asrock, "X570 Taichi").unwrap();
+        assert_eq!(a.temps, &[(2, "Motherboard"), (8, "CPU"), (9, "Southbridge")]);
+        assert_eq!(a.fans.unwrap()[5], (5, "Southbridge Fan"));
+        let p = nct(Vendor::Asrock, "B550M Pro4").unwrap();
+        assert!((p.volts[4].mult() - 6.6).abs() < 1e-12);
+        assert_eq!(nct(Vendor::Asrock, "X570 Phantom Gaming 4").unwrap().volts[9].name, "DIMM Termination");
+        let m = nct(Vendor::Msi, "MEG X570 ACE (MS-7C35)").unwrap();
+        assert_eq!(m.volts[4].name, "+12V");
+        assert!((m.volts[4].mult() - 12.0).abs() < 1e-12);
+        assert_eq!(nct(Vendor::Msi, "MPG Z390 GAMING EDGE AC (MS-7B17)").unwrap().fans.unwrap()[2], (5, "System Fan #1"));
+        assert_eq!(nct(Vendor::Msi, "Z270 PC MATE").unwrap().volts[9].name, "PCH");
+        assert_eq!(nct(Vendor::Msi, "B360M PRO-VDH (MS-7B24)").unwrap().temps.len(), 4);
+        // Unsupported chip, no LHM configuration, or unknown: generic.
+        assert!(nct(Vendor::Asrock, "B450 Pro4").is_none());
+        assert!(nct(Vendor::Asrock, "B550M Pro4 R2.0").is_none());
+        assert!(nct(Vendor::Asrock, "X570 Pro4").is_none());
+        assert!(nct(Vendor::Msi, "B350 GAMING PLUS (MS-7A34)").is_none());
+        assert!(nct(Vendor::Msi, "MPG B550 GAMING PLUS (MS-7C56)").is_none());
+        assert!(nct(Vendor::Asrock, "MEG X570 ACE (MS-7C35)").is_none());
     }
 
     #[test]
