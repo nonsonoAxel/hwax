@@ -175,6 +175,8 @@ struct App {
     hw_refresh: model::Debounce,
     version: Option<String>,
     kernel: Option<KernelStatus>,
+    /// Daemon hardware probe report, shown only in the copied diagnostics.
+    probe_report: Vec<String>,
     last_error: Option<String>,
     logged_error: Option<String>,
     list_ok: bool,
@@ -270,6 +272,7 @@ impl App {
             hw_refresh: model::Debounce::default(),
             version: None,
             kernel: None,
+            probe_report: Vec::new(),
             last_error: None,
             logged_error: None,
             list_ok: false,
@@ -720,6 +723,7 @@ impl App {
                     self.sent = None;
                     self.sent_interval_ms = None;
                     self.pending_settings = false;
+                    self.probe_report.clear();
                 }
                 NetEvent::Msg(m) => self.on_message(m),
             }
@@ -818,6 +822,7 @@ impl App {
                     }
                 }
             }
+            ServerMessage::Diagnostics { lines } => self.probe_report = lines,
             ServerMessage::Settings(s) => {
                 self.daemon = Some(s);
                 self.pending_settings = false;
@@ -1763,7 +1768,7 @@ impl App {
         };
         let rows: Vec<_> =
             self.sensors.iter().filter(|s| !model::is_virtual_sensor(&s.d.id)).map(|s| (&s.d, s.stats.cur)).collect();
-        let text = diag::diagnostics_text(&diag::windows_version(), &conn, self.version.as_deref(), self.kernel.as_ref(), &rows);
+        let text = diag::diagnostics_text(&diag::windows_version(), &conn, self.version.as_deref(), self.kernel.as_ref(), &self.probe_report, &rows);
         ctx.copy_text(text);
         let shown = Duration::from_secs(4);
         self.diag_copied_until = Some(Instant::now() + shown);

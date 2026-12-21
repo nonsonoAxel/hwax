@@ -103,12 +103,15 @@ pub const REFRESH_COOLDOWN: Duration = Duration::from_secs(3);
 struct Client {
     tx: mpsc::Sender<ServerMessage>,
     ui: bool,
+    /// UI that understands `diagnostics` (see `DIAGNOSTICS_QUERY`).
+    diagnostics: bool,
 }
 
 struct Catalog {
     descriptors: Vec<SensorDescriptor>,
     known: HashSet<SensorId>,
     kernel_status: KernelStatus,
+    diagnostics: Vec<String>,
 }
 
 struct HubState {
@@ -149,7 +152,7 @@ impl Hub {
             }),
             wake: Condvar::new(),
             next_id: AtomicU64::new(1),
-            catalog: RwLock::new(Catalog { descriptors, known, kernel_status }),
+            catalog: RwLock::new(Catalog { descriptors, known, kernel_status, diagnostics: Vec::new() }),
         }
     }
 
@@ -161,10 +164,10 @@ impl Hub {
         self.catalog.read().unwrap_or_else(|e| e.into_inner())
     }
 
-    pub fn register(&self, ui: bool) -> (ClientId, mpsc::Sender<ServerMessage>, mpsc::Receiver<ServerMessage>) {
+    pub fn register(&self, ui: bool, diagnostics: bool) -> (ClientId, mpsc::Sender<ServerMessage>, mpsc::Receiver<ServerMessage>) {
         let (tx, rx) = mpsc::channel(OUT_QUEUE);
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        self.lock().sinks.insert(id, Client { tx: tx.clone(), ui });
+        self.lock().sinks.insert(id, Client { tx: tx.clone(), ui, diagnostics });
         (id, tx, rx)
     }
 
@@ -241,15 +244,27 @@ impl Hub {
         ServerMessage::SensorsListResult { sensors: self.catalog().descriptors.clone() }
     }
 
-    /// New sensor set after a provider change: replace and push status + list to every client.
-    fn set_catalog(&self, descriptors: Vec<SensorDescriptor>, kernel_status: KernelStatus) {
+    /// Probe report of the current sensor set.
+    pub fn set_diagnostics(&self, lines: Vec<String>) {
+        self.catalog.write().unwrap_or_else(|e| e.into_inner()).diagnostics = lines;
+    }
+
+    pub fn diagnostics_message(&self) -> ServerMessage {
+        ServerMessage::Diagnostics { lines: self.catalog().diagnostics.clone() }
+    }
+
+    /// New sensor set after a provider change: replace and push status + list to every client, the report to the UI.
+    fn set_catalog(&self, descriptors: Vec<SensorDescriptor>, kernel_status: KernelStatus, diagnostics: Vec<String>) {
         let known = descriptors.iter().map(|d| d.id.clone()).collect();
-        *self.catalog.write().unwrap_or_else(|e| e.into_inner()) = Catalog { descriptors, known, kernel_status };
-        let (status, list) = (self.status_message(), self.sensors_list());
+        *self.catalog.write().unwrap_or_else(|e| e.into_inner()) = Catalog { descriptors, known, kernel_status, diagnostics };
+        let (status, list, report) = (self.status_message(), self.sensors_list(), self.diagnostics_message());
         let st = self.lock();
         for c in st.sinks.values() {
             let _ = c.tx.try_send(status.clone());
             let _ = c.tx.try_send(list.clone());
+            if c.diagnostics {
+                let _ = c.tx.try_send(report.clone());
+            }
         }
     }
 
@@ -292,13 +307,14 @@ fn apply_pawnio(hub: &Hub, registry: &mut Registry, enable: bool) {
     }
     let kernel = providers::kernel_status();
     info!(?kernel, sensors = registry.descriptors().len(), "PawnIO {}", if enable { "enabled" } else { "disabled" });
-    hub.set_catalog(registry.descriptors().to_vec(), kernel);
+    hub.set_catalog(registry.descriptors().to_vec(), kernel, providers::report::lines(enable));
 }
 
 /// Runs on the poller thread.
 fn refresh_hardware(hub: &Hub, registry: &mut Registry, pawnio_enabled: bool) {
     // Release old provider handles (PDH/disk/NVAPI/PawnIO/ADLX/IGCL) before re-probing.
     *registry = Registry::probe_all(Vec::new());
+    providers::report::clear();
     *registry = Registry::probe_all(providers::all(pawnio_enabled));
     if !pawnio_enabled {
         providers::pawnio_disabled();
@@ -310,7 +326,7 @@ fn refresh_hardware(hub: &Hub, registry: &mut Registry, pawnio_enabled: bool) {
         st.subs.retain_known(&known);
     }
     info!(?kernel, sensors = registry.descriptors().len(), "hardware refreshed");
-    hub.set_catalog(registry.descriptors().to_vec(), kernel);
+    hub.set_catalog(registry.descriptors().to_vec(), kernel, providers::report::lines(pawnio_enabled));
 }
 
 fn now_ms() -> u64 {
@@ -442,6 +458,20 @@ mod tests {
         assert!(m.next_deadline().is_none());
         reg.poll(&m.take_due(t0 + Duration::from_secs(60)).1);
         assert_eq!((pa.get(), pb.get()), (1, 0));
+    }
+
+    #[test]
+    fn report_reaches_only_clients_that_understand_it() {
+        let hub = Hub::new(Vec::new(), KernelStatus::Active { driver: "pawnio".into() }, DaemonSettings::default());
+        let mut plugin = hub.register(false, false).2;
+        let mut old_ui = hub.register(true, false).2;
+        let mut ui = hub.register(true, true).2;
+        hub.set_catalog(Vec::new(), KernelStatus::Active { driver: "pawnio".into() }, vec!["CPU: x".into()]);
+        let drain = |rx: &mut mpsc::Receiver<ServerMessage>| std::iter::from_fn(|| rx.try_recv().ok()).collect::<Vec<_>>();
+        let report = ServerMessage::Diagnostics { lines: vec!["CPU: x".into()] };
+        assert_eq!(drain(&mut plugin).len(), 2);
+        assert!(!drain(&mut old_ui).contains(&report));
+        assert_eq!(drain(&mut ui).last(), Some(&report));
     }
 
     #[test]

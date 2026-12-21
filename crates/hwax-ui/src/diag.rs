@@ -114,13 +114,15 @@ pub fn windows_version() -> String {
     s
 }
 
-/// Plain-text report with the same sensor table as `hwax-daemon --dump`, built from what the UI already received.
+/// Plain-text report with the daemon's probe report and the sensor table of `hwax-daemon --dump` (columns sized to
+/// their content), built from what the UI already received.
 /// Sensors without a value render as `-`. Contains no user name, host name, path or serial number.
 pub fn diagnostics_text(
     windows: &str,
     connection: &str,
     daemon_version: Option<&str>,
     kernel: Option<&hwax_protocol::KernelStatus>,
+    probe: &[String],
     rows: &[(&hwax_protocol::SensorDescriptor, Option<f64>)],
 ) -> String {
     let mut s = format!("HWAX {} diagnostics\nWindows {windows}\n", env!("CARGO_PKG_VERSION"));
@@ -129,9 +131,15 @@ pub fn diagnostics_text(
         Some(k) => s.push_str(&format!("{k:?}\n")),
         None => s.push_str("kernel status unknown\n"),
     }
+    for line in probe {
+        s.push_str(line);
+        s.push('\n');
+    }
+    let width = |f: fn(&hwax_protocol::SensorDescriptor) -> &str| rows.iter().map(|(d, _)| f(d).chars().count()).max().unwrap_or(0);
+    let (id, device, name) = (width(|d| &d.id), width(|d| &d.device), width(|d| &d.name));
     for (d, v) in rows {
         let val = v.map_or_else(|| "-".into(), |x| format!("{x:.3} {:?}", d.unit));
-        s.push_str(&format!("{:<26} {:<34} {:<30} {val}\n", d.id, d.device, d.name));
+        s.push_str(&format!("{:<id$} {:<device$} {:<name$} {val}\n", d.id, d.device, d.name));
     }
     s
 }
@@ -162,16 +170,29 @@ mod tests {
     fn report_matches_dump_format_and_marks_missing_values() {
         let (a, b) = (d("cpu.0.temp", "CPU Temp", SensorUnit::Celsius), d("cpu.0.power", "CPU Power", SensorUnit::Watt));
         let k = KernelStatus::Active { driver: "pawnio".into() };
-        let t = diagnostics_text("10.0.26100.1 24H2", "connected", Some("0.7.0"), Some(&k), &[(&a, Some(45.0)), (&b, None)]);
+        let t = diagnostics_text("10.0.26100.1 24H2", "connected", Some("0.7.0"), Some(&k), &[], &[(&a, Some(45.0)), (&b, None)]);
         let lines: Vec<&str> = t.lines().collect();
         assert_eq!(lines[0], format!("HWAX {} diagnostics", env!("CARGO_PKG_VERSION")));
         assert_eq!(lines[1], "Windows 10.0.26100.1 24H2");
         assert_eq!(lines[2], "Service: connected, version 0.7.0");
         assert_eq!(lines[3], r#"Active { driver: "pawnio" }"#);
-        assert_eq!(lines[4], format!("{:<26} {:<34} {:<30} 45.000 Celsius", "cpu.0.temp", "Dev", "CPU Temp"));
-        assert_eq!(lines[5], format!("{:<26} {:<34} {:<30} -", "cpu.0.power", "Dev", "CPU Power"));
+        assert_eq!(lines[4], "cpu.0.temp  Dev CPU Temp  45.000 Celsius");
+        assert_eq!(lines[5], "cpu.0.power Dev CPU Power -");
         assert_eq!(lines.len(), 6);
-        let none = diagnostics_text("unknown", "not connected", None, None, &[]);
+        let none = diagnostics_text("unknown", "not connected", None, None, &[], &[]);
         assert!(none.contains("version -") && none.contains("kernel status unknown"));
+    }
+
+    #[test]
+    fn probe_report_precedes_a_table_aligned_to_long_names() {
+        let a = d("cpu.0.temp", "CPU Temp", SensorUnit::Celsius);
+        let mut b = d("cpu.0.clock.effective", "CPU Active Clock", SensorUnit::Mhz);
+        b.device = "AMD Ryzen 7 9800X3D 8-Core Processor".into();
+        let probe = ["CPU: AuthenticAMD".to_string()];
+        let t = diagnostics_text("unknown", "connected", None, None, &probe, &[(&a, Some(45.0)), (&b, Some(5.0))]);
+        let lines: Vec<&str> = t.lines().collect();
+        assert_eq!(lines[4], "CPU: AuthenticAMD");
+        assert_eq!(lines[5].find("45.000"), lines[6].find("5.000 Mhz"));
+        assert_eq!(lines[5].find("CPU Temp"), lines[6].find("CPU Active Clock"));
     }
 }

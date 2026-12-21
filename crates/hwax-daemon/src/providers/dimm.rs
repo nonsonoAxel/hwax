@@ -7,6 +7,7 @@
 //! ports, pages and clock are never changed. i801 has no port mux (DIMMs sit on the host bus) and a fixed clock.
 //! Every access holds the SMBus mutex shared with other monitoring tools.
 use super::desc;
+use super::report::{self, Section};
 use super::pawnio::{intel_cpu, Lib, Module};
 use super::superio::{IsaLock, SMBUS_MUTEX};
 use crate::provider::{HardwareProvider, Readings};
@@ -184,8 +185,16 @@ impl HardwareProvider for Dimm {
     }
 
     fn probe(&mut self) -> Result<Vec<SensorDescriptor>> {
+        report::reset(Section::Smbus);
         let lock = IsaLock::new(SMBUS_MUTEX).ok_or_else(|| anyhow::anyhow!("SMBus mutex unavailable"))?;
-        let bus = Smbus::open(Controller::for_cpu())?;
+        let controller = Controller::for_cpu();
+        let (module, path) = match controller {
+            Controller::Piix4 => ("SmbusPIIX4", "PIIX4 (AMD FCH)"),
+            Controller::I801 => ("SmbusI801", "I801 (Intel PCH)"),
+        };
+        report::add(Section::Smbus, format!("SMBus controller: {path}"));
+        let bus = Smbus::open(controller).inspect_err(|e| report::module(Section::Smbus, module, Some(e)))?;
+        report::module(Section::Smbus, module, None);
         let dev = super::memory::status_device();
         let mut out = Vec::new();
         {
@@ -195,18 +204,31 @@ impl HardwareProvider for Dimm {
             }
             for addr in HUBS {
                 // Short-circuit: an empty slot NAKs once instead of once per register.
-                let spd5118 = bus.read(addr, MR_TYPE_MSB) == Some(0x51) && bus.read(addr, MR_TYPE_LSB) == Some(0x18);
+                let msb = bus.read(addr, MR_TYPE_MSB);
+                let spd5118 = msb == Some(0x51) && bus.read(addr, MR_TYPE_LSB) == Some(0x18);
                 let ts_on = spd5118 && bus.read(addr, MR_TS_CONFIG).is_some_and(|c| c & 1 == 0);
                 if ts_on && bus.temp(addr, Kind::Ddr5).is_some() {
                     let id = format!("ram.dimm.{}.temp", addr - 0x50);
                     let name = format!("DIMM {} Temperature", addr - 0x50 + 1);
                     out.push(desc(id.clone(), &dev, &name, Cat, U::Celsius, 20.0, 95.0));
                     self.hubs.push((id, addr, Kind::Ddr5));
+                    report::add(Section::Smbus, format!("SMBus {addr:#04x}: DDR5 SPD5118 hub, temperature read"));
+                } else if spd5118 {
+                    let why = if ts_on { "no plausible temperature" } else { "temperature sensor disabled or unreadable" };
+                    report::add(Section::Smbus, format!("SMBus {addr:#04x}: DDR5 SPD5118 hub, not read: {why}"));
+                } else if msb.is_some() {
+                    report::add(Section::Smbus, format!("SMBus {addr:#04x}: answered, not a DDR5 SPD5118 hub"));
                 }
             }
             if out.is_empty() {
                 for addr in TSODS {
-                    if bus.is_tsod(addr) && bus.temp(addr, Kind::Ddr4).is_some() {
+                    if !bus.is_tsod(addr) {
+                        continue;
+                    }
+                    if bus.temp(addr, Kind::Ddr4).is_none() {
+                        report::add(Section::Smbus, format!("SMBus {addr:#04x}: DDR4 temperature sensor, not read: no plausible temperature"));
+                    } else {
+                        report::add(Section::Smbus, format!("SMBus {addr:#04x}: DDR4 temperature sensor, temperature read"));
                         let id = format!("ram.dimm.{}.temp", addr - 0x18);
                         let name = format!("DIMM {} Temperature", addr - 0x18 + 1);
                         out.push(desc(id.clone(), &dev, &name, Cat, U::Celsius, 20.0, 95.0));

@@ -84,7 +84,7 @@ impl HardwareProvider for Cpu {
         match clock_query() {
             Ok(c) => {
                 out.push(desc(BASE.into(), &device, "CPU Base Clock", Cat, SensorUnit::Mhz, 0.0, 6000.0));
-                out.push(desc(EFFECTIVE.into(), &device, "CPU Effective Clock", Cat, SensorUnit::Mhz, 0.0, 6000.0));
+                out.push(desc(EFFECTIVE.into(), &device, "CPU Active Clock", Cat, SensorUnit::Mhz, 0.0, 6000.0));
                 self.clock = Some(c);
             }
             Err(e) => warn!(error = %e, "CPU clock counters unavailable"),

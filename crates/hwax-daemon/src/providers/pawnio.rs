@@ -4,6 +4,7 @@
 //! Per core (thread pinned to the core): effective clock (APERF) on both vendors; AMD core power; Intel temperature,
 //! with P-/E-core labels on hybrid parts (CPUID leaf 1Ah).
 use super::cpu::cpu_name;
+use super::report::{self, Section};
 use super::{desc, reg_sz, wide};
 use crate::provider::{HardwareProvider, Readings};
 use anyhow::{anyhow, bail, Result};
@@ -243,7 +244,8 @@ enum Vendor {
     Intel,
 }
 
-fn cpu_vendor() -> Option<Vendor> {
+/// CPUID vendor string, display family, display model and stepping.
+pub(super) fn cpu_signature() -> (String, u32, u32, u32) {
     let v = __cpuid(0);
     let mut id = [0u8; 12];
     for (i, r) in [v.ebx, v.edx, v.ecx].into_iter().enumerate() {
@@ -253,9 +255,14 @@ fn cpu_vendor() -> Option<Vendor> {
     let base = (sig >> 8) & 0xF;
     let family = if base == 0xF { base + ((sig >> 20) & 0xFF) } else { base };
     let model = ((sig >> 4) & 0xF) | if base == 0x6 || base == 0xF { ((sig >> 16) & 0xF) << 4 } else { 0 };
-    match &id {
-        b"AuthenticAMD" if (0x17..=0x1A).contains(&family) => Some(Vendor::Amd { family, model }),
-        b"GenuineIntel" => Some(Vendor::Intel),
+    (String::from_utf8_lossy(&id).into_owned(), family, model, sig & 0xF)
+}
+
+fn cpu_vendor() -> Option<Vendor> {
+    let (id, family, model, _) = cpu_signature();
+    match id.as_str() {
+        "AuthenticAMD" if (0x17..=0x1A).contains(&family) => Some(Vendor::Amd { family, model }),
+        "GenuineIntel" => Some(Vendor::Intel),
         _ => None,
     }
 }
@@ -564,10 +571,13 @@ impl PawnCpu {
 
     fn probe_inner(&mut self) -> Result<Vec<SensorDescriptor>> {
         let vendor = cpu_vendor().ok_or_else(|| anyhow!("CPU not supported by the PawnIO provider"))?;
-        let lib = Lib::load()?;
+        let module = if matches!(vendor, Vendor::Amd { .. }) { "AMDFamily17" } else { "IntelMSR" };
+        let failed = |e: &anyhow::Error| report::module(Section::CpuModule, module, Some(e));
+        let lib = Lib::load().inspect_err(failed)?;
         let version = reg_sz(r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\PawnIO", "DisplayVersion")
             .map_or_else(|| lib.version.clone(), |v| v.split('.').take(3).collect::<Vec<_>>().join("."));
-        let m = lib.open_module(if matches!(vendor, Vendor::Amd { .. }) { AMD_MODULE } else { INTEL_MODULE })?;
+        let m = lib.open_module(if matches!(vendor, Vendor::Amd { .. }) { AMD_MODULE } else { INTEL_MODULE }).inspect_err(failed)?;
+        report::module(Section::CpuModule, module, None);
         let device = cpu_name().unwrap_or_else(|| "CPU".into());
         let mut out = Vec::new();
         match vendor {
@@ -634,6 +644,7 @@ impl HardwareProvider for PawnCpu {
     }
 
     fn probe(&mut self) -> Result<Vec<SensorDescriptor>> {
+        report::reset(Section::CpuModule);
         self.probe_inner().inspect_err(|e| {
             set_status(fallback(e.to_string()));
         })
