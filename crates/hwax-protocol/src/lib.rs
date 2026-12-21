@@ -6,6 +6,8 @@ pub const DEFAULT_PORT: u16 = 17321;
 pub const WS_PATH: &str = "/ws";
 /// Query the HWAX desktop UI appends to WS_PATH; other clients count as "external".
 pub const UI_CLIENT_QUERY: &str = "client=ui";
+/// Added to the UI query by UIs that understand `diagnostics`; older UIs would report an unknown op as an error.
+pub const DIAGNOSTICS_QUERY: &str = "diagnostics=1";
 /// WebSocket close code sent to external clients while external access is disabled.
 pub const CLOSE_ACCESS_DISABLED: u16 = 4003;
 pub const MIN_INTERVAL_MS: u64 = 250;
@@ -135,6 +137,10 @@ pub enum ServerMessage {
     /// Reply to settings.get / settings.set, and broadcast to UI clients on change.
     #[serde(rename = "settings")]
     Settings(DaemonSettings),
+    /// Hardware probe report (what was found and why the rest is not read), sent to the UI on connect and after
+    /// every re-probe.
+    #[serde(rename = "diagnostics")]
+    Diagnostics { lines: Vec<String> },
 }
 
 #[cfg(test)]
@@ -219,6 +225,14 @@ mod tests {
         );
         let c: ClientMessage = serde_json::from_str(r#"{"op":"subscribe","sensors":[]}"#).unwrap();
         assert_eq!(c, ClientMessage::Subscribe { interval_ms: DEFAULT_INTERVAL_MS, sensors: vec![] });
+    }
+
+    #[test]
+    fn diagnostics_roundtrip() {
+        let m = ServerMessage::Diagnostics { lines: vec!["CPU: GenuineIntel".into()] };
+        let v = to_value(&m);
+        assert_eq!(v, json!({"op":"diagnostics","lines":["CPU: GenuineIntel"]}));
+        assert_eq!(serde_json::from_value::<ServerMessage>(v).unwrap(), m);
     }
 
     #[test]

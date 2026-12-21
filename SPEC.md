@@ -173,6 +173,15 @@ Sostituisce interamente la sottoscrizione attiva del client. Inviare `"sensors":
 }
 ```
 
+### 4.7 Server → Client: `diagnostics` (solo UI)
+Report testuale del probe hardware (cosa è stato trovato e perché il resto non viene letto), inviato dopo la connessione e dopo ogni nuovo probe (`sensors.refresh`, PawnIO attivato/disattivato). Lo riceve solo la UI che si connette con `?client=ui&diagnostics=1`: plugin e UI precedenti non lo ricevono. Massimo 64 righe da 200 caratteri, senza numeri di serie, nomi utente/host o percorsi.
+```json
+{
+  "op": "diagnostics",
+  "lines": ["CPU: AuthenticAMD, family 0x1A model 0x44 stepping 0x0", "Super I/O slot 1 (port 0x4E): no chip answered"]
+}
+```
+
 ---
 
 ## 5. Roadmap Operativa per Milestone

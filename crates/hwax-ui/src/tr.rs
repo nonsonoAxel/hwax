@@ -329,7 +329,7 @@ impl Tr {
             // CPU
             "CPU Total Load" => Some("Carico totale CPU"),
             "CPU Base Clock" => Some("Frequenza base CPU"),
-            "CPU Effective Clock" => Some("Frequenza effettiva CPU"),
+            "CPU Active Clock" => Some("Frequenza attiva CPU"),
             "CPU Temperature (Tctl/Tdie)" => Some("Temperatura CPU (Tctl/Tdie)"),
             "CPU Package Temperature" => Some("Temperatura package CPU"),
             "CPU Package Power" => Some("Potenza package CPU"),
@@ -654,7 +654,7 @@ impl Tr {
                 d!("Frequenza nominale di riferimento della CPU", "Nominal base clock frequency of the CPU");
             }
             if id.ends_with(".clock.effective") {
-                d!("Frequenza media effettiva considerando il riposo", "Average effective clock accounting for sleep states");
+                d!("Frequenza media mentre la CPU è attiva, riposo escluso", "Average clock while the CPU is active, idle time excluded");
             }
             if contains_ci(id, "tctl") {
                 d!("Temperatura di controllo AMD usata per la ventola", "AMD control temperature used for fan scaling");
@@ -1339,7 +1339,7 @@ mod tests {
                 ("cpu.0.temp.ccd0", "CPU CCD1 Temperature"),
                 ("cpu.0.temp.package", "CPU Package Temperature"),
                 ("cpu.0.power.package", "CPU Package Power"),
-                ("cpu.0.clock.effective", "CPU Effective Clock"),
+                ("cpu.0.clock.effective", "CPU Active Clock"),
                 ("cpu.0.throttle.thermal", "CPU Thermal Throttling"),
                 ("cpu.0.throttle.power", "CPU Power Throttling"),
                 ("gpu.0.temp.core", "GPU Core Temperature"),
@@ -1411,7 +1411,7 @@ mod tests {
         for (raw, expected_it) in [
             ("CPU Total Load", "Carico totale CPU"),
             ("CPU Base Clock", "Frequenza base CPU"),
-            ("CPU Effective Clock", "Frequenza effettiva CPU"),
+            ("CPU Active Clock", "Frequenza attiva CPU"),
             ("CPU Temperature (Tctl/Tdie)", "Temperatura CPU (Tctl/Tdie)"),
             ("CPU Package Temperature", "Temperatura package CPU"),
             ("CPU Package Power", "Potenza package CPU"),

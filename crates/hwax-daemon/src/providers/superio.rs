@@ -7,6 +7,7 @@
 mod boards;
 
 use super::desc;
+use super::report::{self, Section};
 use boards::{Family, Labels, Vendor};
 use super::pawnio::{Lib, Module};
 use crate::provider::{HardwareProvider, Readings};
@@ -415,11 +416,13 @@ struct Lpc {
     m: Module,
     /// Slot whose BARs the module currently allows (selecting a slot clears them).
     cur: Cell<Option<u64>>,
+    /// Raw chip ids read by the current slot's detection (Nuvoton entry, ITE entry), for the diagnostics report.
+    ids: Cell<(Option<u16>, Option<u16>)>,
 }
 
 impl Lpc {
     fn new(m: Module) -> Self {
-        Lpc { m, cur: Cell::new(None) }
+        Lpc { m, cur: Cell::new(None), ids: Cell::default() }
     }
     fn call(&self, f: &[u8], input: &[u64]) -> Option<()> {
         self.m.exec(f, input, &mut []).map(|_| ())
@@ -477,7 +480,18 @@ impl Lpc {
 
     fn detect(&self, board: &BoardId) -> Vec<Chip> {
         self.cur.set(None);
-        (0..2).filter_map(|slot| self.chip_at(slot, board)).collect()
+        (0..2)
+            .filter_map(|slot| {
+                self.ids.set((None, None));
+                let chip = self.chip_at(slot, board);
+                let (nuvoton, ite) = self.ids.get();
+                let found = chip.as_ref().map(|c| (c.name, matches!(c.fam, Fam::Ite(_))));
+                let known = nuvoton.is_some_and(|i| i == NCT6687D || nct_model(i, board).is_some())
+                    || ite.is_some_and(|i| ITE.iter().any(|d| d.id == i));
+                report::add(Section::SuperIo, report::sio_slot(slot, found, nuvoton, ite, known));
+                chip
+            })
+            .collect()
     }
 
     fn chip_at(&self, slot: u64, board: &BoardId) -> Option<Chip> {
@@ -497,7 +511,9 @@ impl Lpc {
 
     /// In Nuvoton config mode: identify the chip and read its HWM base.
     fn nuvoton(&self, board: &BoardId) -> Option<(Fam, &'static str, u64)> {
-        let id = self.id()?;
+        let id = self.id();
+        self.ids.set((id, None));
+        let id = id?;
         if id == NCT6687D {
             self.sio_out(0x07, HWM_LDN)?;
             let base = u64::from(self.word(0x60)? & 0xFFF8);
@@ -516,7 +532,9 @@ impl Lpc {
 
     /// In ITE config mode: identify the chip and read its environment controller base.
     fn ite(&self) -> Option<(&'static Ite, u64)> {
-        let id = self.id()?;
+        let id = self.id();
+        self.ids.set((self.ids.get().0, id));
+        let id = id?;
         let d = ITE.iter().find(|d| d.id == id)?;
         self.sio_out(0x07, ITE_EC_LDN)?;
         let a = self.stable_base()?;
@@ -876,12 +894,20 @@ fn cands(lpc: &Lpc, c: &Chip, ci: usize, board: &BoardId) -> Vec<Cand> {
             .chain(VOLTS.iter().enumerate().map(|(i, &(a, n, m))| (a, Some(a + 1), Kind::Volt(m), format!("volt.{i}"), n.to_string(), U::Volt, 0.0, 13.0)))
             .chain(FANS.iter().enumerate().map(|(i, &(a, n))| (a, Some(a + 1), Kind::Fan, format!("fan.{i}"), n.to_string(), U::Rpm, 0.0, 3000.0)))
             .collect(),
-        Fam::Nct679(n) => nct_cands(lpc, c, n, boards::find(board.vendor, &board.product, Family::Nuvoton(Some(ci)))),
-        Fam::Ite(d) => {
-            let fam = if ite_second(d) { Family::IteSecond } else { Family::IteMain };
-            ite_cands(lpc, c, d, boards::find(board.vendor, &board.product, fam))
-        }
+        Fam::Nct679(n) => nct_cands(lpc, c, n, board_labels(c, ci, board)),
+        Fam::Ite(d) => ite_cands(lpc, c, d, board_labels(c, ci, board)),
     }
+}
+
+/// Board-specific table for this chip; None: generic names (NCT6687D always uses its built-in layout).
+fn board_labels(c: &Chip, ci: usize, board: &BoardId) -> Option<&'static Labels> {
+    let family = match c.fam {
+        Fam::Nct6687 => return None,
+        Fam::Nct679(_) => Family::Nuvoton(Some(ci)),
+        Fam::Ite(d) if ite_second(d) => Family::IteSecond,
+        Fam::Ite(_) => Family::IteMain,
+    };
+    boards::find(board.vendor, &board.product, family)
 }
 
 /// The chip's whole temperature table, computed only when one of `kinds` needs it.
@@ -928,8 +954,13 @@ impl HardwareProvider for SuperIo {
     }
 
     fn probe(&mut self) -> Result<Vec<SensorDescriptor>> {
+        report::reset(Section::SuperIo);
         let lock = IsaLock::new(ISA_MUTEX).ok_or_else(|| anyhow::anyhow!("ISA bus mutex unavailable"))?;
-        let lpc = Lpc::new(Lib::load()?.open_module(LPC_MODULE)?);
+        let module = Lib::load()
+            .and_then(|l| l.open_module(LPC_MODULE))
+            .inspect_err(|e| report::module(Section::SuperIo, "LpcIO", Some(e)))?;
+        report::module(Section::SuperIo, "LpcIO", None);
+        let lpc = Lpc::new(module);
         let board = BoardId::read();
         let (chips, out, regs) = {
             let _g = lock.hold().ok_or_else(|| anyhow::anyhow!("ISA bus busy"))?;
@@ -937,6 +968,16 @@ impl HardwareProvider for SuperIo {
             let (out, regs) = scan(&lpc, &chips, &board);
             (chips, out, regs)
         };
+        for (ci, c) in chips.iter().enumerate() {
+            let labels = match c.fam {
+                Fam::Nct6687 => "built-in NCT6687D (MSI) labels",
+                _ if board_labels(c, ci, &board).is_some() => "board-specific labels",
+                _ => "generic names",
+            };
+            let n = regs.iter().filter(|r| r.ci == ci).count();
+            let why = if n == 0 { " (not read: no input answered or I/O space locked)" } else { "" };
+            report::add(Section::SuperIo, format!("Super I/O {} at port {:#04X}: {n} sensors{why}, {labels}", c.name, c.port()));
+        }
         if chips.is_empty() {
             bail!("no supported Super I/O chip");
         }

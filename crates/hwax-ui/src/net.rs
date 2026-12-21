@@ -1,4 +1,4 @@
-use hwax_protocol::{ClientMessage, ErrorCode, ServerMessage, DEFAULT_PORT, UI_CLIENT_QUERY, WS_PATH};
+use hwax_protocol::{ClientMessage, ErrorCode, ServerMessage, DEFAULT_PORT, DIAGNOSTICS_QUERY, UI_CLIENT_QUERY, WS_PATH};
 use std::io::ErrorKind;
 use std::net::{SocketAddr, TcpStream};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender, TryRecvError};
@@ -13,7 +13,7 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(3);
 const POLL: Duration = Duration::from_millis(100);
 
 pub fn ws_url() -> String {
-    format!("ws://127.0.0.1:{DEFAULT_PORT}{WS_PATH}?{UI_CLIENT_QUERY}")
+    format!("ws://127.0.0.1:{DEFAULT_PORT}{WS_PATH}?{UI_CLIENT_QUERY}&{DIAGNOSTICS_QUERY}")
 }
 
 pub enum NetEvent {

@@ -1,3 +1,4 @@
+use super::report::{self, Section};
 use super::{desc, MIB};
 use crate::provider::{HardwareProvider, Readings};
 use anyhow::Result;
@@ -18,10 +19,12 @@ impl HardwareProvider for Nvidia {
     }
 
     fn probe(&mut self) -> Result<Vec<SensorDescriptor>> {
+        report::reset(Section::Gpu);
         let nvml = match Nvml::init() {
             Ok(n) => n,
             Err(e) => {
                 info!(error = %e, "NVML not available, NVIDIA provider skipped");
+                report::add(Section::Gpu, format!("GPU: not read: NVML not available ({e})"));
                 return Ok(Vec::new());
             }
         };
@@ -29,6 +32,7 @@ impl HardwareProvider for Nvidia {
         for i in 0..nvml.device_count()? {
             let Ok(d) = nvml.device_by_index(i) else { continue };
             let dev = d.name().unwrap_or_else(|_| format!("NVIDIA GPU {i}"));
+            report::add(Section::Gpu, format!("GPU {i}: {dev}, NVML"));
             let mut add = |m: &str, n: &str, u: U, min: f64, max: f64| out.push(desc(format!("gpu.{i}.{m}"), &dev, n, Cat, u, min, max));
             if d.temperature(TemperatureSensor::Gpu).is_ok() {
                 add("temp.core", "GPU Core Temperature", U::Celsius, 20.0, 95.0);

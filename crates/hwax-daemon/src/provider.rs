@@ -54,6 +54,7 @@ impl Registry {
             }
             Ok(Err(e)) => {
                 warn!(provider = name, error = %e, "probe failed, provider skipped");
+                crate::providers::report::probe_failed(name, &e);
                 false
             }
             Err(_) => {

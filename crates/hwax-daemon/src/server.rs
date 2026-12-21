@@ -1,6 +1,6 @@
 use crate::subscription::{ClientId, Hub};
 use futures_util::{SinkExt, StreamExt};
-use hwax_protocol::{ClientMessage, ErrorCode, ServerMessage, CLOSE_ACCESS_DISABLED, UI_CLIENT_QUERY, WS_PATH};
+use hwax_protocol::{ClientMessage, ErrorCode, ServerMessage, CLOSE_ACCESS_DISABLED, DIAGNOSTICS_QUERY, UI_CLIENT_QUERY, WS_PATH};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -80,8 +80,8 @@ fn check_handshake(req: &Request, resp: Response) -> Result<Response, ErrorRespo
     Ok(resp)
 }
 
-fn is_ui(req: &Request) -> bool {
-    req.uri().query().is_some_and(|q| q.split('&').any(|kv| kv == UI_CLIENT_QUERY))
+fn has_query(req: &Request, pair: &str) -> bool {
+    req.uri().query().is_some_and(|q| q.split('&').any(|kv| kv == pair))
 }
 
 fn handle_text(hub: &Hub, id: ClientId, ui: bool, text: &str) -> Option<ServerMessage> {
@@ -113,9 +113,11 @@ async fn handle(stream: TcpStream, peer: SocketAddr, hub: &Hub) -> anyhow::Resul
     stream.set_nodelay(true)?;
     let cfg = WebSocketConfig::default().max_message_size(Some(MAX_MESSAGE)).max_frame_size(Some(MAX_MESSAGE));
     let mut ui = false;
+    let mut diagnostics = false;
     let callback = |req: &Request, resp: Response| {
         // Browser pages (any Origin) never get UI rights: no settings changes, no bypass of external access.
-        ui = is_ui(req) && req.headers().get("origin").is_none();
+        ui = has_query(req, UI_CLIENT_QUERY) && req.headers().get("origin").is_none();
+        diagnostics = ui && has_query(req, DIAGNOSTICS_QUERY);
         check_handshake(req, resp)
     };
     let ws = tokio::time::timeout(HANDSHAKE_TIMEOUT, tokio_tungstenite::accept_hdr_async_with_config(stream, callback, Some(cfg)))
@@ -130,9 +132,12 @@ async fn handle(stream: TcpStream, peer: SocketAddr, hub: &Hub) -> anyhow::Resul
         sink.send(close_disabled()).await?;
         return Ok(());
     }
-    let (id, tx, mut rx) = hub.register(ui);
+    let (id, tx, mut rx) = hub.register(ui, diagnostics);
     info!(client = id, %peer, ui, "client connected");
     tx.send(hub.status_message()).await?;
+    if diagnostics {
+        tx.send(hub.diagnostics_message()).await?;
+    }
 
     let writer = async {
         while let Some(m) = rx.recv().await {

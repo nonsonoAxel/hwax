@@ -7,7 +7,7 @@ const IT: Record<string, string> = {
   // CPU
   "CPU Total Load": "Carico totale CPU",
   "CPU Base Clock": "Frequenza base CPU",
-  "CPU Effective Clock": "Frequenza effettiva CPU",
+  "CPU Active Clock": "Frequenza attiva CPU",
   "CPU Temperature (Tctl/Tdie)": "Temperatura CPU (Tctl/Tdie)",
   "CPU Package Temperature": "Temperatura package CPU",
   "CPU Package Power": "Potenza package CPU",

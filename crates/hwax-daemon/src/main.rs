@@ -84,6 +84,9 @@ fn dump() -> ExitCode {
     std::thread::sleep(std::time::Duration::from_secs(1));
     let v = reg.poll(&ids);
     println!("{:?}", providers::kernel_status());
+    for line in providers::report::lines(settings::load().pawnio_enabled) {
+        println!("{line}");
+    }
     for d in reg.descriptors() {
         let val = v.get(&d.id).map_or_else(|| "-".into(), |x| format!("{x:.3} {:?}", d.unit));
         println!("{:<26} {:<34} {:<30} {val}", d.id, d.device, d.name);
@@ -102,17 +105,19 @@ fn run(args: &Args, shutdown: impl Future<Output = ()>) -> anyhow::Result<()> {
         if !config.pawnio_enabled {
             providers::pawnio_disabled();
         }
-        if desc_tx.send(registry.descriptors().to_vec()).is_ok() {
+        let report = providers::report::lines(config.pawnio_enabled);
+        if desc_tx.send((registry.descriptors().to_vec(), report)).is_ok() {
             if let Ok(hub) = hub_rx.recv() {
                 subscription::run_poller(&hub, registry);
             }
         }
     })?;
-    let descriptors = desc_rx.recv().context("hardware probe thread terminated")?;
+    let (descriptors, report) = desc_rx.recv().context("hardware probe thread terminated")?;
     info!(sensors = descriptors.len(), "hardware probe complete");
     let kernel = providers::kernel_status();
     info!(?kernel, "kernel status");
     let hub = Arc::new(Hub::new(descriptors, kernel, config));
+    hub.set_diagnostics(report);
     hub_tx.send(hub.clone()).ok();
 
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;

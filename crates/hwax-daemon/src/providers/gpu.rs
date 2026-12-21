@@ -5,6 +5,7 @@
 use super::adlx::AdlxGpu;
 use super::igcl::IgclGpu;
 use super::nvapi::NvGpu;
+use super::report::{self, Section};
 use super::{desc, from_wide, MIB};
 use crate::provider::{HardwareProvider, Readings};
 use anyhow::Result;
@@ -107,6 +108,7 @@ impl HardwareProvider for GpuKmt {
     }
 
     fn probe(&mut self) -> Result<Vec<SensorDescriptor>> {
+        report::reset(Section::Gpu);
         let mut e = D3DKMT_ENUMADAPTERS2 { NumAdapters: 0, pAdapters: std::ptr::null_mut() };
         if unsafe { D3DKMTEnumAdapters2(&mut e) } != 0 || e.NumAdapters == 0 {
             return Ok(Vec::new());
@@ -174,6 +176,9 @@ impl HardwareProvider for GpuKmt {
                 .into_iter()
                 .find(|s| !s.is_empty())
                 .unwrap_or_else(|| format!("GPU {i}"));
+            let apis = [(g.nv.is_some(), "NVAPI"), (g.amd.is_some(), "ADLX"), (g.intel.is_some(), "IGCL")];
+            let api = apis.iter().find(|a| a.0).map_or("D3DKMT only (no NVAPI/ADLX/IGCL data for this adapter)", |a| a.1);
+            report::add(Section::Gpu, format!("GPU {i}: {dev}, {api}"));
             let mut add = |m: &str, n: &str, u: U, min: f64, max: f64| {
                 out.push(desc(format!("gpu.{i}.{m}"), &dev, n, Cat, u, min, max))
             };

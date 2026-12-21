@@ -15,6 +15,7 @@ mod nvidia;
 mod nvapi;
 mod pawnio;
 mod pdh;
+pub mod report;
 mod storage;
 mod superio;
 
