@@ -42,6 +42,12 @@ struct Args {
 fn main() -> ExitCode {
     // LocalSystem process: dependent and later DLL loads only from System32, never PATH or the working directory.
     unsafe { windows_sys::Win32::System::LibraryLoader::SetDefaultDllDirectories(windows_sys::Win32::System::LibraryLoader::LOAD_LIBRARY_SEARCH_SYSTEM32) };
+    // Never follow junctions planted by standard users (EnforceRedirectionTrust). Not supported before Windows 10 22H2: ignored.
+    let enforce = 1u32;
+    unsafe {
+        use windows_sys::Win32::System::Threading::{ProcessRedirectionTrustPolicy, SetProcessMitigationPolicy};
+        SetProcessMitigationPolicy(ProcessRedirectionTrustPolicy, (&raw const enforce).cast(), size_of::<u32>());
+    }
     let args = Args::parse();
     if args.dump {
         return dump();

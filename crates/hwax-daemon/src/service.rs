@@ -41,25 +41,29 @@ pub fn dispatch(args: Args) -> anyhow::Result<bool> {
 
 define_windows_service!(ffi_service_main, service_main);
 
-/// `<install dir>\logs\service`, next to the UI's `logs\hwax-ui.log`, so "Export log" in the UI finds both.
+/// `service-logs` next to this exe, i.e. right under the admin-only `Program Files\HWAX` (see installer\hwax.iss) and
+/// not in the UI's user-writable `logs`. "Export log" in the UI reads it.
 fn log_dir() -> PathBuf {
     std::env::current_exe()
         .ok()
-        .and_then(|e| Some(e.parent()?.join("logs").join("service")))
+        .and_then(|e| Some(e.parent()?.join("service-logs")))
         .unwrap_or_else(crate::settings::data_dir)
 }
 
-/// Falls back to the (already hardened) data dir when the install-dir log folder cannot be locked down.
-fn open_log() -> (Option<File>, Option<std::io::Error>) {
+/// Falls back to the data dir, if that one could be locked down; never logs to an unprotected folder.
+fn open_log(data_ok: bool) -> (Option<File>, Option<std::io::Error>) {
     let data = crate::settings::data_dir();
     let (dir, err) = match crate::settings::harden_dir(&log_dir()) {
         Ok(()) => {
-            for f in ["hwax-daemon.log", "hwax-daemon.log.old"] {
-                let _ = fs::remove_file(data.join(f));
+            if data_ok {
+                for f in ["hwax-daemon.log", "hwax-daemon.log.old"] {
+                    let _ = fs::remove_file(data.join(f));
+                }
             }
             (log_dir(), None)
         }
-        Err(e) => (data, Some(e)),
+        Err(e) if data_ok => (data, Some(e)),
+        Err(e) => return (None, Some(e)),
     };
     let path = dir.join("hwax-daemon.log");
     if fs::metadata(&path).is_ok_and(|m| m.len() > LOG_MAX) {
@@ -83,7 +87,10 @@ fn set_state(h: &ServiceStatusHandle, state: ServiceState, exit: u32) {
 fn service_main(_: Vec<OsString>) {
     let Some(args) = ARGS.get() else { return };
     let hardened = crate::settings::harden_data_dir();
-    let (log, log_err) = open_log();
+    if hardened.is_err() {
+        crate::settings::disable_save();
+    }
+    let (log, log_err) = open_log(hardened.is_ok());
     if let Some(f) = log {
         tracing_subscriber::fmt()
             .with_max_level(if args.verbose { Level::DEBUG } else { Level::INFO })
@@ -93,7 +100,7 @@ fn service_main(_: Vec<OsString>) {
             .init();
     }
     if let Err(e) = hardened {
-        error!(error = %e, "data directory ACL not applied");
+        error!(error = %e, "data directory not protected: settings changes will not be saved");
     }
     if let Some(e) = log_err {
         error!(error = %e, "install-dir log folder not usable, logging to the data directory");

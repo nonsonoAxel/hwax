@@ -1,5 +1,6 @@
-//! Diagnostic log in the install folder: the UI appends to `logs\hwax-ui.log` (the installer grants Users modify on
-//! `logs`), the service to `logs\service\hwax-daemon.log`. `export` bundles all of them into one file for bug reports.
+//! Diagnostic log: the UI appends to `logs\hwax-ui.log` in its install folder (the installer grants Users modify on
+//! `logs`), the service to `Program Files\HWAX\service-logs\hwax-daemon.log`. `export` bundles all of them into one file
+//! for bug reports.
 use crate::record::{documents, local_time};
 use crate::tr::tr;
 use std::fs::{self, File, OpenOptions};
@@ -15,12 +16,13 @@ pub fn dir() -> Option<PathBuf> {
     Some(std::env::current_exe().ok()?.parent()?.join("logs"))
 }
 
-/// Service logs first (the ProgramData pair is its fallback when the install-dir folder cannot be hardened), then the UI's.
+/// Service logs first (the ProgramData pair is its fallback when its own folder cannot be hardened), then the UI's.
 fn files() -> Vec<PathBuf> {
     let Some(d) = dir() else { return Vec::new() };
     let data = std::env::var_os("ProgramData").map_or_else(|| PathBuf::from(r"C:\ProgramData"), PathBuf::from).join("HWAX");
     let pair = |dir: &PathBuf, name: &str| [dir.join(format!("{name}.old")), dir.join(name)];
-    [pair(&d.join("service"), "hwax-daemon.log"), pair(&data, "hwax-daemon.log"), pair(&d, "hwax-ui.log")]
+    let service = crate::svc::daemon_dir().unwrap_or_default().join("service-logs");
+    [pair(&service, "hwax-daemon.log"), pair(&data, "hwax-daemon.log"), pair(&d, "hwax-ui.log")]
         .into_iter()
         .flatten()
         .filter(|p| p.exists())
