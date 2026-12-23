@@ -6,9 +6,10 @@ use hwax_protocol::{
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Condvar, Mutex, MutexGuard, RwLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc::{self, error::TrySendError};
+use tokio::sync::Notify;
 use tracing::{debug, info};
 
 pub type ClientId = u64;
@@ -105,6 +106,16 @@ struct Client {
     ui: bool,
     /// UI that understands `diagnostics` (see `DIAGNOSTICS_QUERY`).
     diagnostics: bool,
+    kicked: Arc<Notify>,
+}
+
+/// What a connection gets from `Hub::register`.
+pub struct Registration {
+    pub id: ClientId,
+    pub tx: mpsc::Sender<ServerMessage>,
+    pub rx: mpsc::Receiver<ServerMessage>,
+    /// External access was switched off: close the connection. Apart from `rx`, which may be full if the client is stalled.
+    pub kicked: Arc<Notify>,
 }
 
 struct Catalog {
@@ -164,11 +175,12 @@ impl Hub {
         self.catalog.read().unwrap_or_else(|e| e.into_inner())
     }
 
-    pub fn register(&self, ui: bool, diagnostics: bool) -> (ClientId, mpsc::Sender<ServerMessage>, mpsc::Receiver<ServerMessage>) {
+    pub fn register(&self, ui: bool, diagnostics: bool) -> Registration {
         let (tx, rx) = mpsc::channel(OUT_QUEUE);
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        self.lock().sinks.insert(id, Client { tx: tx.clone(), ui, diagnostics });
-        (id, tx, rx)
+        let kicked = Arc::new(Notify::new());
+        self.lock().sinks.insert(id, Client { tx: tx.clone(), ui, diagnostics, kicked: kicked.clone() });
+        Registration { id, tx, rx, kicked }
     }
 
     pub fn unregister(&self, id: ClientId) {
@@ -194,6 +206,13 @@ impl Hub {
     #[cfg(test)]
     pub(crate) fn refresh_requested(&self) -> bool {
         self.lock().refresh_requested
+    }
+
+    /// Queues one more message for every client; false once all queues are full.
+    #[cfg(test)]
+    pub(crate) fn fill_queues(&self) -> bool {
+        let m = self.status_message();
+        self.lock().sinks.values().filter(|c| c.tx.try_send(m.clone()).is_ok()).count() > 0
     }
 
     pub fn shutdown(&self) {
@@ -222,8 +241,7 @@ impl Hub {
             if c.ui {
                 let _ = c.tx.try_send(ServerMessage::Settings(new));
             } else if old.external_access && !new.external_access {
-                // The connection writer closes the socket after this message.
-                let _ = c.tx.try_send(access_disabled());
+                c.kicked.notify_one();
             }
         }
         if new.pawnio_enabled != old.pawnio_enabled {
@@ -463,9 +481,9 @@ mod tests {
     #[test]
     fn report_reaches_only_clients_that_understand_it() {
         let hub = Hub::new(Vec::new(), KernelStatus::Active { driver: "pawnio".into() }, DaemonSettings::default());
-        let mut plugin = hub.register(false, false).2;
-        let mut old_ui = hub.register(true, false).2;
-        let mut ui = hub.register(true, true).2;
+        let mut plugin = hub.register(false, false).rx;
+        let mut old_ui = hub.register(true, false).rx;
+        let mut ui = hub.register(true, true).rx;
         hub.set_catalog(Vec::new(), KernelStatus::Active { driver: "pawnio".into() }, vec!["CPU: x".into()]);
         let drain = |rx: &mut mpsc::Receiver<ServerMessage>| std::iter::from_fn(|| rx.try_recv().ok()).collect::<Vec<_>>();
         let report = ServerMessage::Diagnostics { lines: vec!["CPU: x".into()] };
