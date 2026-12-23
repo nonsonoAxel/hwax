@@ -7,6 +7,10 @@ version = "0.7.3"
 edition = "2021"
 license = "MIT"
 
+# File and line in backtraces, no variable info: much smaller .pdb files in target/.
+[profile.dev]
+debug = "line-tables-only"
+
 [profile.release]
 lto = true
 codegen-units = 1
