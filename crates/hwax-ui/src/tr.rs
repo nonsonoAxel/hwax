@@ -818,6 +818,8 @@ pub static IT: Tr = Tr {
     changelog_title: |v| format!("Novità in HWAX {v}"),
     changelog_close: "Chiudi",
     changelog_items: &[
+        "Sicurezza: il servizio HWAX ora sta sempre in Programmi, protetto dalle modifiche anche se hai scelto un'altra cartella. Aggiornamento consigliato.",
+        "\"Accesso esterno\" disattivato scollega sempre subito le altre app; il setup di PawnIO viene accettato solo dal suo editore.",
         "\"Copia diagnostica\" (Impostazioni > Diagnostica) ora dice anche quali chip sono stati trovati e perché qualcosa non viene letto.",
         "Nomi dei sensori per alcune schede ASRock e MSI 2016-2021. Il clock totale della CPU ora si chiama \"Frequenza attiva CPU\".",
         "Mini widget orizzontale con sigle (CPU, GPU, RAM…) e opzione \"non cliccabile\" per usarlo sopra i giochi.",
@@ -1027,6 +1029,8 @@ pub static EN: Tr = Tr {
     changelog_title: |v| format!("What's new in HWAX {v}"),
     changelog_close: "Close",
     changelog_items: &[
+        "Security: the HWAX service now always lives in Program Files, protected from changes even if you chose another folder. Update recommended.",
+        "Turning \"External access\" off always disconnects other apps right away; the PawnIO setup is accepted only from its publisher.",
         "\"Copy diagnostics\" (Settings > Diagnostics) now also tells which chips were found and why something is not read.",
         "Sensor names for some 2016-2021 ASRock and MSI boards. The total CPU clock is now called \"CPU Active Clock\".",
         "Horizontal mini widget with short tags (CPU, GPU, RAM…) and a click-through option to use it over games.",
