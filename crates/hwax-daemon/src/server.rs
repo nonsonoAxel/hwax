@@ -1,4 +1,4 @@
-use crate::subscription::{ClientId, Hub};
+use crate::subscription::{ClientId, Hub, Registration};
 use futures_util::{SinkExt, StreamExt};
 use hwax_protocol::{ClientMessage, ErrorCode, ServerMessage, CLOSE_ACCESS_DISABLED, DIAGNOSTICS_QUERY, UI_CLIENT_QUERY, WS_PATH};
 use std::net::SocketAddr;
@@ -132,7 +132,7 @@ async fn handle(stream: TcpStream, peer: SocketAddr, hub: &Hub) -> anyhow::Resul
         sink.send(close_disabled()).await?;
         return Ok(());
     }
-    let (id, tx, mut rx) = hub.register(ui, diagnostics);
+    let Registration { id, tx, mut rx, kicked } = hub.register(ui, diagnostics);
     info!(client = id, %peer, ui, "client connected");
     tx.send(hub.status_message()).await?;
     if diagnostics {
@@ -141,12 +141,7 @@ async fn handle(stream: TcpStream, peer: SocketAddr, hub: &Hub) -> anyhow::Resul
 
     let writer = async {
         while let Some(m) = rx.recv().await {
-            let kick = matches!(m, ServerMessage::Error { code: ErrorCode::AccessDisabled, .. });
             sink.send(Message::text(serde_json::to_string(&m)?)).await?;
-            if kick {
-                sink.send(close_disabled()).await?;
-                break;
-            }
         }
         anyhow::Ok(())
     };
@@ -182,8 +177,21 @@ async fn handle(stream: TcpStream, peer: SocketAddr, hub: &Hub) -> anyhow::Resul
         }
         anyhow::Ok(())
     };
-    let res = tokio::select! { r = writer => r, r = reader => r };
+    let (res, kick) = tokio::select! {
+        r = writer => (r, false),
+        r = reader => (r, false),
+        () = kicked.notified() => (Ok(()), true),
+    };
     hub.unregister(id);
+    if kick {
+        let bye = async {
+            sink.send(Message::text(serde_json::to_string(&hub.access_disabled_message())?)).await?;
+            sink.send(close_disabled()).await?;
+            anyhow::Ok(())
+        };
+        // A stalled client does not get to hold the connection open.
+        let _ = tokio::time::timeout(Duration::from_secs(1), bye).await;
+    }
     let _ = tokio::time::timeout(Duration::from_secs(1), sink.close()).await;
     info!(client = id, "client disconnected");
     res
@@ -191,9 +199,52 @@ async fn handle(stream: TcpStream, peer: SocketAddr, hub: &Hub) -> anyhow::Resul
 
 #[cfg(test)]
 mod tests {
-    use super::{handle_text, origin_allowed};
-    use crate::subscription::Hub;
-    use hwax_protocol::{DaemonSettings, ErrorCode, KernelStatus, ServerMessage};
+    use super::*;
+    use hwax_protocol::{DaemonSettings, KernelStatus};
+
+    /// Switching external access off must cut off a connected client even if it never drains its queue.
+    #[tokio::test]
+    async fn disabling_external_access_kicks_a_stalled_client_but_not_the_ui() {
+        crate::settings::disable_save();
+        let hub = Arc::new(Hub::new(Vec::new(), KernelStatus::Active { driver: "pawnio".into() }, DaemonSettings::default()));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let connect = |query: &'static str| {
+            let (hub, listener) = (hub.clone(), &listener);
+            async move {
+                let (client, server) = tokio::join!(TcpStream::connect(addr), listener.accept());
+                let (stream, peer) = server.unwrap();
+                let conn = tokio::spawn(async move { handle(stream, peer, &hub).await });
+                let url = format!("ws://{addr}{WS_PATH}{query}");
+                (tokio_tungstenite::client_async(url, client.unwrap()).await.unwrap().0, conn)
+            }
+        };
+        let (mut plugin, plugin_conn) = connect("").await;
+        let (mut ui, ui_conn) = connect("?client=ui").await;
+        // Both are past the handshake once the first status arrives.
+        plugin.next().await.unwrap().unwrap();
+        ui.next().await.unwrap().unwrap();
+
+        // Single-threaded runtime: the connection tasks cannot drain anything between these two calls.
+        while hub.fill_queues() {}
+        hub.set_settings(Some(false), None);
+
+        let mut disabled = false;
+        let until_close = async {
+            loop {
+                match plugin.next().await.unwrap().unwrap() {
+                    Message::Text(t) => disabled |= t.as_str().contains("ACCESS_DISABLED"),
+                    Message::Close(c) => break c.unwrap(),
+                    _ => {}
+                }
+            }
+        };
+        let close = tokio::time::timeout(Duration::from_secs(3), until_close).await.expect("client not disconnected");
+        assert!(disabled);
+        assert_eq!(u16::from(close.code), CLOSE_ACCESS_DISABLED);
+        tokio::time::timeout(Duration::from_secs(3), plugin_conn).await.unwrap().unwrap().unwrap();
+        assert!(!ui_conn.is_finished());
+    }
 
     #[test]
     fn origin_policy() {

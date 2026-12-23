@@ -13,8 +13,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_CANCELLED, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::Security::Cryptography::{CertGetNameStringW, CERT_NAME_SIMPLE_DISPLAY_TYPE};
 use windows_sys::Win32::Security::WinTrust::{
-    WinVerifyTrust, WINTRUST_ACTION_GENERIC_VERIFY_V2, WINTRUST_DATA, WINTRUST_DATA_0, WINTRUST_FILE_INFO,
+    WTHelperGetProvSignerFromChain, WTHelperProvDataFromStateData, WinVerifyTrust, WINTRUST_ACTION_GENERIC_VERIFY_V2, WINTRUST_DATA, WINTRUST_DATA_0, WINTRUST_FILE_INFO,
     WTD_CACHE_ONLY_URL_RETRIEVAL, WTD_CHOICE_FILE, WTD_REVOKE_NONE, WTD_STATEACTION_CLOSE, WTD_STATEACTION_VERIFY,
     WTD_UI_NONE,
 };
@@ -32,6 +33,8 @@ const API_PATH: &str = "/repos/namazso/PawnIO.Setup/releases/latest";
 const ASSET_NAME: &str = "PawnIO_setup.exe";
 const ASSET_PREFIX: &str = "https://github.com/namazso/PawnIO.Setup/releases/download/";
 const ASSET_SUFFIX: &str = "/PawnIO_setup.exe";
+/// Common name on the certificate of every PawnIO.Setup release (2.0.0 to 2.2.0).
+const PUBLISHER: &str = "namazso.eu";
 const MAX_DOWNLOAD: u64 = 64 << 20;
 const ERROR_SUCCESS_REBOOT_REQUIRED: u32 = 3010;
 const MAX_REG_BYTES: u32 = 32 * 1024;
@@ -209,8 +212,28 @@ pub fn is_installed() -> bool {
     })
 }
 
-/// Validates a PE file's Authenticode signature via `WinVerifyTrust` using cached chain data only.
-pub fn verify_authenticode(path: &Path) -> Result<(), String> {
+/// Common name of the signer, from the state left by a successful `WTD_STATEACTION_VERIFY`.
+///
+/// # Safety
+/// `trust_data` must hold that state, not closed yet.
+unsafe fn signer_name(trust_data: &WINTRUST_DATA) -> Option<String> {
+    let prov = WTHelperProvDataFromStateData(trust_data.hWVTStateData);
+    if prov.is_null() {
+        return None;
+    }
+    let signer = WTHelperGetProvSignerFromChain(prov, 0, 0, 0);
+    if signer.is_null() || (*signer).csCertChain == 0 || (*signer).pasCertChain.is_null() {
+        return None;
+    }
+    let cert = (*(*signer).pasCertChain).pCert;
+    let mut buf = [0u16; 256];
+    let n = CertGetNameStringW(cert, CERT_NAME_SIMPLE_DISPLAY_TYPE, 0, core::ptr::null(), buf.as_mut_ptr(), buf.len() as u32);
+    // Length includes the NUL; 1 = no name.
+    (n > 1).then(|| String::from_utf16_lossy(&buf[..n as usize - 1]))
+}
+
+/// Validates a PE file's Authenticode signature via `WinVerifyTrust` using cached chain data only; returns the signer.
+pub fn verify_authenticode(path: &Path) -> Result<String, String> {
     let wpath = wide(&path.to_string_lossy());
     let mut file_info = WINTRUST_FILE_INFO {
         cbStruct: size_of::<WINTRUST_FILE_INFO>() as u32,
@@ -231,14 +254,18 @@ pub fn verify_authenticode(path: &Path) -> Result<(), String> {
 
     // SAFETY: `action_guid`, `trust_data`, `file_info`, and `wpath` remain valid through verify and close.
     let status = unsafe { WinVerifyTrust(INVALID_HANDLE_VALUE, &mut action_guid, (&raw mut trust_data).cast()) };
+    // SAFETY: the state of a successful verify is still open.
+    let signer = if status == 0 { unsafe { signer_name(&trust_data) } } else { None };
     trust_data.dwStateAction = WTD_STATEACTION_CLOSE;
     // SAFETY: always close the state handle created by WTD_STATEACTION_VERIFY.
     unsafe { WinVerifyTrust(INVALID_HANDLE_VALUE, &mut action_guid, (&raw mut trust_data).cast()) };
 
-    if status != 0 {
-        return Err(tr().pawnio_unsigned.into());
-    }
-    Ok(())
+    signer.ok_or_else(|| tr().pawnio_unsigned.into())
+}
+
+/// The digest comes from the same place as the file: only the publisher ties the download to the PawnIO project.
+fn check_publisher(signer: &str) -> Result<(), String> {
+    if signer == PUBLISHER { Ok(()) } else { Err((tr().pawnio_publisher)(signer)) }
 }
 
 fn parse_asset(v: &serde_json::Value) -> Option<Asset> {
@@ -302,7 +329,7 @@ fn install_flow(progress: impl Fn(u8)) -> Result<bool, String> {
         drop(f);
         return Err(tr().pawnio_hash_failed.into());
     }
-    if let Err(e) = verify_authenticode(&path) {
+    if let Err(e) = verify_authenticode(&path).and_then(|s| check_publisher(&s)) {
         drop(f);
         return Err(e);
     }
@@ -459,6 +486,23 @@ mod tests {
     }
 
     #[test]
+    fn valid_signature_of_another_publisher_is_refused() {
+        assert!(check_publisher(PUBLISHER).is_ok());
+        for other in ["", "namazso.eu ", "NAMAZSO.EU", "namazso.eu.example"] {
+            assert!(check_publisher(other).is_err(), "{other}");
+        }
+        // Embedded-signed by the OpenJS Foundation; preinstalled on CI runners and needed for the Stream Deck plugin.
+        let node = Path::new(r"C:\Program Files\nodejs\node.exe");
+        if !node.is_file() {
+            eprintln!("skipping: {} not present on this machine", node.display());
+            return;
+        }
+        let signer = verify_authenticode(node).unwrap();
+        let err = check_publisher(&signer).unwrap_err();
+        assert!(signer.contains("OpenJS") && err.contains(&signer), "{signer} | {err}");
+    }
+
+    #[test]
     fn verify_authenticode_accepts_signed_binary_while_read_locked() {
         // `WTD_CHOICE_FILE` validates embedded Authenticode signatures only:
         // - `C:\Program Files\PawnIO\uninstall.exe` is embedded-signed (`SignatureType = Authenticode`,
@@ -471,7 +515,7 @@ mod tests {
             eprintln!("skipping: {} not present on this machine", path.display());
             return;
         }
-        assert!(verify_authenticode(path).is_ok(), "alone failed for {}", path.display());
+        assert_eq!(verify_authenticode(path).as_deref(), Ok(PUBLISHER), "alone failed for {}", path.display());
         let _held = File::options()
             .read(true)
             .share_mode(FILE_SHARE_READ)

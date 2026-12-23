@@ -236,6 +236,7 @@ pub struct Tr {
     pub pawnio_action_failed: fn(&str) -> String,
     pub pawnio_uac_cancelled: &'static str,
     pub pawnio_unsigned: &'static str,
+    pub pawnio_publisher: fn(&str) -> String,
     pub pawnio_hash_failed: &'static str,
     pub pawnio_not_found: &'static str,
     pub pawnio_release_unavailable: &'static str,
@@ -269,7 +270,6 @@ pub struct Tr {
     pub svc_running: &'static str,
     pub svc_failed: fn(&str) -> String,
     pub svc_exit_code: fn(u32) -> String,
-    pub svc_bad_location: &'static str,
     pub svc_daemon_missing: &'static str,
 }
 
@@ -818,6 +818,8 @@ pub static IT: Tr = Tr {
     changelog_title: |v| format!("Novità in HWAX {v}"),
     changelog_close: "Chiudi",
     changelog_items: &[
+        "Sicurezza: il servizio HWAX ora sta sempre in Programmi, protetto dalle modifiche anche se hai scelto un'altra cartella. Aggiornamento consigliato.",
+        "\"Accesso esterno\" disattivato scollega sempre subito le altre app; il setup di PawnIO viene accettato solo dal suo editore.",
         "\"Copia diagnostica\" (Impostazioni > Diagnostica) ora dice anche quali chip sono stati trovati e perché qualcosa non viene letto.",
         "Nomi dei sensori per alcune schede ASRock e MSI 2016-2021. Il clock totale della CPU ora si chiama \"Frequenza attiva CPU\".",
         "Mini widget orizzontale con sigle (CPU, GPU, RAM…) e opzione \"non cliccabile\" per usarlo sopra i giochi.",
@@ -943,6 +945,7 @@ pub static IT: Tr = Tr {
     pawnio_action_failed: |e| format!("Operazione PawnIO non riuscita: {e}"),
     pawnio_uac_cancelled: "Richiesta di amministratore (UAC) annullata dall'utente.",
     pawnio_unsigned: "Firma digitale Authenticode non valida o assente; operazione annullata.",
+    pawnio_publisher: |p| format!("Il setup è firmato da un editore inatteso ({p}); operazione annullata."),
     pawnio_hash_failed: "Verifica SHA-256 fallita; file scaricato scartato.",
     pawnio_not_found: "Programma di disinstallazione di PawnIO non trovato.",
     pawnio_release_unavailable: "Impossibile recuperare l'ultima release ufficiale di PawnIO.",
@@ -976,8 +979,7 @@ pub static IT: Tr = Tr {
     svc_running: "Il servizio HWAX è già in esecuzione: nuovo tentativo di connessione…",
     svc_failed: |e| format!("Servizio HWAX: {e}"),
     svc_exit_code: |c| format!("comando terminato con codice {c}."),
-    svc_bad_location: "HWAX non è installato in Programmi: riesegui il setup per registrare il servizio.",
-    svc_daemon_missing: "hwax-daemon.exe non trovato nella cartella di HWAX: riesegui il setup.",
+    svc_daemon_missing: "hwax-daemon.exe non trovato in Programmi\\HWAX: riesegui il setup.",
 };
 
 pub static EN: Tr = Tr {
@@ -1027,6 +1029,8 @@ pub static EN: Tr = Tr {
     changelog_title: |v| format!("What's new in HWAX {v}"),
     changelog_close: "Close",
     changelog_items: &[
+        "Security: the HWAX service now always lives in Program Files, protected from changes even if you chose another folder. Update recommended.",
+        "Turning \"External access\" off always disconnects other apps right away; the PawnIO setup is accepted only from its publisher.",
         "\"Copy diagnostics\" (Settings > Diagnostics) now also tells which chips were found and why something is not read.",
         "Sensor names for some 2016-2021 ASRock and MSI boards. The total CPU clock is now called \"CPU Active Clock\".",
         "Horizontal mini widget with short tags (CPU, GPU, RAM…) and a click-through option to use it over games.",
@@ -1152,6 +1156,7 @@ pub static EN: Tr = Tr {
     pawnio_action_failed: |e| format!("PawnIO operation failed: {e}"),
     pawnio_uac_cancelled: "Administrator confirmation (UAC) was cancelled.",
     pawnio_unsigned: "Authenticode digital signature is missing or invalid; operation aborted.",
+    pawnio_publisher: |p| format!("The setup is signed by an unexpected publisher ({p}); operation aborted."),
     pawnio_hash_failed: "SHA-256 verification failed; downloaded file discarded.",
     pawnio_not_found: "PawnIO uninstaller not found.",
     pawnio_release_unavailable: "Could not fetch the latest official PawnIO release.",
@@ -1185,8 +1190,7 @@ pub static EN: Tr = Tr {
     svc_running: "The HWAX service is already running: retrying the connection…",
     svc_failed: |e| format!("HWAX service: {e}"),
     svc_exit_code: |c| format!("command exited with code {c}."),
-    svc_bad_location: "HWAX is not installed in Program Files: run the setup again to register the service.",
-    svc_daemon_missing: "hwax-daemon.exe not found in the HWAX folder: run the setup again.",
+    svc_daemon_missing: "hwax-daemon.exe not found in Program Files\\HWAX: run the setup again.",
 };
 
 #[cfg(test)]
@@ -1288,7 +1292,6 @@ mod tests {
                 t.svc_started,
                 t.svc_installed,
                 t.svc_running,
-                t.svc_bad_location,
                 t.svc_daemon_missing,
             ];
             let lists = t.columns.iter().chain(&t.hidden).chain(&t.reasons).chain(&t.themes).chain(&fixed);
@@ -1310,6 +1313,7 @@ mod tests {
                     && (t.pawnio_installing_pct)(42).contains("42")
                     && (t.pawnio_action_failed)("err").contains("err")
                     && (t.pawnio_exit_code)(1603).contains("1603")
+                    && (t.pawnio_publisher)("Acme").contains("Acme")
                     && (t.svc_failed)("err").contains("err")
                     && (t.svc_exit_code)(1060).contains("1060")
             );

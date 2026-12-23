@@ -33,7 +33,7 @@ Ultra-light hardware monitor for Windows 10/11 x64 (hardware from 2016 on): a ba
 
 ## Install
 
-Download `HWAX-Setup-<version>.exe` from the Releases page (built by GitHub Actions from the tagged source), or build it (below). The installer registers the `HWAX` service, installs the UI and, optionally, the Stream Deck plugin and the PawnIO driver (via `winget`).
+Download `HWAX-Setup-<version>.exe` from the Releases page (built by GitHub Actions from the tagged source), or build it (below). The installer registers the `HWAX` service, installs the UI and, optionally, the Stream Deck plugin and the PawnIO driver (via `winget`). You can choose the folder of the UI; the service and the uninstaller always go to `C:\Program Files\HWAX`, because the service runs as LocalSystem and only administrators may be able to change its files.
 
 ## Stream Deck
 
@@ -72,15 +72,15 @@ Set `HWAX_SIGN_THUMBPRINT` to the thumbprint of a code-signing certificate to ha
 
 Only the installer is signed this way; the executables inside it stay unsigned (signing them needs a second request before Inno Setup packs them).
 
-Service management (administrator): `hwax-daemon.exe --install-service` / `--uninstall-service`. Settings live in `%ProgramData%\HWAX`; logs in the `logs` folder of the install directory (`logs\service\hwax-daemon.log`, `logs\hwax-ui.log`).
+Service management (administrator): `hwax-daemon.exe --install-service` / `--uninstall-service`. Settings live in `%ProgramData%\HWAX`; the service log is `C:\Program Files\HWAX\service-logs\hwax-daemon.log`, the UI log is `logs\hwax-ui.log` in the UI folder.
 
 ## Settings
 
 From the UI (gear icon):
 - **Theme:** dark, light or follow Windows.
 - **Language:** Italian, English or follow Windows.
-- **External access:** allow or block the Stream Deck plugin and other local apps (the UI always works).
-- **PawnIO driver:** on/off, plus install / uninstall from Settings (official signed installer from GitHub, SHA-256 and Authenticode checked, UAC prompt).
+- **External access:** allow or block the Stream Deck plugin and other local apps (the UI always works). This is a convenience switch, not a security barrier: the service only accepts connections from this PC and from local web pages, but it cannot tell the HWAX UI from another program running on the same PC that claims to be it, which could then read the sensors and change these settings.
+- **PawnIO driver:** on/off, plus install / uninstall from Settings (official signed installer from GitHub, SHA-256, Authenticode signature and publisher checked, UAC prompt).
 - **Close to tray** (off by default): the window close button hides HWAX in the notification area. Only one HWAX window runs at a time; launching it again brings the open one to the front.
 - **Tray menu:** right-click the tray icon to open HWAX, show the mini widget, switch it vertical/horizontal, toggle click-through, or pick the value shown in the icon (automatic, none, or one of your Favorites).
 - **Start with Windows:** opens HWAX hidden in the notification area when you sign in (the installer offers the same option).
@@ -96,7 +96,7 @@ From the UI (gear icon):
 - **Record gaming sessions automatically** (off by default): starts a recording when GPU load stays at 70 % or more for 60 s, stops it after 120 s below 30 %. Manual recordings are never stopped.
 - **Copy diagnostics:** Settings → Diagnostics → "Copy diagnostics" copies to the clipboard the same information as `hwax-daemon.exe --dump` (HWAX and Windows version, service and driver status, a hardware probe report explaining what is not read, every sensor with its value; no serial numbers, user name, host name or paths). The probe report lists CPU family/model, motherboard, PawnIO modules, the Super I/O chips with their raw ids (unknown ones too), the SMBus controller and answering DIMM addresses, and each GPU with the vendor API in use. It works without needing administrator rights: paste it into your report when you report a hardware or missing-sensor issue.
 - **Diagnostics:** "Export log" bundles the service and UI logs into `Documents\HWAX\hwax-log-<date>-<time>.txt` and shows it in Explorer. Optional "Show technical IDs in tooltips" reveals internal sensor IDs (e.g. `gpu.0.load.core`) alongside localized sensor descriptions.
-- **Service not running:** when the UI cannot reach the HWAX service it offers a "Start / repair service" button (UAC prompt; only for an installation under Program Files).
+- **Service not running:** when the UI cannot reach the HWAX service it offers a "Start / repair service" button (UAC prompt).
 - **Auto refresh:** sensors are re-detected after resuming from sleep and when devices are plugged in or removed.
 - **Check for updates:** once a day the UI asks GitHub (`api.github.com`) for the latest release; nothing else is sent. This is the only network request HWAX makes. "Installa" downloads the installer from the GitHub release, checks its SHA-256 against the digest GitHub publishes and runs it (UAC prompt), then HWAX reopens.
 

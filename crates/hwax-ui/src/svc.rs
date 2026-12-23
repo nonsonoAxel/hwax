@@ -1,6 +1,6 @@
 //! "Start / repair HWAX service": reads the service state without elevation, then, only on an explicit click,
-//! starts it (`sc.exe start HWAX` from System32) or registers it (`hwax-daemon.exe --install-service` from the
-//! HWAX folder in Program Files) through a UAC prompt. Fixed arguments only: nothing user-supplied reaches a
+//! starts it (`sc.exe start HWAX` from System32) or registers it (`hwax-daemon.exe --install-service` from
+//! `Program Files\HWAX`, wherever the UI itself is installed) through a UAC prompt. Fixed arguments only: nothing user-supplied reaches a
 //! command line.
 use crate::pawnio_mgr::run_elevated_and_wait;
 use crate::shell::Waker;
@@ -12,7 +12,7 @@ use core::ptr::{null, null_mut};
 use std::fs::File;
 use std::os::windows::ffi::OsStringExt;
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use windows_sys::Win32::Foundation::{GetLastError, ERROR_SERVICE_DOES_NOT_EXIST};
 use windows_sys::Win32::Storage::FileSystem::{
@@ -118,20 +118,10 @@ fn program_files() -> Option<PathBuf> {
     }
 }
 
-/// `dir` is strictly below `root`, compared component-wise and case-insensitively, with no `.`/`..` tricks.
-fn is_below(dir: &Path, root: &Path) -> bool {
-    let norm = |p: &Path| -> Option<Vec<String>> {
-        p.components()
-            .map(|c| match c {
-                Component::CurDir | Component::ParentDir => None,
-                c => Some(c.as_os_str().to_string_lossy().to_lowercase()),
-            })
-            .collect()
-    };
-    match (norm(dir), norm(root)) {
-        (Some(d), Some(r)) => root.is_absolute() && r.len() > 2 && d.len() > r.len() && d.starts_with(&r),
-        _ => false,
-    }
+/// Where the installer always puts the service, even when the UI goes to a custom folder: it runs as LocalSystem, so its
+/// folder must be admin-only (keep in sync with `SvcDir` in installer\hwax.iss).
+pub fn daemon_dir() -> Option<PathBuf> {
+    program_files().map(|p| p.join("HWAX"))
 }
 
 /// Opens `path` without following reparse points and denies writers/deleters while the handle lives,
@@ -159,17 +149,14 @@ fn start_service() -> Result<(), String> {
     }
 }
 
-/// The daemon registers its own path as a LocalSystem service binary, so it must live in an admin-only folder:
-/// only an HWAX folder under Program Files (where the installer puts it) is accepted.
+/// The daemon registers its own path as a LocalSystem service binary: only the one in `daemon_dir` is accepted.
 fn install_service() -> Result<(), String> {
     let t = tr();
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    let dir = exe.parent().ok_or(t.svc_bad_location)?;
-    let pf = program_files().ok_or(t.svc_bad_location)?;
-    let dir_ok = std::fs::symlink_metadata(dir)
+    let dir = daemon_dir().ok_or(t.svc_daemon_missing)?;
+    let dir_ok = std::fs::symlink_metadata(&dir)
         .is_ok_and(|m| m.is_dir() && (m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) == 0);
-    if !is_below(dir, &pf) || !dir_ok {
-        return Err(t.svc_bad_location.into());
+    if !dir_ok {
+        return Err(t.svc_daemon_missing.into());
     }
     let daemon = dir.join(DAEMON_EXE);
     let f = open_checked(&daemon, t.svc_daemon_missing)?;
@@ -274,21 +261,10 @@ mod tests {
     }
 
     #[test]
-    fn install_only_below_program_files() {
-        let pf = Path::new(r"C:\Program Files");
-        assert!(is_below(Path::new(r"C:\Program Files\HWAX"), pf));
-        assert!(is_below(Path::new(r"c:\program files\hwax"), pf));
-        for bad in [
-            r"C:\Program Files",
-            r"C:\Program Files (x86)\HWAX",
-            r"C:\Users\me\Downloads\HWAX",
-            r"D:\Program Files\HWAX",
-            r"C:\Program Files\..\Users\me",
-            r"Program Files\HWAX",
-        ] {
-            assert!(!is_below(Path::new(bad), pf), "{bad}");
-        }
-        assert!(!is_below(Path::new(r"C:\HWAX"), Path::new(r"C:\")));
+    fn daemon_is_only_taken_from_program_files() {
+        let dir = daemon_dir().unwrap();
+        assert!(dir.is_absolute() && dir.ends_with("HWAX"));
+        assert_eq!(dir.parent(), program_files().as_deref());
     }
 
     #[test]
