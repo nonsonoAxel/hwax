@@ -1,0 +1,46 @@
+name: Audit
+# Known-vulnerability check of both lockfiles. A database that cannot be reached fails the job as well: no silent pass.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: '17 6 * * 1'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  cargo:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Install cargo-audit
+        env:
+          VERSION: 0.23.0
+          SHA256: 4f01c74ed84b2dffd0b1d37012a62cdf2a92c96e25bdf8eec7fcc0d4d3eb7811
+        run: |
+          name="cargo-audit-x86_64-unknown-linux-musl-v$VERSION"
+          curl -sSfL --retry 3 -o audit.tgz "https://github.com/rustsec/rustsec/releases/download/cargo-audit%2Fv$VERSION/$name.tgz"
+          echo "$SHA256  audit.tgz" | sha256sum -c -
+          tar -xzf audit.tgz --strip-components=1 -C "$RUNNER_TEMP" "$name/cargo-audit"
+      # All platforms in Cargo.lock; `cargo tree -i <crate> --target x86_64-pc-windows-msvc` tells whether HWAX ships it.
+      - run: $RUNNER_TEMP/cargo-audit audit
+  npm:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: streamdeck-plugin
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 24
+      - name: Shipped dependencies
+        run: npm audit --package-lock-only --omit=dev
+      - name: All dependencies (build tools included)
+        if: ${{ !cancelled() }}
+        run: npm audit --package-lock-only
