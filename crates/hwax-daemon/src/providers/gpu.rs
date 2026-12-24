@@ -89,13 +89,15 @@ fn node_perf(h: u32, node: u32) -> Option<D3DKMT_NODE_PERFDATA> {
     query(h, KMTQAITYPE_NODEPERFDATA, &mut p).then_some(p)
 }
 
-fn busy_times(g: &Gpu) -> Vec<i64> {
-    (0..g.nodes)
+/// Running time per node; `None` when no node answers (adapter gone or reset).
+fn busy_times(g: &Gpu) -> Option<Vec<i64>> {
+    let times: Vec<Option<i64>> = (0..g.nodes)
         .map(|n| {
             stats(g.luid, D3DKMT_QUERYSTATISTICS_NODE, n)
-                .map_or(0, |r| unsafe { r.NodeInformation.GlobalInformation.RunningTime })
+                .map(|r| unsafe { r.NodeInformation.GlobalInformation.RunningTime })
         })
-        .collect()
+        .collect();
+    times.iter().any(Option::is_some).then(|| times.into_iter().map(Option::unwrap_or_default).collect())
 }
 
 /// (used, total) MB; `None` when no segment answers (adapter gone or reset).
@@ -374,19 +376,18 @@ impl HardwareProvider for GpuKmt {
                     }
                     "load.core" => {
                         // Task Manager semantics: busiest engine over the elapsed wall time (100 ns units).
-                        let now = (Instant::now(), busy_times(g));
-                        let load = g.last_busy.as_ref().and_then(|(t0, b0)| {
-                            let wall = now.0.duration_since(*t0).as_nanos() as f64 / 100.0;
+                        let now = busy_times(g).map(|b| (Instant::now(), b));
+                        let load = now.as_ref().zip(g.last_busy.as_ref()).and_then(|((t1, b1), (t0, b0))| {
+                            let wall = t1.duration_since(*t0).as_nanos() as f64 / 100.0;
                             (wall > 0.0).then(|| {
-                                now.1
-                                    .iter()
+                                b1.iter()
                                     .zip(b0)
                                     .map(|(b, a)| (b - a).max(0) as f64 / wall * 100.0)
                                     .fold(0.0, f64::max)
                                     .min(100.0)
                             })
                         });
-                        g.last_busy = Some(now);
+                        g.last_busy = now;
                         load
                     }
                     _ => None,
@@ -427,9 +428,9 @@ mod tests {
         assert!(after < before + 20, "handles {before} -> {after}");
     }
 
-    /// An adapter that stopped answering (driver update, TDR, disabled): no VRAM reading, not zero.
+    /// An adapter that stopped answering (driver update, TDR, disabled): no reading, not a zero.
     #[test]
-    fn dead_adapter_reports_no_vram() {
+    fn dead_adapter_reports_no_vram_or_load() {
         let g = Gpu {
             h: 0,
             luid: LUID { LowPart: u32::MAX, HighPart: -1 },
@@ -444,7 +445,7 @@ mod tests {
             intel: None,
         };
         let mut p = GpuKmt { gpus: vec![g] };
-        let ids: Vec<SensorId> = ["vram.used_mb", "vram.total_mb"].map(|m| format!("gpu.0.{m}")).into();
+        let ids: Vec<SensorId> = ["load.core", "vram.used_mb", "vram.total_mb"].map(|m| format!("gpu.0.{m}")).into();
         p.poll(&ids);
         std::thread::sleep(std::time::Duration::from_millis(20));
         assert_eq!(p.poll(&ids), Readings::new());
