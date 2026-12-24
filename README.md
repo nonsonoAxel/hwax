@@ -1,105 +1,74 @@
-<p align="center"><img src="assets/hwax-256.png" width="96" alt="HWAX"></p>
+<p align="center"><img src="assets/hwax-256.png" width="96" alt=""></p>
+<h1 align="center">HWAX</h1>
+<p align="center">Every sensor of your Windows PC, live: in a window, over your game, on your Stream Deck.</p>
 
-# HWAX
+<p align="center"><img src="docs/media/demo.webp" width="800" alt="HWAX in motion: the main window with live sensors and a chart, the mini widget over a game, Stream Deck keys changing colour when a threshold is passed"></p>
 
-Ultra-light hardware monitor for Windows 10/11 x64 (hardware from 2016 on): a background service that reads CPU, GPU, RAM, storage, network, motherboard and battery sensors and serves them over a local WebSocket to a minimal desktop UI and an Elgato Stream Deck plugin.
+- **Temperatures, load, clocks, power, fans, voltages, drives, network, battery**, with minimum, maximum and average.
+- **Mini widget** that stays on top of your game and can let clicks pass through.
+- **Elgato Stream Deck plugin** for keys and Stream Deck+ dials.
+- **Alerts:** pick a warning and a critical threshold for any sensor and get a Windows notification.
+- **Charts and CSV recording**, also started automatically when you play.
+- **Light:** the service takes about 10 MB of memory. A sensor is read only while something is showing it.
+- **Private:** no account, no cloud, no telemetry. English and Italian.
 
-- **Light:** the service uses ~6–8 MB private memory and polls a sensor only while some client is subscribed to it.
-- **Local only:** everything talks over `ws://127.0.0.1:17321/ws`; browser pages from other origins are refused.
-- **Kernel driver optional:** CPU temperatures, package and per-core power, per-core clocks and motherboard fans/voltages/temperatures come from the signed [PawnIO](https://pawnio.eu) driver when it is installed and enabled. Without it HWAX runs in user mode and tells clients which sensors are hidden. PawnIO can be switched off from the UI settings, e.g. before playing games whose anti-cheat blocks it (Windows unloads the driver at the next restart).
-
-## Sensors
-
-| Source | Sensors |
+| Dark | Light |
 |---|---|
-| Windows (user mode) | CPU load per thread, clocks, RAM (including virtual commit usage), GPU (D3DKMT; NVIDIA NVAPI, AMD ADLX and Intel IGCL for board power, hot spot/VRAM temperature, fan speed and NVIDIA/Intel throttling where exposed), storage temperature (with SATA SMART fallback), throughput and activity %, extended NVMe health (`crit_warn`, life remaining, available spare, data written, power-on hours, unsafe shutdowns, media errors), SATA SMART (power-on hours, reallocated, pending and uncorrectable sectors; service only), network rates and session totals, laptop battery (charge, health, power, voltage, remaining runtime) |
-| PawnIO, AMD Zen 2–5 | Tctl/Tdie, CCD temperatures, package power, per-core effective clock and power, thermal throttling |
-| PawnIO, Intel Core 12th–14th gen / Core Ultra | Package temperature (TjMax from the CPU), package/cores/iGPU/DRAM power (RAPL, where exposed), per-core temperature and effective clock with P-core / E-core labels on hybrid CPUs, thermal/power throttling (untested on hardware) |
-| PawnIO, Super I/O | Nuvoton NCT6687D (MSI boards): fans, voltages, board temperatures. Nuvoton NCT679x/NCT6701D and ITE IT86xx/IT87xx: fans, temperatures, voltages, with named inputs and voltage dividers for many recent ASUS, ASRock, Gigabyte and MSI boards (AM5, Z690/Z790/B760) and for the 2016–2021 ASUS, Gigabyte and (a few) ASRock and MSI models LibreHardwareMonitor identifies (e.g. ASRock X570 Taichi, MSI MEG X570 ACE, ROG Crosshair VIII, Maximus X–XII, Strix X570-I/B550-F/B550-I, Prime X370-PRO, Gigabyte B450/B550/X570/Z390 AORUS and GAMING X, B560M AORUS); ITE IT8620E/28E/55E/65E/86E/88E/21F/28F/71E/72E and Nuvoton NCT6791D–6798D are detected; tables from LibreHardwareMonitor, untested on hardware; generic names on other boards |
-| PawnIO, chipset SMBus (AMD FCH / Intel PCH) | DDR5 module temperatures (SPD5118 hub sensor) or, on DDR4 boards, JEDEC TSE2004av/jc42 sensors at 0x18-0x1F (read-word only), strictly read-only (Intel and DDR4 untested on hardware) |
+| ![Main window, dark theme](docs/media/main-dark.png) | ![Main window, light theme](docs/media/main-light.png) |
 
-`hwax-daemon.exe --dump` (as administrator for PawnIO sensors) prints every sensor with its current value.
-
-## Components
-
-| Path | What |
-|---|---|
-| `crates/hwax-protocol` | Shared JSON message types (see `SPEC.md` §4) |
-| `crates/hwax-daemon` | Windows service / console daemon, hardware providers, WebSocket server |
-| `crates/hwax-ui` | Desktop UI (`hwax.exe`), egui rendered on the CPU, tray icon |
-| `streamdeck-plugin` | Stream Deck plugin (TypeScript, `@elgato/streamdeck`): "Sensor Display" for keys and Stream Deck+ dials |
-| `installer` | Inno Setup script and build script |
-| `assets` | Logo (`hwax-mark.svg`); icons are generated by `streamdeck-plugin/scripts/gen-icons.ts` |
+<sub>Video and screenshots show the real interface with simulated values.</sub>
 
 ## Install
 
-Download `HWAX-Setup-<version>.exe` from the Releases page (built by GitHub Actions from the tagged source), or build it (below). The installer registers the `HWAX` service, installs the UI and, optionally, the Stream Deck plugin and the PawnIO driver (via `winget`). You can choose the folder of the UI; the service and the uninstaller always go to `C:\Program Files\HWAX`, because the service runs as LocalSystem and only administrators may be able to change its files.
+Windows 10 or 11, x64, on a PC from 2016 or later. Download `HWAX-Setup-<version>.exe` from [Releases](https://github.com/nonsonoAxel/hwax/releases/latest) and run it.
+
+The setup is not code-signed yet, so Windows SmartScreen may show "Windows protected your PC": choose *More info*, then *Run anyway*. The file is built by GitHub Actions from the tagged source, and GitHub shows its SHA-256 next to it.
+
+The setup installs the `HWAX` service and the app and, if you want, the Stream Deck plugin and the PawnIO driver. You can remove everything from Windows *Installed apps*.
+
+### Do I need the PawnIO driver?
+
+[PawnIO](https://pawnio.eu) is a signed third-party driver. HWAX needs it only for CPU temperature and power, per-core clocks, and motherboard fans, voltages and temperatures. Without it everything else works, and HWAX tells you which sensors are missing. HWAX only reads through it: it never changes fan speeds, voltages or clocks.
+
+Some anti-cheat software (such as FACEIT) blocks drivers of this kind. You can switch PawnIO off in the HWAX settings before playing; Windows unloads it at the next restart.
+
+## What it reads
+
+| Hardware | Without driver | With PawnIO |
+|---|---|---|
+| CPU | load per thread, clocks | temperatures, power, effective clocks, throttling (AMD Ryzen, Intel Core) |
+| NVIDIA, AMD, Intel GPU | load, clocks, VRAM, temperatures, power, fans, where the driver exposes them | |
+| Memory | usage, commit | DDR5 and DDR4 module temperatures |
+| Drives | temperature, throughput, activity, SMART / NVMe health | |
+| Motherboard | | fans, temperatures, voltages (Nuvoton and ITE chips) |
+| Network, battery | traffic; charge, health, power, time left | |
+
+Boards, chips and what has not been confirmed on a real PC yet: [docs/hardware.md](docs/hardware.md). Is a sensor missing or wrong? Open an [issue](https://github.com/nonsonoAxel/hwax/issues) and paste the text of Settings → Diagnostics → *Copy diagnostics* (no serial numbers, user name, host name or paths in it).
 
 ## Stream Deck
 
-The installer can add the plugin for you. It is also published on its own as `HWAX-StreamDeck-<version>.streamDeckPlugin` on the Releases page: double-click it to install it in the Stream Deck app (the HWAX service must be installed and "External access" enabled).
+![Stream Deck keys showing sensors as text, bar and graph](docs/media/streamdeck.png)
 
-- **Keys:** text, mini bar or mini graph, custom label, accent colour, refresh interval.
-- **Stream Deck+ dials:** the same action on a dial shows the sensor on the touch strip; rotate to change sensor, press or tap to change mode.
-- **Alerts:** optional "warning above" / "critical above" thresholds turn the value amber / red.
-- **Language** (Italian or English) is the one of the HWAX UI, for sensor names, messages and the settings panel; names renamed in the HWAX UI are used as they are.
+The setup can add the plugin. It is also on the Releases page as `HWAX-StreamDeck-<version>.streamDeckPlugin`: double-click it. It needs HWAX installed, with "External access" on in its settings.
 
-## Build
+- **Keys:** text, mini bar or mini graph, custom label, colour and refresh interval.
+- **Stream Deck+ dials:** the sensor shows on the touch strip; rotate to change sensor, press or tap to change style.
+- **Thresholds** turn the value amber or red.
+- **Language** (English or Italian) is the one set in HWAX.
 
-Requirements: Rust (stable), Node.js 24+, [Inno Setup 6](https://jrsoftware.org/isinfo.php) for the installer.
+## Privacy and security
 
-```powershell
-cargo build --release                       # daemon + UI
-target\release\hwax-daemon.exe --console    # run the daemon in a terminal
-target\release\hwax.exe                     # UI
-target\release\hwax.exe --tray              # UI started hidden in the tray
+- Everything runs on your PC. The service listens only on `127.0.0.1` and refuses browser pages from other sites.
+- Once a day the app asks `api.github.com` whether there is a new version; nothing about you or your PC is sent. You can turn it off in Settings. An update, or PawnIO, is downloaded only when you click, and its hash is checked before it runs.
+- The service runs as LocalSystem because PawnIO requires it. It lives in `C:\Program Files\HWAX`, where only administrators can change files.
 
-cd streamdeck-plugin; npm install; npm run build; npm test
-powershell -ExecutionPolicy Bypass -File installer\build.ps1   # -> installer\Output\HWAX-Setup-<version>.exe
-```
+## More
 
-Set `HWAX_SIGN_THUMBPRINT` to the thumbprint of a code-signing certificate to have `build.ps1` sign the executables and the installer.
-
-### Release signing (SignPath Foundation, optional)
-
-`.github/workflows/release.yml` can have the release installer signed by [SignPath Foundation](https://signpath.org/), free for open-source projects. Until the variables below exist, the `sign` job is skipped and releases are published unsigned as before. To turn it on (repository maintainer):
-
-1. Apply for SignPath Foundation (signpath.org → Foundation → Apply) with this repository; SignPath Foundation reviews the project and its OSI licence.
-2. Once approved, in the SignPath web app set up (or check, if the Foundation team created it) a **project** (note its slug, e.g. `hwax`), link it to this GitHub repository as a trusted build system (GitHub.com), and give it an **artifact configuration** for a ZIP that contains the installer: `<zip-file><pe-file path="HWAX-Setup-*.exe"><authenticode-sign/></pe-file></zip-file>` (the unsigned installer reaches SignPath as a GitHub artifact ZIP). Use the **release-signing** policy SignPath Foundation provides and note its slug (e.g. `release-signing`); its requests wait for a manual approval in SignPath.
-3. Create a CI user (or API token) allowed to submit requests for that policy and copy its API token.
-4. In GitHub → Settings → Secrets and variables → Actions, add the **variables** `SIGNPATH_ORGANIZATION_ID` (the organization ID shown in SignPath), `SIGNPATH_PROJECT_SLUG`, `SIGNPATH_SIGNING_POLICY_SLUG`, and the **secret** `SIGNPATH_API_TOKEN`.
-5. Push a `v*` tag. `build` uploads `installer-unsigned`; `sign` submits it, waits up to one hour for the approval, checks the Authenticode signature and uploads `installer-signed`; `publish` releases the signed `HWAX-Setup-<version>.exe`. If signing fails or times out, nothing is published: re-run the failed jobs (this submits a new request to approve).
-
-Only the installer is signed this way; the executables inside it stay unsigned (signing them needs a second request before Inno Setup packs them).
-
-Service management (administrator): `hwax-daemon.exe --install-service` / `--uninstall-service`. Settings live in `%ProgramData%\HWAX`; the service log is `C:\Program Files\HWAX\service-logs\hwax-daemon.log`, the UI log is `logs\hwax-ui.log` in the UI folder.
-
-## Settings
-
-From the UI (gear icon):
-- **Theme:** dark, light or follow Windows.
-- **Language:** Italian, English or follow Windows.
-- **External access:** allow or block the Stream Deck plugin and other local apps (the UI always works). This is a convenience switch, not a security barrier: the service only accepts connections from this PC and from local web pages, but it cannot tell the HWAX UI from another program running on the same PC that claims to be it, which could then read the sensors and change these settings.
-- **PawnIO driver:** on/off, plus install / uninstall from Settings (official signed installer from GitHub, SHA-256, Authenticode signature and publisher checked, UAC prompt).
-- **Close to tray** (off by default): the window close button hides HWAX in the notification area. Only one HWAX window runs at a time; launching it again brings the open one to the front.
-- **Tray menu:** right-click the tray icon to open HWAX, show the mini widget, switch it vertical/horizontal, toggle click-through, or pick the value shown in the icon (automatic, none, or one of your Favorites).
-- **Start with Windows:** opens HWAX hidden in the notification area when you sign in (the installer offers the same option).
-- **Alert notifications:** right-click a sensor to set separate warning and critical thresholds ("Avvisami sopra…" / "Soglia critica…") with Windows notifications (re-armed after dropping 3 % below, at most one every 5 minutes).
-- **Favorites, hidden sensors & custom order:** star sensors into the Favorites filter, hide unused sensors (toggle visibility anytime from the eye button in the bottom bar), and reorder groups or top-level sensors with animated drag-and-drop or the context menu (`Move up` / `Move down` / reset).
-- **Compact layout & multi-sensor chart:** category pills and search sit on one row at the top; controls (`Sparkline`, `Reset`, `Registra`, hidden toggle, `F5` hardware refresh, mini widget, settings) sit on the right of the bottom status bar. Right-click up to 4 sensors to open the live bottom chart panel with stats and threshold lines.
-- **Refresh interval:** configurable polling interval (`250 ms`–`2 s`) from Settings.
-- **Recording:** "Registra" writes every sensor once per update to `Documents\HWAX\hwax-<date>-<time>.csv` (separator and decimal mark follow the Windows regional settings, so Excel opens it directly), also while the window is hidden.
-- **Value in the tray icon:** show a live number (default: CPU temperature) instead of the logo.
-- **Min / Max / Avg:** every sensor keeps its minimum, maximum and average since HWAX started; "Reset" clears them. Hidden in narrow windows.
-- **Total power (estimated):** CPU package power plus GPU board power, usable in the tray icon and recordings.
-- **Mini widget:** the widget or tray button turns the window into an always-on-top panel with up to 6 sensors (badged in the main table); supports colored row icons, vertical/horizontal layout toggle and configurable opacity. Drag it anywhere, double-click or × to go back. In horizontal layout each value gets a short tag (CPU, GPU, RAM…, or your rename if short; can be turned off). Optional click-through lets mouse clicks pass to the window below (e.g. a game); turn it off from the tray menu. The main window reopens where you left it.
-- **Record gaming sessions automatically** (off by default): starts a recording when GPU load stays at 70 % or more for 60 s, stops it after 120 s below 30 %. Manual recordings are never stopped.
-- **Copy diagnostics:** Settings → Diagnostics → "Copy diagnostics" copies to the clipboard the same information as `hwax-daemon.exe --dump` (HWAX and Windows version, service and driver status, a hardware probe report explaining what is not read, every sensor with its value; no serial numbers, user name, host name or paths). The probe report lists CPU family/model, motherboard, PawnIO modules, the Super I/O chips with their raw ids (unknown ones too), the SMBus controller and answering DIMM addresses, and each GPU with the vendor API in use. It works without needing administrator rights: paste it into your report when you report a hardware or missing-sensor issue.
-- **Diagnostics:** "Export log" bundles the service and UI logs into `Documents\HWAX\hwax-log-<date>-<time>.txt` and shows it in Explorer. Optional "Show technical IDs in tooltips" reveals internal sensor IDs (e.g. `gpu.0.load.core`) alongside localized sensor descriptions.
-- **Service not running:** when the UI cannot reach the HWAX service it offers a "Start / repair service" button (UAC prompt).
-- **Auto refresh:** sensors are re-detected after resuming from sleep and when devices are plugged in or removed.
-- **Check for updates:** once a day the UI asks GitHub (`api.github.com`) for the latest release; nothing else is sent. This is the only network request HWAX makes. "Installa" downloads the installer from the GitHub release, checks its SHA-256 against the digest GitHub publishes and runs it (UAC prompt), then HWAX reopens.
+- [Settings and features](docs/settings.md)
+- [Supported hardware and sensors](docs/hardware.md)
+- [Building, components, release signing](docs/building.md)
+- [Protocol and design](SPEC.md) (in Italian)
 
 ## License
 
-MIT, see `LICENSE`. The bundled PawnIO modules are LGPL-2.1. `crates/hwax-daemon/src/providers/superio_boards.rs` contains board tables transcribed from LibreHardwareMonitor and is MPL-2.0.
+MIT, see [LICENSE](LICENSE). The bundled PawnIO modules are LGPL-2.1. `crates/hwax-daemon/src/providers/superio_boards.rs` contains board tables transcribed from LibreHardwareMonitor and is MPL-2.0.

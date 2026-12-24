@@ -1,0 +1,12 @@
+# Supported hardware and sensors
+
+"Untested on hardware" means the code follows public documentation and tables and much of it is tested against simulated chips, but nobody has confirmed it on a real PC yet. If you have one of those PCs, open an issue with the text of Settings → Diagnostics → "Copy diagnostics": it has no serial numbers, user name, host name or paths.
+
+| Source | Sensors |
+|---|---|
+| Windows (user mode) | CPU load per thread, clocks, RAM (including virtual commit usage), GPU (D3DKMT; NVIDIA NVAPI, AMD ADLX and Intel IGCL for board power, hot spot/VRAM temperature, fan speed and NVIDIA/Intel throttling where exposed), storage temperature (with SATA SMART fallback), throughput and activity %, extended NVMe health (`crit_warn`, life remaining, available spare, data written, power-on hours, unsafe shutdowns, media errors), SATA SMART (power-on hours, reallocated, pending and uncorrectable sectors; service only), network rates and session totals, laptop battery (charge, health, power, voltage, remaining runtime) |
+| PawnIO, AMD Ryzen (Zen 1–5) | Tctl/Tdie, CCD temperatures, package power, per-core effective clock and power, thermal throttling |
+| PawnIO, Intel Core and Core Ultra | Package temperature (TjMax from the CPU), package/cores/iGPU/DRAM power (RAPL, where exposed), per-core temperature and effective clock with P-core / E-core labels on hybrid CPUs, thermal/power throttling (untested on hardware) |
+| PawnIO, Super I/O | Nuvoton NCT6687D (MSI boards): fans, voltages, board temperatures. Nuvoton NCT679x/NCT6701D and ITE IT86xx/IT87xx: fans, temperatures, voltages, with named inputs and voltage dividers for many recent ASUS, ASRock, Gigabyte and MSI boards (AM5, Z690/Z790/B760) and for the 2016–2021 ASUS, Gigabyte and (a few) ASRock and MSI models LibreHardwareMonitor identifies (e.g. ASRock X570 Taichi, MSI MEG X570 ACE, ROG Crosshair VIII, Maximus X–XII, Strix X570-I/B550-F/B550-I, Prime X370-PRO, Gigabyte B450/B550/X570/Z390 AORUS and GAMING X, B560M AORUS); ITE IT8620E/28E/55E/65E/86E/88E/21F/28F/71E/72E and Nuvoton NCT6791D–6798D are detected; tables from LibreHardwareMonitor, untested on hardware; generic names on other boards |
+| PawnIO, chipset SMBus (AMD FCH / Intel PCH) | DDR5 module temperatures (SPD5118 hub sensor) or, on DDR4 boards, JEDEC TSE2004av/jc42 sensors at 0x18-0x1F (read-word only), strictly read-only (Intel and DDR4 untested on hardware) |
+
