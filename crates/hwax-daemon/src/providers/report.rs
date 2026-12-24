@@ -16,8 +16,17 @@ pub enum Section {
 
 type Sections = [Vec<String>; 4];
 
+#[cfg(not(test))]
 static SECTIONS: Mutex<Sections> = Mutex::new([Vec::new(), Vec::new(), Vec::new(), Vec::new()]);
 
+/// Per thread in tests, so parallel simulated probes don't share a report.
+#[cfg(test)]
+fn sections() -> MutexGuard<'static, Sections> {
+    thread_local!(static SECTIONS: &'static Mutex<Sections> = Box::leak(Box::default()));
+    SECTIONS.with(|s| *s).lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[cfg(not(test))]
 fn sections() -> MutexGuard<'static, Sections> {
     SECTIONS.lock().unwrap_or_else(|e| e.into_inner())
 }

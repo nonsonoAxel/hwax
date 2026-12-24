@@ -16,6 +16,8 @@ mod nvapi;
 mod pawnio;
 mod pdh;
 pub mod report;
+#[cfg(test)]
+mod sim;
 mod storage;
 mod superio;
 

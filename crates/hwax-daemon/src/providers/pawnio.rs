@@ -18,6 +18,7 @@ use windows_sys::Win32::System::LibraryLoader::{
     GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32,
 };
 use windows_sys::Win32::System::SystemInformation::{GetLogicalProcessorInformationEx, RelationProcessorCore};
+#[cfg(not(test))]
 use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadAffinityMask};
 
 static AMD_MODULE: &[u8] = include_bytes!("../../pawnio/AMDFamily17.bin");
@@ -174,12 +175,15 @@ impl Lib {
         if hr < 0 {
             bail!("PawnIO driver not running (0x{hr:08X})");
         }
-        let m = Module { lib: self, h };
+        let m = Real { lib: self, h };
         let hr = unsafe { (m.lib.load)(m.h, blob.as_ptr(), blob.len()) };
         if hr < 0 {
             bail!("PawnIO module rejected this CPU (0x{hr:08X})");
         }
-        Ok(m)
+        #[cfg(not(test))]
+        return Ok(Module(m));
+        #[cfg(test)]
+        return Ok(Module(Backend::Real(m)));
     }
 }
 
@@ -208,17 +212,46 @@ fn start_driver() -> bool {
     false
 }
 
-pub(super) struct Module {
+/// A loaded PawnIO module. Every hardware access of the providers goes through `exec`.
+pub(super) struct Module(Backend);
+
+struct Real {
     lib: Lib,
     h: HANDLE,
+}
+
+#[cfg(not(test))]
+type Backend = Real;
+
+/// Tests swap the driver for a simulated device (`providers/sim`).
+#[cfg(test)]
+enum Backend {
+    Real(Real),
+    Sim(Box<dyn super::sim::Device>),
+}
+
+impl Real {
+    fn exec(&self, func: &[u8], input: &[u64], out: &mut [u64]) -> Option<usize> {
+        let mut n = 0usize;
+        let hr = unsafe { (self.lib.exec)(self.h, func.as_ptr(), input.as_ptr(), input.len(), out.as_mut_ptr(), out.len(), &mut n) };
+        (hr >= 0).then_some(n)
+    }
 }
 
 impl Module {
     /// Number of output cells written.
     pub(super) fn exec(&self, func: &[u8], input: &[u64], out: &mut [u64]) -> Option<usize> {
-        let mut n = 0usize;
-        let hr = unsafe { (self.lib.exec)(self.h, func.as_ptr(), input.as_ptr(), input.len(), out.as_mut_ptr(), out.len(), &mut n) };
-        (hr >= 0).then_some(n)
+        #[cfg(not(test))]
+        return self.0.exec(func, input, out);
+        #[cfg(test)]
+        return match &self.0 {
+            Backend::Real(r) => r.exec(func, input, out),
+            Backend::Sim(d) => d.exec(func, input, out),
+        };
+    }
+    #[cfg(test)]
+    pub(super) fn sim(device: impl super::sim::Device + 'static) -> Self {
+        Module(Backend::Sim(Box::new(device)))
     }
     fn exec1(&self, func: &[u8], arg: u64) -> Option<u64> {
         let mut o = [0u64];
@@ -232,14 +265,14 @@ impl Module {
     }
 }
 
-impl Drop for Module {
+impl Drop for Real {
     fn drop(&mut self) {
         unsafe { (self.lib.close)(self.h) };
     }
 }
 
 #[derive(Clone, Copy)]
-enum Vendor {
+pub(super) enum Vendor {
     Amd { family: u32, model: u32 },
     Intel,
 }
@@ -397,7 +430,7 @@ impl Energy {
     /// Watts since the previous call (None on the first call).
     fn watts(&mut self, m: &Module) -> Option<f64> {
         let e = m.msr(self.msr)? as u32;
-        let now = Instant::now();
+        let now = now();
         let w = self.last.and_then(|(pe, pt)| rapl_watts(pe, e, self.unit_j, now.duration_since(pt).as_secs_f64()));
         self.last = Some((e, now));
         w
@@ -430,7 +463,22 @@ fn core_topology() -> Vec<Vec<u32>> {
     cores
 }
 
+/// Sample time of the energy and APERF counters (tests use a simulated clock).
+fn now() -> Instant {
+    #[cfg(not(test))]
+    return Instant::now();
+    #[cfg(test)]
+    return super::sim::clock::now();
+}
+
+/// Runs `f` on the simulated logical processor `cpu`.
+#[cfg(test)]
+fn on_cpu<T>(cpu: u32, f: impl FnOnce() -> T) -> T {
+    super::sim::msr::on_cpu(cpu, f)
+}
+
 /// Runs `f` on logical processor `cpu` (the poller thread is pinned for the call).
+#[cfg(not(test))]
 fn on_cpu<T>(cpu: u32, f: impl FnOnce() -> T) -> T {
     let prev = unsafe { SetThreadAffinityMask(GetCurrentThread(), 1usize << cpu) };
     let r = f();
@@ -438,6 +486,20 @@ fn on_cpu<T>(cpu: u32, f: impl FnOnce() -> T) -> T {
         unsafe { SetThreadAffinityMask(GetCurrentThread(), prev) };
     }
     r
+}
+
+/// What the provider asks CPUID, the registry and Windows about the machine.
+pub(super) struct CpuEnv {
+    pub(super) vendor: Vendor,
+    /// Processor name string (also the Tctl offset key).
+    pub(super) name: String,
+    /// Intel display model.
+    pub(super) model: u32,
+    pub(super) hybrid: bool,
+    /// Logical processors of each physical core.
+    pub(super) cores: Vec<Vec<u32>>,
+    /// Per core: CPUID.1Ah EAX read on it (0 on non-hybrid parts).
+    pub(super) leaf_1a: Vec<u32>,
 }
 
 struct Core {
@@ -457,7 +519,7 @@ impl Core {
         let mut n = 0;
         for (i, &cpu) in self.cpus.iter().enumerate() {
             let Some(a) = on_cpu(cpu, || m.msr(msr)) else { continue };
-            let now = Instant::now();
+            let now = now();
             if let Some((pa, pt)) = self.aperf[i] {
                 let dt = now.duration_since(pt).as_secs_f64();
                 if dt > 0.05 && dt < 5.0 {
@@ -505,10 +567,10 @@ impl PawnCpu {
         }
     }
 
-    fn probe_cores(&mut self, m: &Module, vendor: Vendor, device: &str, out: &mut Vec<SensorDescriptor>) {
-        let amd = matches!(vendor, Vendor::Amd { .. });
-        let hybrid = !amd && intel_hybrid();
-        for (n, cpus) in core_topology().into_iter().enumerate() {
+    fn probe_cores(&mut self, m: &Module, env: &CpuEnv, out: &mut Vec<SensorDescriptor>) {
+        let amd = matches!(env.vendor, Vendor::Amd { .. });
+        let device = env.name.as_str();
+        for (n, cpus) in env.cores.iter().cloned().enumerate() {
             let first = cpus[0];
             let id = |s: &str| format!("{CORE_PREFIX}{n}.{s}");
             let mut core = Core { aperf: vec![None; cpus.len()], aperf_msr: amd.then_some(AMD_APERF_RO), cpus, energy: None };
@@ -525,8 +587,7 @@ impl PawnCpu {
                 if on_cpu(first, || m.msr(INTEL_PERF_STATUS)).is_none() {
                     return;
                 }
-                // CPUID runs on the current logical processor: pin to read this core's type.
-                let kind = if hybrid { on_cpu(first, || intel_core_kind(__cpuid(0x1A).eax)) } else { None };
+                let kind = if env.hybrid { env.leaf_1a.get(n).copied().and_then(intel_core_kind) } else { None };
                 let label = core_label(kind);
                 core.aperf_msr = on_cpu(first, || m.msr(INTEL_APERF)).map(|_| INTEL_APERF);
                 let clock = if core.aperf_msr.is_some() { "Effective Clock" } else { "Clock" };
@@ -578,14 +639,26 @@ impl PawnCpu {
             .map_or_else(|| lib.version.clone(), |v| v.split('.').take(3).collect::<Vec<_>>().join("."));
         let m = lib.open_module(if matches!(vendor, Vendor::Amd { .. }) { AMD_MODULE } else { INTEL_MODULE }).inspect_err(failed)?;
         report::module(Section::CpuModule, module, None);
-        let device = cpu_name().unwrap_or_else(|| "CPU".into());
+        let cores = core_topology();
+        let hybrid = matches!(vendor, Vendor::Intel) && intel_hybrid();
+        // CPUID runs on the current logical processor: pin to read each core's type.
+        let leaf_1a = cores.iter().map(|c| if hybrid { on_cpu(c[0], || __cpuid(0x1A).eax) } else { 0 }).collect();
+        let env = CpuEnv { vendor, name: cpu_name().unwrap_or_else(|| "CPU".into()), model: intel_model(), hybrid, cores, leaf_1a };
+        let out = self.probe_with(m, &env)?;
+        set_status(KernelStatus::Active { driver: format!("PawnIO {version}") });
+        Ok(out)
+    }
+
+    pub(super) fn probe_with(&mut self, m: Module, env: &CpuEnv) -> Result<Vec<SensorDescriptor>> {
+        let vendor = env.vendor;
+        let device = env.name.as_str();
         let mut out = Vec::new();
         match vendor {
             Vendor::Amd { family, model } => {
-                self.tctl_offset = tctl_offset(family, &device);
+                self.tctl_offset = tctl_offset(family, device);
                 if m.smn(SMN_THM_TCON_CUR_TMP).is_some_and(|r| (1.0..125.0).contains(&amd_tctl(r, self.tctl_offset))) {
-                    out.push(desc(TCTL_ID.into(), &device, "CPU Temperature (Tctl/Tdie)", Cat, SensorUnit::Celsius, 20.0, 95.0));
-                    out.push(desc(THROTTLE_THERMAL_ID.into(), &device, "CPU Thermal Throttling", Cat, SensorUnit::Count, 0.0, 1.0));
+                    out.push(desc(TCTL_ID.into(), device, "CPU Temperature (Tctl/Tdie)", Cat, SensorUnit::Celsius, 20.0, 95.0));
+                    out.push(desc(THROTTLE_THERMAL_ID.into(), device, "CPU Thermal Throttling", Cat, SensorUnit::Count, 0.0, 1.0));
                 }
                 // Zen 4 (19h model 60h+) and Zen 5 moved the CCD sensors.
                 let base: u64 = if family >= 0x1A || (family == 0x19 && model >= 0x60) { 0x0005_9B08 } else { 0x0005_9954 };
@@ -593,7 +666,7 @@ impl PawnCpu {
                     let addr = base + i * 4;
                     if m.smn(addr).and_then(amd_ccd).is_some() {
                         let id = format!("cpu.0.temp.ccd{}", i + 1);
-                        out.push(desc(id.clone(), &device, format!("CPU CCD{} Temperature", i + 1), Cat, SensorUnit::Celsius, 20.0, 95.0));
+                        out.push(desc(id.clone(), device, format!("CPU CCD{} Temperature", i + 1), Cat, SensorUnit::Celsius, 20.0, 95.0));
                         self.ccd.push((id, addr));
                     }
                 }
@@ -605,35 +678,34 @@ impl PawnCpu {
                 if m.msr(INTEL_PKG_THERM).is_some() {
                     // Like coretemp: the readout counts only with Reading Valid (bit 31) set.
                     if m.msr(INTEL_PKG_THERM).and_then(|r| intel_core_temp(self.tj_max, r)).is_some() {
-                        out.push(desc(PKG_TEMP_ID.into(), &device, "CPU Package Temperature", Cat, SensorUnit::Celsius, 20.0, self.tj_max));
+                        out.push(desc(PKG_TEMP_ID.into(), device, "CPU Package Temperature", Cat, SensorUnit::Celsius, 20.0, self.tj_max));
                     }
-                    out.push(desc(THROTTLE_THERMAL_ID.into(), &device, "CPU Thermal Throttling", Cat, SensorUnit::Count, 0.0, 1.0));
-                    out.push(desc(THROTTLE_POWER_ID.into(), &device, "CPU Power Throttling", Cat, SensorUnit::Count, 0.0, 1.0));
+                    out.push(desc(THROTTLE_THERMAL_ID.into(), device, "CPU Thermal Throttling", Cat, SensorUnit::Count, 0.0, 1.0));
+                    out.push(desc(THROTTLE_POWER_ID.into(), device, "CPU Power Throttling", Cat, SensorUnit::Count, 0.0, 1.0));
                 }
                 self.power = Energy::new(&m, INTEL_RAPL_UNIT, INTEL_PKG_ENERGY);
             }
         }
         if self.power.is_some() {
-            out.push(desc(PKG_POWER_ID.into(), &device, "CPU Package Power", Cat, SensorUnit::Watt, 0.0, 250.0));
+            out.push(desc(PKG_POWER_ID.into(), device, "CPU Package Power", Cat, SensorUnit::Watt, 0.0, 250.0));
             if matches!(vendor, Vendor::Intel) {
                 for (msr, id, name, max) in INTEL_RAPL_DOMAINS {
                     if let Some(mut e) = Energy::new_active(&m, INTEL_RAPL_UNIT, msr) {
-                        if msr == INTEL_DRAM_ENERGY && intel_dram_fixed_unit(intel_model()) {
+                        if msr == INTEL_DRAM_ENERGY && intel_dram_fixed_unit(env.model) {
                             e.unit_j = 15.3e-6;
                         }
-                        out.push(desc(id.into(), &device, name, Cat, SensorUnit::Watt, 0.0, max));
+                        out.push(desc(id.into(), device, name, Cat, SensorUnit::Watt, 0.0, max));
                         self.rapl.push((id, e));
                     }
                 }
             }
         }
-        self.probe_cores(&m, vendor, &device, &mut out);
+        self.probe_cores(&m, env, &mut out);
         if out.is_empty() {
             bail!("PawnIO loaded but no CPU sensor responded");
         }
         self.vendor = Some(vendor);
         self.m = Some(m);
-        set_status(KernelStatus::Active { driver: format!("PawnIO {version}") });
         Ok(out)
     }
 }
