@@ -61,6 +61,7 @@ impl shell::App for App {
         }
         self.flush_recording(ctx);
         self.sync_subscription(minimized);
+        self.watch_ticks(ctx);
         if self.logged_error != self.last_error {
             if let Some(e) = &self.last_error {
                 diag::write("ERROR", e);
@@ -178,6 +179,7 @@ impl shell::App for App {
     fn on_resumed(&mut self) -> Option<Instant> {
         diag::write("INFO", "resumed from sleep");
         self.reconnect_now();
+        self.ticks.resumed(Instant::now());
         // Drivers and the daemon's providers need a moment after resume before a re-probe is useful.
         self.hw_refresh.bump(Instant::now(), RESUME_REFRESH_DELAY, HW_REFRESH_MAX_WAIT);
         self.hw_refresh.due()
@@ -196,6 +198,7 @@ impl shell::App for App {
                 ctx.request_repaint_after(Duration::from_millis(500));
             }
             self.sync_subscription(false);
+            self.watch_ticks(&ctx);
             return;
         }
         if self.editing.is_none() && !self.settings_open && ctx.input(|i| i.key_pressed(egui::Key::F5)) {
@@ -263,5 +266,6 @@ impl shell::App for App {
         }
         self.compute_view();
         self.sync_subscription(false);
+        self.watch_ticks(&ctx);
     }
 }

@@ -1193,9 +1193,65 @@ impl AutoRecord {
 /// Trailing debounce for bursts of system events (device hot-plug, resume): each `bump` pushes the deadline
 /// to `now + delay`, never past `first + max`, so a steady stream still fires.
 #[derive(Default)]
+pub struct TickWatch {
+    since: Option<Instant>,
+    stale: bool,
+}
+
+#[derive(Default)]
 pub struct Debounce {
     first: Option<Instant>,
     due: Option<Instant>,
+}
+
+impl TickWatch {
+    const MIN: Duration = Duration::from_secs(15);
+    const TICKS: u32 = 5;
+    /// A check this far past its time means this process was not running (sleep), not that the service was silent.
+    const LATE: Duration = Duration::from_secs(2);
+
+    /// After each subscription: waits for ticks only while something is subscribed.
+    pub fn subscribed(&mut self, now: Instant, any: bool) {
+        if any {
+            self.since.get_or_insert(now);
+        } else {
+            *self = TickWatch::default();
+        }
+    }
+
+    pub fn tick(&mut self, now: Instant) {
+        self.stale = false;
+        if self.since.is_some() {
+            self.since = Some(now);
+        }
+    }
+
+    /// `Instant` runs during sleep: after a resume the wait starts again.
+    pub fn resumed(&mut self, now: Instant) {
+        if !self.stale {
+            self.tick(now);
+        }
+    }
+
+    pub fn stale(&self) -> bool {
+        self.stale
+    }
+
+    /// Marks the readings stale once due; `Some` = call again after that long.
+    pub fn check(&mut self, now: Instant, interval: Duration) -> Option<Duration> {
+        let since = self.since.filter(|_| !self.stale)?;
+        let limit = (interval * Self::TICKS).max(Self::MIN);
+        let quiet = now.saturating_duration_since(since);
+        if quiet < limit {
+            return Some(limit - quiet);
+        }
+        if quiet > limit + Self::LATE {
+            self.since = Some(now);
+            return Some(limit);
+        }
+        self.stale = true;
+        None
+    }
 }
 
 impl Debounce {
@@ -1936,5 +1992,30 @@ mod set_aside_tests {
         assert_eq!(std::fs::read_to_string(dir.join("labels.json.bad")).unwrap(), "{oops");
         assert_eq!(Labels::load_from(Some(names)).get("sensor:a"), Some("A"));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod tick_watch_tests {
+    use super::*;
+
+    #[test]
+    fn stale_only_when_subscribed_awake_and_quiet_for_long() {
+        let (t0, s) = (Instant::now(), Duration::from_secs);
+        let mut w = TickWatch::default();
+        assert_eq!(w.check(t0, s(1)), None);
+        w.subscribed(t0, true);
+        // A new subscription while waiting does not start over.
+        w.subscribed(t0 + s(10), true);
+        assert_eq!(w.check(t0 + s(10), s(1)), Some(s(5)));
+        assert_eq!((w.check(t0 + s(15), s(1)), w.stale()), (None, true));
+        w.tick(t0 + s(40));
+        assert_eq!((w.check(t0 + s(40), s(10)), w.stale()), (Some(s(50)), false));
+        // Woken long after it was due: the PC slept.
+        assert_eq!((w.check(t0 + s(4000), s(1)), w.stale()), (Some(s(15)), false));
+        w.resumed(t0 + s(4014));
+        assert_eq!(w.check(t0 + s(4015), s(1)), Some(s(14)));
+        w.subscribed(t0 + s(4016), false);
+        assert_eq!((w.check(t0 + s(5000), s(1)), w.stale()), (None, false));
     }
 }

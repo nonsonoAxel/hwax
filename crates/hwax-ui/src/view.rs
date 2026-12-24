@@ -163,11 +163,13 @@ impl App {
         if same {
             return;
         }
+        let any = !want.is_empty();
         let sensors: Vec<SensorId> = want.iter().map(|&i| self.sensors[i].d.id.clone()).collect();
         let msg = ClientMessage::Subscribe { interval_ms, sensors: sensors.clone() };
         if self.tx.send(msg).is_ok() {
             self.sent = Some(sensors);
             self.sent_interval_ms = Some(interval_ms);
+            self.ticks.subscribed(Instant::now(), any);
         }
     }
 }

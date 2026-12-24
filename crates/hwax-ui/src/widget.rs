@@ -116,6 +116,7 @@ impl App {
             let mut layout_rect = Rect::NOTHING;
             let mut flip_layout = false;
             let dot_col = match self.conn {
+                Conn::Connected if self.ticks.stale() => p.bad,
                 Conn::Connected => p.ok,
                 Conn::Connecting => p.text_faint,
                 Conn::Retry { .. } => p.bad,

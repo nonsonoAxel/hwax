@@ -407,6 +407,7 @@ impl App {
     pub(crate) fn copy_diagnostics(&mut self, ctx: &egui::Context) {
         self.diag_collect = None;
         let conn = match &self.conn {
+            Conn::Connected if self.ticks.stale() => "connected, not responding".to_owned(),
             Conn::Connected => "connected".to_owned(),
             Conn::Connecting => "connecting".to_owned(),
             Conn::Retry { error, .. } => format!("not connected ({error})"),

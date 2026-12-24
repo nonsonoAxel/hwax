@@ -979,3 +979,31 @@ fn diagnostics_are_copied_while_the_window_is_hidden() {
     out.textures_delta.clear();
     assert!(out.platform_output.commands.iter().any(|c| matches!(c, egui::OutputCommand::CopyText(_))));
 }
+
+#[test]
+fn silent_service_is_shown_until_the_next_tick() {
+    let ctx = egui::Context::default();
+    theme::install(&ctx);
+    let mut app = App::new(std::sync::Arc::new(|| {}));
+    let (tx, _sent) = std::sync::mpsc::channel();
+    (app.tx, app.rx, app.prefs, app.labels) =
+        (tx, std::sync::mpsc::channel().1, Prefs::default(), model::Labels::default());
+    app.set_sensors(vec![desc("a", SensorCategory::Cpu)]);
+    app.conn = Conn::Connected;
+    app.prefs.tray_sensor = Some("a".into());
+    app.refresh_tray();
+    let tick = || ServerMessage::Tick { ts_ms: 0, values: [("a".to_string(), 40.0)].into() };
+    app.sync_subscription(true);
+    app.on_message(tick());
+    assert!(app.tray_state().icon.is_some());
+
+    let limit = Duration::from_secs(15);
+    assert!(app.ticks.check(Instant::now() + limit, Duration::from_secs(1)).is_none());
+    assert!(app.ticks.stale() && app.tray_state().icon.is_none());
+    let mut out = ctx.run_ui(egui::RawInput::default(), |ui| app.status_bar(ui));
+    out.textures_delta.clear();
+    assert!(format!("{:?}", out.shapes).contains(tr().not_responding));
+
+    app.on_message(tick());
+    assert!(!app.ticks.stale() && app.tray_state().icon.is_some());
+}

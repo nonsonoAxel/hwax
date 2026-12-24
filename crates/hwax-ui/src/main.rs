@@ -188,6 +188,8 @@ struct App {
     kick: Sender<()>,
     rx: Receiver<NetEvent>,
     conn: Conn,
+    /// Connected but no readings: the service is stuck.
+    ticks: model::TickWatch,
     svc: svc::SvcRepair,
     /// Pending `sensors.refresh` after resume / device hot-plug.
     hw_refresh: model::Debounce,
@@ -267,6 +269,7 @@ impl App {
             kick,
             rx,
             conn: Conn::Connecting,
+            ticks: model::TickWatch::default(),
             svc: svc::SvcRepair::new(wake.clone()),
             hw_refresh: model::Debounce::default(),
             version: None,
@@ -347,6 +350,18 @@ impl App {
             true
         } else {
             false
+        }
+    }
+
+    /// Connected and the readings on screen are current.
+    fn live(&self) -> bool {
+        matches!(self.conn, Conn::Connected) && !self.ticks.stale()
+    }
+
+    fn watch_ticks(&mut self, ctx: &egui::Context) {
+        let interval = Duration::from_millis(self.sent_interval_ms.unwrap_or_default());
+        if let Some(left) = self.ticks.check(Instant::now(), interval) {
+            ctx.request_repaint_after(left);
         }
     }
 
@@ -458,7 +473,7 @@ impl App {
     }
 
     fn tray_state(&mut self) -> TrayState {
-        let icon = self.tray_idx.filter(|_| matches!(self.conn, Conn::Connected)).and_then(|i| {
+        let icon = self.tray_idx.filter(|_| self.live()).and_then(|i| {
             let s = &self.sensors[i];
             let n = s.stats.cur?.round().clamp(0.0, 999.0) as u32;
             Some((
@@ -498,6 +513,7 @@ impl App {
                 NetEvent::Connected => {
                     diag::write("INFO", "connected to the service");
                     self.conn = Conn::Connected;
+                    self.ticks = model::TickWatch::default();
                     self.svc.reset();
                     self.list_ok = false;
                     self.sent = None;
@@ -508,6 +524,7 @@ impl App {
                         diag::write("WARN", &format!("service connection: {error}"));
                     }
                     self.conn = Conn::Retry { at: Instant::now() + retry_in, error };
+                    self.ticks = model::TickWatch::default();
                     self.sent = None;
                     self.sent_interval_ms = None;
                     self.pending_settings = false;
@@ -527,6 +544,7 @@ impl App {
             ServerMessage::SensorsListResult { sensors } => self.set_sensors(sensors),
             ServerMessage::Tick { mut values, .. } => {
                 let now = Instant::now();
+                self.ticks.tick(now);
                 let t_sec = now.saturating_duration_since(self.chart_epoch).as_secs_f64();
                 let mut power_tick = false;
                 let mut max_gpu_load: Option<f64> = None;
