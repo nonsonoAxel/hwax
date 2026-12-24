@@ -180,6 +180,13 @@ fn set_window_alpha(window: &Window, alpha: Option<u8>) {
     }
 }
 
+/// Logic without a ui pass (hidden or minimized window).
+fn logic_only(ctx: &egui::Context, logic: impl FnOnce(&egui::Context)) {
+    // `run_logic` forgets the repaint requests already served; without it egui never forwards the same delay twice.
+    // Its output is only what a ui would have asked the window to do: `logic` asks for nothing.
+    let _ = ctx.run_logic(&egui::RawInput::default(), logic);
+}
+
 impl<A: App> Shell<A> {
     fn minimized(&self) -> bool {
         self.hidden
@@ -322,7 +329,12 @@ impl<A: App> Shell<A> {
 
     fn frame(&mut self) {
         let minimized = self.minimized();
-        self.app.logic(&self.ctx, minimized);
+        if minimized {
+            let app = &mut self.app;
+            logic_only(&self.ctx, |ctx| app.logic(ctx, true));
+        } else {
+            self.app.logic(&self.ctx, false);
+        }
         let st = self.app.tray();
         if let Some(t) = &mut self.tray {
             t.update(st);
@@ -528,6 +540,31 @@ impl<A: App> ApplicationHandler<Ev> for Shell<A> {
             }
             Some(at) => el.set_control_flow(ControlFlow::WaitUntil(at)),
             None => el.set_control_flow(ControlFlow::Wait),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// A timer asked for by `logic` must reach the event loop every time, not only the first.
+    #[test]
+    fn hidden_logic_can_ask_for_the_same_timer_again() {
+        let ctx = egui::Context::default();
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let seen = wakes.clone();
+        ctx.set_request_repaint_callback(move |info| {
+            if !info.delay.is_zero() {
+                seen.fetch_add(1, Ordering::Relaxed);
+            }
+        });
+        // A new context owes one immediate repaint: let it pass.
+        logic_only(&ctx, |_| {});
+        for n in 1..=3 {
+            logic_only(&ctx, |ctx| ctx.request_repaint_after(std::time::Duration::from_secs(1)));
+            assert_eq!(wakes.load(Ordering::Relaxed), n);
         }
     }
 }
