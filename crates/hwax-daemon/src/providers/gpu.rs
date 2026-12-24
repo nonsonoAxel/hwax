@@ -6,11 +6,13 @@ use super::adlx::AdlxGpu;
 use super::igcl::IgclGpu;
 use super::nvapi::NvGpu;
 use super::report::{self, Section};
+use super::slots::{DeviceKey, Slots};
 use super::{desc, from_wide, MIB};
 use crate::provider::{HardwareProvider, Readings};
 use anyhow::Result;
 use hwax_protocol::{SensorCategory::Gpu as Cat, SensorDescriptor, SensorId, SensorUnit as U};
 use std::mem::{size_of, zeroed};
+use std::sync::{Mutex, PoisonError};
 use std::time::Instant;
 use windows_sys::Wdk::Graphics::Direct3D::*;
 use windows_sys::Win32::Foundation::LUID;
@@ -21,7 +23,10 @@ const INDIRECT_DISPLAY: u32 = 1 << 6;
 const NO_PCI_BUS: u32 = u32::MAX;
 const VENDOR_AMD: u32 = 0x1002;
 
+static SLOTS: Mutex<Slots> = Mutex::new(Slots::new());
+
 struct Gpu {
+    index: usize,
     h: u32,
     luid: LUID,
     nodes: u32,
@@ -61,9 +66,9 @@ fn query<T>(h: u32, ty: KMTQUERYADAPTERINFOTYPE, v: &mut T) -> bool {
     unsafe { D3DKMTQueryAdapterInfo(&mut q) == 0 }
 }
 
-fn vendor_id(h: u32) -> Option<u32> {
+fn device_ids(h: u32) -> Option<D3DKMT_DEVICE_IDS> {
     let mut q: D3DKMT_QUERY_DEVICE_IDS = unsafe { zeroed() };
-    query(h, KMTQAITYPE_PHYSICALADAPTERDEVICEIDS, &mut q).then_some(q.DeviceIds.VendorID)
+    query(h, KMTQAITYPE_PHYSICALADAPTERDEVICEIDS, &mut q).then_some(q.DeviceIds)
 }
 
 /// `id` is a node or segment id depending on `ty`.
@@ -136,6 +141,8 @@ impl HardwareProvider for GpuKmt {
         // threads inside amdadlx64.dll, which can be installed with no AMD GPU enabled.
         let mut amd_gpus: Option<Vec<AdlxGpu>> = None;
         let mut intel_gpus = IgclGpu::probe();
+        let mut found = Vec::new();
+        let mut keys = Vec::new();
         for a in list {
             let mut ty = 0u32;
             let mut addr: D3DKMT_ADAPTERADDRESS = unsafe { zeroed() };
@@ -150,6 +157,16 @@ impl HardwareProvider for GpuKmt {
                 continue;
             };
             seen_bus.push(bus);
+            // Not the LUID: it changes when the driver restarts.
+            let ids = device_ids(a.hAdapter);
+            let model = ids.map_or_else(String::new, |d| {
+                format!("{:x}:{:x}:{:x}:{:x}:{:x}", d.VendorID, d.DeviceID, d.SubVendorID, d.SubSystemID, d.RevisionID)
+            });
+            keys.push(DeviceKey { id: format!("{bus:?} {model}"), model });
+            found.push((a, addr, pd, ids.map(|d| d.VendorID)));
+        }
+        let numbers = SLOTS.lock().unwrap_or_else(PoisonError::into_inner).assign(keys);
+        for ((a, addr, pd, vendor), i) in found.into_iter().zip(numbers) {
             let mut reg: D3DKMT_ADAPTERREGISTRYINFO = unsafe { zeroed() };
             query(a.hAdapter, KMTQAITYPE_ADAPTERREGISTRYINFO, &mut reg);
             let mut caps: D3DKMT_ADAPTER_PERFDATACAPS = unsafe { zeroed() };
@@ -158,6 +175,7 @@ impl HardwareProvider for GpuKmt {
                 .map(|r| unsafe { r.AdapterInformation })
                 .map_or((0, 0), |ai| (ai.NodeCount, ai.NbSegments));
             let mut g = Gpu {
+                index: i,
                 h: a.hAdapter,
                 luid: a.AdapterLuid,
                 nodes: info.0,
@@ -171,7 +189,7 @@ impl HardwareProvider for GpuKmt {
                 intel: None,
             };
             g.nv = nv_gpus.iter().position(|b| b.bus == addr.BusNumber).map(|k| nv_gpus.swap_remove(k));
-            if vendor_id(g.h).is_none_or(|v| v == VENDOR_AMD) {
+            if vendor.is_none_or(|v| v == VENDOR_AMD) {
                 let amd_gpus = amd_gpus.get_or_insert_with(AdlxGpu::probe);
                 g.amd = amd_gpus.iter().position(|b| b.bus == addr.BusNumber).map(|k| amd_gpus.swap_remove(k));
             }
@@ -186,7 +204,6 @@ impl HardwareProvider for GpuKmt {
                 (0..g.nodes).filter_map(|n| node_perf(g.h, n).map(|p| (n, p.MaxFrequency))).max_by_key(|&(_, f)| f);
             g.core_node = core.filter(|&(_, f)| f > 0).map(|(n, _)| n);
 
-            let i = self.gpus.len();
             let dev = [from_wide(&reg.AdapterString), from_wide(&reg.ChipType)]
                 .into_iter()
                 .find(|s| !s.is_empty())
@@ -259,8 +276,8 @@ impl HardwareProvider for GpuKmt {
 
     fn poll(&mut self, requested: &[SensorId]) -> Readings {
         let mut out = Readings::new();
-        for (i, g) in self.gpus.iter_mut().enumerate() {
-            let prefix = format!("gpu.{i}.");
+        for g in &mut self.gpus {
+            let prefix = format!("gpu.{}.", g.index);
             let metrics: Vec<&str> = requested.iter().filter_map(|id| id.strip_prefix(&prefix)).collect();
             if metrics.is_empty() {
                 g.last_busy = None;
@@ -432,6 +449,7 @@ mod tests {
     #[test]
     fn dead_adapter_reports_no_vram_or_load() {
         let g = Gpu {
+            index: 0,
             h: 0,
             luid: LUID { LowPart: u32::MAX, HighPart: -1 },
             nodes: 2,

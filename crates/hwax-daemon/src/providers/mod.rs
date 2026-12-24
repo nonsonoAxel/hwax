@@ -18,6 +18,7 @@ mod pdh;
 pub mod report;
 #[cfg(test)]
 mod sim;
+mod slots;
 mod storage;
 mod superio;
 
