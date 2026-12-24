@@ -147,7 +147,7 @@ async fn handle(stream: TcpStream, peer: SocketAddr, hub: &Hub) -> anyhow::Resul
         debug!(%peer, "external client refused: access disabled");
         return dismiss(&mut sink, &mut source, hub).await;
     }
-    let Registration { id, tx, mut rx, kicked } = hub.register(ui, diagnostics);
+    let Registration { id, tx, mut rx, kicked, catalog_changed } = hub.register(ui, diagnostics);
     info!(client = id, %peer, ui, "client connected");
     tx.send(hub.status_message()).await?;
     if diagnostics {
@@ -155,8 +155,19 @@ async fn handle(stream: TcpStream, peer: SocketAddr, hub: &Hub) -> anyhow::Resul
     }
 
     let writer = async {
-        while let Some(m) = rx.recv().await {
-            sink.send(Message::text(serde_json::to_string(&m)?)).await?;
+        loop {
+            // Queue first: a list still waiting there is older than the one a change sends.
+            let batch = tokio::select! {
+                biased;
+                m = rx.recv() => match m {
+                    Some(m) => vec![m],
+                    None => break,
+                },
+                () = catalog_changed.notified() => hub.catalog_update(id),
+            };
+            for m in batch {
+                sink.send(Message::text(serde_json::to_string(&m)?)).await?;
+            }
         }
         anyhow::Ok(())
     };
@@ -254,6 +265,38 @@ mod tests {
         assert_eq!(u16::from(close.code), CLOSE_ACCESS_DISABLED);
         tokio::time::timeout(Duration::from_secs(3), plugin_conn).await.unwrap().unwrap().unwrap();
         assert!(!ui_conn.is_finished());
+    }
+
+    /// A client whose queue is full when the hardware changes must still get the new list once it drains.
+    #[tokio::test]
+    async fn a_stalled_client_gets_the_new_sensor_list_once_it_drains() {
+        let hub = Arc::new(Hub::new(Vec::new(), KernelStatus::Active { driver: "pawnio".into() }, DaemonSettings::default()));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (client, server) = tokio::join!(TcpStream::connect(addr), listener.accept());
+        let (stream, peer) = server.unwrap();
+        let served = hub.clone();
+        tokio::spawn(async move { handle(stream, peer, &served).await });
+        let mut client = tokio_tungstenite::client_async(format!("ws://{addr}{WS_PATH}"), client.unwrap()).await.unwrap().0;
+        client.next().await.unwrap().unwrap();
+
+        // Single-threaded runtime: the connection task cannot drain anything between these two calls.
+        while hub.fill_queues() {}
+        let added = SensorDescriptor {
+            id: "new.0.x".into(),
+            device: "d".into(),
+            name: "x".into(),
+            category: SensorCategory::Cpu,
+            unit: SensorUnit::Percent,
+            min_expected: 0.0,
+            max_expected: 100.0,
+        };
+        hub.set_catalog(vec![added], KernelStatus::Active { driver: "pawnio".into() }, Vec::new());
+
+        let until_list = async {
+            while !client.next().await.unwrap().unwrap().to_text().unwrap().contains("new.0.x") {}
+        };
+        tokio::time::timeout(Duration::from_secs(3), until_list).await.expect("new sensor list lost");
     }
 
     /// A client that sends its requests on open (the plugin does) must still learn why it is being disconnected:

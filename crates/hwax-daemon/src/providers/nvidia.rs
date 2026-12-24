@@ -1,4 +1,5 @@
 use super::report::{self, Section};
+use super::slots::{DeviceKey, Slots};
 use super::{desc, MIB};
 use crate::provider::{HardwareProvider, Readings};
 use anyhow::Result;
@@ -6,11 +7,16 @@ use hwax_protocol::{SensorCategory::Gpu as Cat, SensorDescriptor, SensorId, Sens
 use nvml_wrapper::enum_wrappers::device::{Clock, TemperatureSensor};
 use nvml_wrapper::Nvml;
 use std::collections::BTreeMap;
+use std::sync::{Mutex, PoisonError};
 use tracing::info;
+
+static SLOTS: Mutex<Slots> = Mutex::new(Slots::new());
 
 #[derive(Default)]
 pub struct Nvidia {
     nvml: Option<Nvml>,
+    /// Sensor number -> NVML index, which shifts when a card disappears.
+    gpus: BTreeMap<usize, u32>,
 }
 
 impl HardwareProvider for Nvidia {
@@ -29,8 +35,21 @@ impl HardwareProvider for Nvidia {
             }
         };
         let mut out = Vec::new();
-        for i in 0..nvml.device_count()? {
-            let Ok(d) = nvml.device_by_index(i) else { continue };
+        let count = nvml.device_count()?;
+        // One key per NVML index, unreadable cards included, so that the first numbering equals the NVML one.
+        let keys = (0..count)
+            .map(|n| {
+                let d = nvml.device_by_index(n).ok();
+                let id = d
+                    .and_then(|d| d.uuid().ok().or_else(|| d.pci_info().ok().map(|p| p.bus_id)))
+                    .unwrap_or_else(|| format!("unreadable {n}"));
+                DeviceKey { model: id.clone(), id }
+            })
+            .collect();
+        let numbers = SLOTS.lock().unwrap_or_else(PoisonError::into_inner).assign(keys);
+        for (n, i) in (0..count).zip(numbers) {
+            let Ok(d) = nvml.device_by_index(n) else { continue };
+            self.gpus.insert(i, n);
             let dev = d.name().unwrap_or_else(|_| format!("NVIDIA GPU {i}"));
             report::add(Section::Gpu, format!("GPU {i}: {dev}, NVML"));
             let mut add = |m: &str, n: &str, u: U, min: f64, max: f64| out.push(desc(format!("gpu.{i}.{m}"), &dev, n, Cat, u, min, max));
@@ -72,16 +91,16 @@ impl HardwareProvider for Nvidia {
     fn poll(&mut self, requested: &[SensorId]) -> Readings {
         let mut out = Readings::new();
         let Some(nvml) = &self.nvml else { return out };
-        let mut by_gpu: BTreeMap<u32, Vec<&str>> = BTreeMap::new();
+        let mut by_gpu: BTreeMap<usize, Vec<&str>> = BTreeMap::new();
         for id in requested {
             if let Some((i, m)) = id.strip_prefix("gpu.").and_then(|r| r.split_once('.')) {
-                if let Ok(i) = i.parse() {
+                if let Ok(i) = i.parse::<usize>() {
                     by_gpu.entry(i).or_default().push(m);
                 }
             }
         }
         for (i, metrics) in by_gpu {
-            let Ok(d) = nvml.device_by_index(i) else { continue };
+            let Some(Ok(d)) = self.gpus.get(&i).map(|&n| nvml.device_by_index(n)) else { continue };
             let (mut util, mut mem) = (None, None);
             for m in metrics {
                 let v = match m {
