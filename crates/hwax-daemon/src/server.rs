@@ -209,7 +209,8 @@ async fn handle(stream: TcpStream, peer: SocketAddr, hub: &Hub) -> anyhow::Resul
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hwax_protocol::{DaemonSettings, KernelStatus};
+    use hwax_protocol::{DaemonSettings, KernelStatus, SensorCategory, SensorDescriptor, SensorUnit};
+    use std::time::Instant;
 
     /// Switching external access off must cut off a connected client even if it never drains its queue.
     #[tokio::test]
@@ -303,6 +304,89 @@ mod tests {
             "http://localhost:",
         ] {
             assert!(!origin_allowed(bad), "{bad}");
+        }
+    }
+
+    /// Seeded, deterministic: mangled and hostile messages from several clients, with disconnects and time passing.
+    #[test]
+    fn fuzz_messages_and_client_state() {
+        crate::settings::disable_save();
+        let ids = ["a.0.x", "a.0.y", "b.0.z"];
+        let descriptors = ids
+            .iter()
+            .map(|id| SensorDescriptor {
+                id: id.to_string(),
+                device: "d".into(),
+                name: id.to_string(),
+                category: SensorCategory::Cpu,
+                unit: SensorUnit::Percent,
+                min_expected: 0.0,
+                max_expected: 100.0,
+            })
+            .collect();
+        let hub = Hub::new(descriptors, KernelStatus::Active { driver: "pawnio".into() }, DaemonSettings::default());
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut rnd = move |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        const TEMPLATES: [&str; 6] = [
+            r#"{"op":"sensors.list"}"#,
+            r#"{"op":"sensors.refresh"}"#,
+            r#"{"op":"subscribe","interval_ms":N,"sensors":S}"#,
+            r#"{"op":"subscribe","sensors":S,"extra":{"future":[1,2]}}"#,
+            r#"{"op":"settings.get"}"#,
+            r#"{"op":"settings.set","external_access":true,"pawnio_enabled":false}"#,
+        ];
+        const NUMBERS: [&str; 9] = ["0", "1", "250", "1000", "18446744073709551615", "18446744073709551616", "-1", "1e400", "null"];
+        const BYTES: &[u8] = b"{}[]\",:0123456789.eE+-\\ aop";
+        let mut now = Instant::now();
+        let mut clients = Vec::new();
+        for round in 0..40_000 {
+            if clients.len() < 2 || (clients.len() < 8 && rnd(20) == 0) {
+                clients.push((hub.register(rnd(3) == 0, false), rnd(3) == 0));
+            } else if rnd(30) == 0 {
+                let (c, _) = clients.swap_remove(rnd(clients.len()));
+                hub.unregister(c.id);
+            }
+            let list: Vec<String> = (0..rnd(6))
+                .map(|_| if rnd(4) == 0 { format!("\"nope.{}\"", rnd(100)) } else { format!("\"{}\"", ids[rnd(ids.len())]) })
+                .collect();
+            let mut text = TEMPLATES[rnd(TEMPLATES.len())]
+                .replace('N', NUMBERS[rnd(NUMBERS.len())])
+                .replace('S', &format!("[{}]", list.join(",")))
+                .into_bytes();
+            if rnd(2) == 0 {
+                for _ in 0..rnd(5) + 1 {
+                    let at = rnd(text.len() + 1);
+                    match rnd(3) {
+                        0 => text.insert(at, BYTES[rnd(BYTES.len())]),
+                        1 => text.truncate(at),
+                        _ => {
+                            if let Some(b) = text.get_mut(at) {
+                                *b = BYTES[rnd(BYTES.len())];
+                            }
+                        }
+                    }
+                }
+            }
+            let text = match round % 1000 {
+                7 => "[".repeat(MAX_MESSAGE),
+                8 => format!(r#"{{"op":"subscribe","sensors":{}"#, r#"{"a":"#.repeat(10_000)),
+                9 => format!(r#"{{"op":"subscribe","sensors":[{}"a.0.x"]}}"#, r#""a.0.x","#.repeat(8_000)),
+                10 => format!(r#"{{"op":"subscribe","sensors":[{}"a.0.x"]}}"#, (0..5_000).map(|i| format!("\"{i}\",")).collect::<String>()),
+                _ => String::from_utf8_lossy(&text).into_owned(),
+            };
+            let at = rnd(clients.len());
+            let (client, ui) = &mut clients[at];
+            if let Some(reply) = handle_text(&hub, client.id, *ui, &text) {
+                serde_json::to_string(&reply).unwrap();
+            }
+            while client.rx.try_recv().is_ok() {}
+            now += Duration::from_millis(rnd(400) as u64);
+            hub.step_and_check(now);
         }
     }
 

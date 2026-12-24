@@ -222,6 +222,26 @@ impl Hub {
         self.lock().sinks.values().filter(|c| c.tx.try_send(m.clone()).is_ok()).count() > 0
     }
 
+    /// The poller's scheduling step at `now`, then a consistency check of the subscription bookkeeping.
+    #[cfg(test)]
+    pub(crate) fn step_and_check(&self, now: Instant) {
+        let mut st = self.lock();
+        let (due, union) = st.subs.take_due(now);
+        assert!(due.iter().all(|(_, s)| s.iter().all(|id| union.contains(id))));
+        let mut counted = HashMap::new();
+        for (id, c) in &st.subs.clients {
+            assert!(st.sinks.contains_key(id), "subscription of a client that left");
+            assert!((hwax_protocol::MIN_INTERVAL_MS..=hwax_protocol::MAX_INTERVAL_MS).contains(&c.interval_ms));
+            assert!(!c.sensors.is_empty());
+            for s in &c.sensors {
+                assert!(self.catalog().known.contains(s), "unknown sensor kept: {s}");
+                *counted.entry(s.clone()).or_insert(0usize) += 1;
+            }
+        }
+        assert_eq!(counted, st.subs.refcount);
+        assert!(st.subs.next_deadline().is_none_or(|d| d > now), "still due after take_due");
+    }
+
     pub fn shutdown(&self) {
         self.lock().shutdown = true;
         self.wake.notify_all();
