@@ -960,3 +960,22 @@ fn localized_display_name_rename_precedence_search_and_series_key() {
         .expect("expected CPU Thread series after lang switch");
     assert_eq!(series_key_after, series_key_before);
 }
+
+#[test]
+fn diagnostics_are_copied_while_the_window_is_hidden() {
+    let ctx = egui::Context::default();
+    let mut app = App::new(std::sync::Arc::new(|| {}));
+    (app.prefs, app.labels) = (Prefs::default(), model::Labels::default());
+    app.diag_collect = Some(Instant::now());
+    let commands = crate::shell::logic_only(&ctx, |ctx| shell::App::logic(&mut app, ctx, true));
+    assert!(matches!(commands.as_slice(), [egui::OutputCommand::CopyText(t)] if !t.is_empty()));
+    assert!(app.diag_collect.is_none());
+
+    // Visible window: asked for before the ui pass, delivered with that pass.
+    theme::install(&ctx);
+    app.diag_collect = Some(Instant::now());
+    shell::App::logic(&mut app, &ctx, false);
+    let mut out = ctx.run_ui(egui::RawInput::default(), |ui| shell::App::ui(&mut app, ui));
+    out.textures_delta.clear();
+    assert!(out.platform_output.commands.iter().any(|c| matches!(c, egui::OutputCommand::CopyText(_))));
+}

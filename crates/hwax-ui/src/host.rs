@@ -52,6 +52,13 @@ impl shell::App for App {
             Some(left) => ctx.request_repaint_after(left),
             None => {}
         }
+        // Here and not in `ui`: the window may have been hidden while the sensors were being collected.
+        if let Some(at) = self.diag_collect {
+            match at.saturating_duration_since(Instant::now()) {
+                Duration::ZERO => self.copy_diagnostics(ctx),
+                left => ctx.request_repaint_after(left),
+            }
+        }
         self.flush_recording(ctx);
         self.sync_subscription(minimized);
         if self.logged_error != self.last_error {
@@ -250,9 +257,7 @@ impl shell::App for App {
                 ctx.request_repaint_after(until - now);
             }
         }
-        if self.diag_collect.is_some_and(|at| Instant::now() >= at) {
-            self.copy_diagnostics(&ctx);
-        }
+
         if matches!(self.conn, Conn::Retry { .. }) {
             ctx.request_repaint_after(Duration::from_millis(500));
         }
