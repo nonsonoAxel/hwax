@@ -98,14 +98,16 @@ fn busy_times(g: &Gpu) -> Vec<i64> {
         .collect()
 }
 
-fn vram(g: &Gpu) -> (f64, f64) {
-    g.vram_segs.iter().fold((0.0, 0.0), |(used, total), &s| match stats(g.luid, D3DKMT_QUERYSTATISTICS_SEGMENT, s) {
-        Some(r) => {
+/// (used, total) MB; `None` when no segment answers (adapter gone or reset).
+fn vram(g: &Gpu) -> Option<(f64, f64)> {
+    g.vram_segs
+        .iter()
+        .filter_map(|&s| stats(g.luid, D3DKMT_QUERYSTATISTICS_SEGMENT, s))
+        .map(|r| {
             let si = unsafe { r.SegmentInformation };
-            (used + si.BytesResident as f64 / MIB, total + si.CommitLimit as f64 / MIB)
-        }
-        None => (used, total),
-    })
+            (si.BytesResident as f64 / MIB, si.CommitLimit as f64 / MIB)
+        })
+        .reduce(|(used, total), (u, t)| (used + u, total + t))
 }
 
 impl HardwareProvider for GpuKmt {
@@ -212,7 +214,7 @@ impl HardwareProvider for GpuKmt {
                 add("load.core", "GPU Core Load", U::Percent, 0.0, 100.0);
             }
             if !g.vram_segs.is_empty() {
-                let total = vram(&g).1;
+                let total = vram(&g).map_or(0.0, |v| v.1);
                 add("vram.used_mb", "VRAM Used", U::Megabyte, 0.0, total);
                 add("vram.total_mb", "VRAM Total", U::Megabyte, 0.0, total);
             }
@@ -367,8 +369,8 @@ impl HardwareProvider for GpuKmt {
                         .get_or_insert_with(|| need_intel.then(|| g.intel.as_mut().and_then(IgclGpu::read_metrics)).flatten())
                         .and_then(|x| x.gpu_clock_mhz),
                     "vram.used_mb" | "vram.total_mb" => {
-                        let (used, total) = *mem.get_or_insert_with(|| vram(g));
-                        Some(if m == "vram.used_mb" { used } else { total })
+                        let v = *mem.get_or_insert_with(|| vram(g));
+                        v.map(|(used, total)| if m == "vram.used_mb" { used } else { total })
                     }
                     "load.core" => {
                         // Task Manager semantics: busiest engine over the elapsed wall time (100 ns units).
@@ -423,5 +425,28 @@ mod tests {
         let after = handles();
         println!("handles {before} -> {after}");
         assert!(after < before + 20, "handles {before} -> {after}");
+    }
+
+    /// An adapter that stopped answering (driver update, TDR, disabled): no VRAM reading, not zero.
+    #[test]
+    fn dead_adapter_reports_no_vram() {
+        let g = Gpu {
+            h: 0,
+            luid: LUID { LowPart: u32::MAX, HighPart: -1 },
+            nodes: 2,
+            core_node: None,
+            vram_segs: vec![0],
+            last_busy: None,
+            fan_from_kmt: false,
+            temp_from_kmt: false,
+            nv: None,
+            amd: None,
+            intel: None,
+        };
+        let mut p = GpuKmt { gpus: vec![g] };
+        let ids: Vec<SensorId> = ["vram.used_mb", "vram.total_mb"].map(|m| format!("gpu.0.{m}")).into();
+        p.poll(&ids);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert_eq!(p.poll(&ids), Readings::new());
     }
 }
