@@ -105,8 +105,11 @@ fn run(args: &Args, shutdown: impl Future<Output = ()>) -> anyhow::Result<()> {
     info!(?config, "settings");
     let (desc_tx, desc_rx) = mpsc::channel();
     let (hub_tx, hub_rx) = mpsc::channel::<Arc<Hub>>();
+    // Closed when the poller thread ends, even by a panic: without it the service would run on without readings.
+    let (alive, poller_gone) = tokio::sync::oneshot::channel::<()>();
     // Providers hold thread-affine OS handles: they live and die on this thread.
     let poller = std::thread::Builder::new().name("hw-poller".into()).spawn(move || {
+        let _alive = alive;
         let registry = Registry::probe_all(providers::all(config.pawnio_enabled));
         if !config.pawnio_enabled {
             providers::pawnio_disabled();
@@ -132,6 +135,7 @@ fn run(args: &Args, shutdown: impl Future<Output = ()>) -> anyhow::Result<()> {
         tokio::select! {
             r = server::serve(addr, hub.clone()) => r.with_context(|| format!("WebSocket server on {addr}")),
             () = shutdown => Ok(()),
+            _ = poller_gone => Err(anyhow::anyhow!("hardware polling thread terminated")),
         }
     });
     hub.shutdown();
