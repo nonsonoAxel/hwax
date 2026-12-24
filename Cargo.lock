@@ -996,6 +996,7 @@ version = "0.7.3"
 dependencies = [
  "anyhow",
  "clap",
+ "embed-resource",
  "futures-util",
  "hwax-protocol",
  "nvml-wrapper",

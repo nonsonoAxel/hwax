@@ -1,0 +1,27 @@
+#include <winver.h>
+
+1 VERSIONINFO
+FILEVERSION HWAX_VER
+PRODUCTVERSION HWAX_VER
+FILEOS VOS_NT_WINDOWS32
+FILETYPE VFT_APP
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "CompanyName", "HWAX\0"
+            VALUE "FileDescription", "HWAX hardware monitor service\0"
+            VALUE "FileVersion", HWAX_VER_STR
+            VALUE "InternalName", "hwax-daemon\0"
+            VALUE "LegalCopyright", "MIT License\0"
+            VALUE "OriginalFilename", "hwax-daemon.exe\0"
+            VALUE "ProductName", "HWAX\0"
+            VALUE "ProductVersion", HWAX_VER_STR
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x409, 1200
+    END
+END
