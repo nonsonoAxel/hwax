@@ -611,3 +611,22 @@ fn empty_smbus() {
     assert_safe(&sim.0.borrow().log);
 }
 
+#[test]
+fn failed_bar_discovery_is_retried() {
+    let (mut sio, sim, found) = probe_sio(gigabyte_dual(), GIGABYTE, "X570 AORUS MASTER");
+    let found = found.unwrap();
+    let of = |chip: &str| found.iter().filter(|d| d.device.contains(chip)).map(|d| d.id.clone()).collect::<Vec<_>>();
+    let (main, second) = (of("IT8688E"), of("IT8792E"));
+    assert!(!sio.poll(&main).is_empty()); // the module now allows the first chip's ports
+    sim.0.borrow_mut().chip(1).find_bars_failures = 1;
+    assert!(sio.poll(&second).is_empty());
+    // Selecting that slot dropped the first chip's ports too.
+    assert!(!sio.poll(&main).is_empty());
+    sim.0.borrow_mut().chip(1).find_bars_failures = 1;
+    assert!(sio.poll(&second).is_empty());
+    // Only the second chip stays subscribed: the next poll must learn its ports again.
+    assert_eq!(sio.poll(&second).len(), second.len());
+    // The denied accesses of the failed poll are expected; nothing may have been written elsewhere.
+    sim.0.borrow_mut().log.retain(|w| !matches!(w, Write::Forbidden(m) if m.contains("which the module denies")));
+    safe(&sim);
+}

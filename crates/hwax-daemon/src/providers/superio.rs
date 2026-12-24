@@ -569,9 +569,10 @@ impl Lpc {
         }
         let ite = matches!(c.fam, Fam::Ite(_));
         self.call(b"ioctl_select_slot\0", &[c.slot])?;
-        self.cur.set(Some(c.slot));
+        self.cur.set(None); // selecting a slot drops the module's port list
         self.enter(c.port(), ite)?;
-        let r = self.call(b"ioctl_find_bars\0", &[]);
+        // Only a successful discovery counts: a failed one leaves the module allowing no monitoring port.
+        let r = self.call(b"ioctl_find_bars\0", &[]).inspect(|_| self.cur.set(Some(c.slot)));
         self.leave(c.port(), ite);
         r
     }
