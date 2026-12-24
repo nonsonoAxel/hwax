@@ -180,11 +180,10 @@ fn set_window_alpha(window: &Window, alpha: Option<u8>) {
     }
 }
 
-/// Logic without a ui pass (hidden or minimized window).
-fn logic_only(ctx: &egui::Context, logic: impl FnOnce(&egui::Context)) {
+/// Logic without a ui pass (hidden or minimized window). Returns what it asked the platform to do (clipboard).
+pub(crate) fn logic_only(ctx: &egui::Context, logic: impl FnOnce(&egui::Context)) -> Vec<egui::OutputCommand> {
     // `run_logic` forgets the repaint requests already served; without it egui never forwards the same delay twice.
-    // Its output is only what a ui would have asked the window to do: `logic` asks for nothing.
-    let _ = ctx.run_logic(&egui::RawInput::default(), logic);
+    ctx.run_logic(&egui::RawInput::default(), logic).platform_output.commands
 }
 
 impl<A: App> Shell<A> {
@@ -331,7 +330,13 @@ impl<A: App> Shell<A> {
         let minimized = self.minimized();
         if minimized {
             let app = &mut self.app;
-            logic_only(&self.ctx, |ctx| app.logic(ctx, true));
+            let commands = logic_only(&self.ctx, |ctx| app.logic(ctx, true));
+            // The clipboard needs no visible window; waiting for a ui pass would delay it until the window is opened.
+            for c in commands {
+                if let (egui::OutputCommand::CopyText(text), Some(g)) = (c, self.gfx.as_mut()) {
+                    g.state.set_clipboard_text(text);
+                }
+            }
         } else {
             self.app.logic(&self.ctx, false);
         }

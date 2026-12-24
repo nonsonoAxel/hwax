@@ -245,6 +245,10 @@ impl App {
                         theme::dot(ui, pal().text_faint);
                         ui.label(small(t.connecting.into()));
                     }
+                    Conn::Connected if self.ticks.stale() => {
+                        theme::dot(ui, pal().bad);
+                        ui.label(small(t.not_responding.into()));
+                    }
                     Conn::Connected => {
                         theme::dot(ui, pal().ok);
                         ui.label(small(t.connected.into())).on_hover_text(net::ws_url());
