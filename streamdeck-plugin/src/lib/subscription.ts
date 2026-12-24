@@ -42,8 +42,9 @@ export class Subscriptions {
     return this.keys.size;
   }
 
+  // After a reconnect: send the next plan even if unchanged, including "nothing" (the client replays the old one).
   resetSent(): void {
-    this.last = undefined;
+    if (this.last) this.last = { sensors: this.last.sensors, intervalMs: -1 };
   }
 
   flush(): void {

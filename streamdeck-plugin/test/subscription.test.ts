@@ -37,3 +37,14 @@ test("resetSent forces resend", async () => {
   s.flush();
   assert.equal(sent.length, 2);
 });
+
+test("removing the last key after a reconnect still unsubscribes", () => {
+  const sent: Plan[] = [];
+  const s = new Subscriptions((p) => sent.push(p), 1000);
+  s.set("k", { sensorId: "a", intervalMs: 500 });
+  s.flush();
+  s.resetSent(); // reconnect: the client replays the last subscription itself
+  s.remove("k");
+  s.flush();
+  assert.deepEqual(sent.at(-1), { sensors: [], intervalMs: 1000 });
+});
