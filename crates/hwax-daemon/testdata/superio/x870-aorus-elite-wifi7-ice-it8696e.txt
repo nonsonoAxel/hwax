@@ -1,0 +1,33 @@
+# source: https://github.com/Rem0o/FanControl.Releases/issues/3741#issuecomment-3650663180
+# source: https://github.com/user-attachments/files/24149095/LibreHardwareMonitor.Report.txt
+# lhm: 0.9.4.0, LibreHardwareMonitor report dated by its post 2025-12-14
+# note: slot not stated in the report: 0 assumed from the usual wiring of this chip
+# note: chip 1 of 2 in the report
+slot: 0
+chip: 0x8696
+base: 0x0A40
+board_vendor: Gigabyte Technology Co., Ltd.
+board: X870 AORUS ELITE WIFI7 ICE
+[regs]
+0x0000: 19 10 60 80 DF FF 00 20 FF 98 48 40 30 44 59 EA
+0x0010: FF FF FF 77 C7 50 50 50 04 08 00 FF FF FF 19 19
+0x0020: 56 AA A6 A7 68 5F 73 8B 87 1D 25 2F 25 27 C9 80
+0x0030: FF 00 FF 00 FF 00 FF 00 FF 00 FF 00 FF 00 FF 00
+0x0040: 7F 7F 7F 7F 7F 7F 5F 40 AD 6A D4 00 00 00 00 00
+0x0050: FF 18 7F 7F 7F 40 00 00 90 00 1A 12 65 00 00 00
+0x0060: 00 28 5A 32 1F 01 00 C0 00 27 51 32 02 01 00 FF
+0x0070: 00 24 5B FF 02 00 00 2E 00 1D 50 FF 00 01 00 50
+0x0080: 41 02 20 02 FF FF FF FF 00 00 00 00 00 3C 00 88
+0x0090: 00 00 00 00 FF 10 10 10 42 99 00 00 01 B6 F2 2F
+0x00A0: 00 14 46 FF 06 01 00 50 7F 7F 96 80 00 00 0F 98
+[expect]
+Temperature System #1 = 29
+Temperature PCH = 37
+Temperature CPU = 47
+Temperature PCIe x16 = 37
+Temperature VRM MOS = 39
+Fan CPU Fan = 618.132
+Fan System Fan #1 = 316.901
+Fan System Fan #2 = 2884.62
+Fan System Fan #3 = 1167.82
+Fan CPU Optional Fan = 1243.09

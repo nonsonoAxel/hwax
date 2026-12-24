@@ -1,0 +1,23 @@
+# source: https://github.com/openhardwaremonitor/openhardwaremonitor/issues/1263#issuecomment-647684725
+# source: https://github.com/openhardwaremonitor/openhardwaremonitor/files/4814851/OpenHardwareMonitor.Report.txt
+# lhm: 0.9.5.0, OpenHardwareMonitor report dated by its post 2020-06-22
+# note: slot not stated in the report: 0 assumed from the usual wiring of this chip
+# note: register dump only: this LHM/OHM version listed no sensors for the chip, so there is nothing to compare
+slot: 0
+chip: 0x8665
+base: 0x0290
+board_vendor: ASUSTeK COMPUTER INC.
+board: TUF B450-PRO GAMING
+[regs]
+0x0000: 09 01 7B B6 00 00 40 00 00 C0 44 08 10 D5 AF 58
+0x0010: 41 E5 00 00 7F 00 00 00 7F 00 00 00 7F 1A 00 00
+0x0020: 7F 00 00 00 7F 00 00 00 7F 00 00 00 7F C0 C0 9A
+0x0030: 7F 00 00 00 7F 00 00 00 7F 00 00 00 7F 01 01 01
+0x0040: 7F 00 00 00 7F 00 00 00 7F 00 00 00 7F 00 00 00
+0x0050: 7F 00 00 00 7F 00 00 00 7F 00 00 00 7F 3C 3C 3C
+0x0060: 7F 00 00 00 7F 00 00 00 7F 00 00 00 7F 3C 3C 3C
+0x0070: 08 1E 00 4C 4B 00 00 00 00 00 46 99 14 00 0F B7
+0x0080: 12 03 00 00 00 00 00 00 00 00 00 00 00 9C 00 28
+0x0090: 00 00 00 68 02 00 00 FF 40 00 00 00 00 91 00 58
+0x00A0: 7F 7F 7F 80 00 00 0F 80 80 7F 7F FF 00 00 0F FF
+[expect]
