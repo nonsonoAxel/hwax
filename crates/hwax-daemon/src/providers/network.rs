@@ -3,8 +3,9 @@ use super::{desc, from_wide, GIB};
 use crate::provider::{HardwareProvider, Readings};
 use anyhow::{ensure, Result};
 use hwax_protocol::{SensorCategory::Network as Cat, SensorDescriptor, SensorId, SensorUnit as U};
+use std::collections::HashMap;
 use std::ptr::null_mut;
-use std::sync::{Mutex, PoisonError};
+use std::sync::{LazyLock, Mutex, PoisonError};
 use std::time::Instant;
 use windows_sys::Win32::NetworkManagement::IpHelper::{FreeMibTable, GetIfEntry2, GetIfTable2, MIB_IF_ROW2, MIB_IF_TABLE2};
 use windows_sys::Win32::NetworkManagement::Ndis::{IfOperStatusUp, NET_LUID_LH};
@@ -15,12 +16,57 @@ const FLAG_FILTER: u8 = 0x2;
 
 static SLOTS: Mutex<Slots> = Mutex::new(Slots::new());
 
+/// Session totals by sensor number: "session" is the life of the daemon, the providers live until the next refresh.
+static SESSIONS: LazyLock<Mutex<HashMap<usize, Session>>> = LazyLock::new(Mutex::default);
+
+struct Session {
+    adapter: u128,
+    rx: Counter,
+    tx: Counter,
+}
+
+struct Counter {
+    last: u64,
+    total: u64,
+}
+
+impl Counter {
+    fn starting_at(current: u64) -> Self {
+        Counter { last: current, total: 0 }
+    }
+
+    /// Session GiB at this reading. A counter below the last one was reset: all of it is new traffic.
+    fn advance(&mut self, current: u64) -> f64 {
+        self.total += current.checked_sub(self.last).unwrap_or(current);
+        self.last = current;
+        self.total as f64 / GIB
+    }
+}
+
+/// Session (received, sent) GiB of the adapter numbered `index`, from its current counters.
+fn advance(sessions: &mut HashMap<usize, Session>, index: usize, adapter: u128, rx: u64, tx: u64) -> (f64, f64) {
+    let s = sessions.entry(index).or_insert_with(|| Session { adapter, rx: Counter::starting_at(rx), tx: Counter::starting_at(tx) });
+    if s.adapter != adapter {
+        // Re-created under the same number: its counters started over.
+        (s.adapter, s.rx.last, s.tx.last) = (adapter, 0, 0);
+    }
+    (s.rx.advance(rx), s.tx.advance(tx))
+}
+
+fn session_gb(index: usize, adapter: u128, row: &MIB_IF_ROW2) -> (f64, f64) {
+    advance(&mut SESSIONS.lock().unwrap_or_else(PoisonError::into_inner), index, adapter, row.InOctets, row.OutOctets)
+}
+
+fn adapter_guid(row: &MIB_IF_ROW2) -> u128 {
+    let g = row.InterfaceGuid;
+    u128::from(g.data1) << 96 | u128::from(g.data2) << 80 | u128::from(g.data3) << 64 | u128::from(u64::from_be_bytes(g.data4))
+}
+
 struct Iface {
     index: usize,
+    adapter: u128,
     luid: NET_LUID_LH,
     last: (Instant, u64, u64),
-    start_rx: u64,
-    start_tx: u64,
 }
 
 /// A virtual adapter re-created by its software (VPN) has a new GUID and often a new made-up MAC (locally administered,
@@ -30,10 +76,6 @@ fn model_key(description: &str, mac: &[u8]) -> String {
         Some(first) if first & 0x02 == 0 && mac.iter().any(|&b| b != 0) => format!("{description} {mac:02x?}"),
         _ => description.to_string(),
     }
-}
-
-fn session_gb(current: u64, start: u64) -> f64 {
-    current.saturating_sub(start) as f64 / GIB
 }
 
 #[derive(Default)]
@@ -66,10 +108,9 @@ impl HardwareProvider for Network {
         let keys = found
             .iter()
             .map(|r| {
-                let g = r.InterfaceGuid;
                 let mac = &r.PermanentPhysicalAddress[..(r.PhysicalAddressLength as usize).min(r.PermanentPhysicalAddress.len())];
                 DeviceKey {
-                    id: format!("{:08x}{:04x}{:04x}{:02x?}", g.data1, g.data2, g.data3, g.data4),
+                    id: format!("{:032x}", adapter_guid(r)),
                     model: model_key(&from_wide(&r.Description), mac),
                 }
             })
@@ -82,13 +123,9 @@ impl HardwareProvider for Network {
             out.push(desc(format!("net.{i}.tx_kbps"), &dev, "Upload", Cat, U::Kbps, 0.0, max(r.TransmitLinkSpeed)));
             out.push(desc(format!("net.{i}.rx_gb"), &dev, "Session Downloaded", Cat, U::Gigabyte, 0.0, 1000.0));
             out.push(desc(format!("net.{i}.tx_gb"), &dev, "Session Uploaded", Cat, U::Gigabyte, 0.0, 1000.0));
-            self.ifaces.push(Iface {
-                index: i,
-                luid: r.InterfaceLuid,
-                last: (now, r.InOctets, r.OutOctets),
-                start_rx: r.InOctets,
-                start_tx: r.OutOctets,
-            });
+            let adapter = adapter_guid(r);
+            session_gb(i, adapter, r);
+            self.ifaces.push(Iface { index: i, adapter, luid: r.InterfaceLuid, last: (now, r.InOctets, r.OutOctets) });
         }
         unsafe { FreeMibTable(table.cast()) };
         Ok(out)
@@ -110,11 +147,12 @@ impl HardwareProvider for Network {
             if unsafe { GetIfEntry2(&mut row) } != 0 {
                 continue;
             }
+            let (rx_gb, tx_gb) = session_gb(i, ifc.adapter, &row);
             if want_rx_gb {
-                out.insert(rx_gb_id, session_gb(row.InOctets, ifc.start_rx));
+                out.insert(rx_gb_id, rx_gb);
             }
             if want_tx_gb {
-                out.insert(tx_gb_id, session_gb(row.OutOctets, ifc.start_tx));
+                out.insert(tx_gb_id, tx_gb);
             }
             let now = Instant::now();
             let (t, rx0, tx0) = ifc.last;
@@ -146,10 +184,17 @@ mod tests {
     }
 
     #[test]
-    fn session_gb_saturates_on_reset() {
-        let two_gib = (2.0 * GIB) as u64;
-        assert!((session_gb(100 + two_gib, 100) - 2.0).abs() < 1e-9);
-        assert_eq!(session_gb(50, 100), 0.0);
-        assert_eq!(session_gb(100, 100), 0.0);
+    fn session_totals_survive_refreshes_and_counter_resets() {
+        let gib = GIB as u64;
+        let mut s = HashMap::new();
+        assert_eq!(advance(&mut s, 0, 7, 5 * gib, gib), (0.0, 0.0));
+        assert_eq!(advance(&mut s, 0, 7, 7 * gib, 2 * gib), (2.0, 1.0));
+        // Counter reset (below the start): the total stays and goes on counting.
+        assert_eq!(advance(&mut s, 0, 7, 0, 2 * gib), (2.0, 1.0));
+        assert_eq!(advance(&mut s, 0, 7, gib, 3 * gib), (3.0, 2.0));
+        // Re-created adapter: fresh counters, even if already past the old ones.
+        assert_eq!(advance(&mut s, 0, 8, 2 * gib, 4 * gib), (5.0, 6.0));
+        // Another adapter has its own totals.
+        assert_eq!(advance(&mut s, 1, 9, 9 * gib, 9 * gib), (0.0, 0.0));
     }
 }
