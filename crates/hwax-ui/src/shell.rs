@@ -300,13 +300,14 @@ impl<A: App> Shell<A> {
                 g.window.set_resizable(true);
                 g.window.set_min_inner_size(Some(LogicalSize::new(self.opts.min_size[0], self.opts.min_size[1])));
                 if let Some(saved) = self.saved_normal.take() {
-                    let _ = g.window.request_inner_size(saved.size);
+                    // Move first: crossing to a monitor with another scale rescales the size (winit, `WM_DPICHANGED`).
                     if let Some(pos) = saved.pos {
                         // Its monitor may have been unplugged while the widget was up.
                         let mons = monitor_rects(g.window.available_monitors());
                         let [x, y] = crate::model::restore_pos([pos.x, pos.y], [saved.size.width, saved.size.height], &mons);
                         g.window.set_outer_position(PhysicalPosition::new(x, y));
                     }
+                    let _ = g.window.request_inner_size(saved.size);
                     if saved.maximized {
                         g.window.set_maximized(true);
                     }
