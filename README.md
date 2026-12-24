@@ -4,6 +4,9 @@
 
 Ultra-light hardware monitor for Windows 10/11 x64 (hardware from 2016 on): a background service that reads CPU, GPU, RAM, storage, network, motherboard and battery sensors and serves them over a local WebSocket to a minimal desktop UI and an Elgato Stream Deck plugin.
 
+<p align="center"><img src="docs/media/demo.webp" width="800" alt="HWAX in motion: the main window with live sensors and a chart, the mini widget over a game, Stream Deck keys changing colour when a threshold is passed"></p>
+<p align="center"><sub>The real interface with simulated values.</sub></p>
+
 - **Light:** the service uses ~6–8 MB private memory and polls a sensor only while some client is subscribed to it.
 - **Local only:** everything talks over `ws://127.0.0.1:17321/ws`; browser pages from other origins are refused.
 - **Kernel driver optional:** CPU temperatures, package and per-core power, per-core clocks and motherboard fans/voltages/temperatures come from the signed [PawnIO](https://pawnio.eu) driver when it is installed and enabled. Without it HWAX runs in user mode and tells clients which sensors are hidden. PawnIO can be switched off from the UI settings, e.g. before playing games whose anti-cheat blocks it (Windows unloads the driver at the next restart).
