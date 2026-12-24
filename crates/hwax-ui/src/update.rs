@@ -27,6 +27,8 @@ const API_PATH: &str = "/repos/nonsonoAxel/hwax/releases/latest";
 const URL_PREFIX: &str = "https://github.com/nonsonoAxel/hwax/";
 const ASSET_PREFIX: &str = "https://github.com/nonsonoAxel/hwax/releases/download/";
 const EVERY: Duration = Duration::from_secs(24 * 3600);
+/// Delays after failed checks (the network is often not up at logon); the last one repeats.
+const RETRY: [Duration; 3] = [Duration::from_secs(300), Duration::from_secs(900), Duration::from_secs(3600)];
 const TIMEOUT_MS: i32 = 10_000;
 const MAX_BODY: usize = 1 << 20;
 const MAX_DOWNLOAD: u64 = 256 << 20;
@@ -69,24 +71,30 @@ pub struct Updater {
 }
 
 impl Updater {
-    /// Checks now if `on`, then every 24 h while enabled; sleeps in `recv_timeout`, so no polling. Ends when dropped.
+    /// Checks now if `on`, then every 24 h while enabled (sooner after a failure, see `RETRY`); sleeps in `recv_timeout`, so no polling. Ends when dropped.
     pub fn spawn(on: bool, wake: Waker, quit: Waker) -> Updater {
         let (kick, kick_rx) = channel::<bool>();
         let (tx, rx) = channel();
         let (thread_tx, thread_wake) = (tx.clone(), wake.clone());
         let _ = std::thread::Builder::new().name("update-check".into()).spawn(move || {
-            let mut on = on;
+            let (mut on, mut failures) = (on, 0usize);
             loop {
                 if on {
-                    if let Some(r) = check() {
-                        if thread_tx.send(Msg::Release(r)).is_err() {
-                            return;
+                    match check() {
+                        Ok(found) => {
+                            failures = 0;
+                            if let Some(r) = found {
+                                if thread_tx.send(Msg::Release(r)).is_err() {
+                                    return;
+                                }
+                                thread_wake();
+                            }
                         }
-                        thread_wake();
+                        Err(()) => failures = failures.saturating_add(1),
                     }
                 }
-                match kick_rx.recv_timeout(EVERY) {
-                    Ok(v) => on = v,
+                match kick_rx.recv_timeout(next_check(failures)) {
+                    Ok(v) => (on, failures) = (v, 0),
                     Err(RecvTimeoutError::Timeout) => {}
                     Err(RecvTimeoutError::Disconnected) => return,
                 }
@@ -187,9 +195,19 @@ fn release(tag: &str, url: &str, v: &serde_json::Value) -> Option<Release> {
     (url.starts_with(URL_PREFIX) && is_newer(version, env!("CARGO_PKG_VERSION"))).then(|| Release { version: version.into(), url: url.into(), asset: asset(v, version) })
 }
 
-fn check() -> Option<Release> {
-    let v: serde_json::Value = serde_json::from_slice(&get("api.github.com", API_PATH)?).ok()?;
-    release(v.get("tag_name")?.as_str()?, v.get("html_url")?.as_str()?, &v)
+fn next_check(failures: usize) -> Duration {
+    failures.checked_sub(1).map_or(EVERY, |i| RETRY[i.min(RETRY.len() - 1)])
+}
+
+/// `Err` = no usable answer (retry soon); `Ok(None)` = answered, nothing newer.
+fn latest(body: Option<Vec<u8>>) -> Result<Option<Release>, ()> {
+    let v: serde_json::Value = serde_json::from_slice(&body.ok_or(())?).map_err(|_| ())?;
+    let field = |k| v.get(k).and_then(serde_json::Value::as_str).ok_or(());
+    Ok(release(field("tag_name")?, field("html_url")?, &v))
+}
+
+fn check() -> Result<Option<Release>, ()> {
+    latest(get("api.github.com", API_PATH))
 }
 
 fn download_and_launch(asset: &Asset, version: &str, progress: impl Fn(u8)) -> Result<(), String> {
@@ -346,6 +364,17 @@ mod tests {
             assert!(asset(&rel(name, url, &digest), "99.0.0").is_none(), "{name} {url} {digest}");
         }
         assert!(asset(&rel("HWAX-Setup-..\\x.exe", ok, &format!("sha256:{hex}")), "..\\x").is_none());
+    }
+
+    #[test]
+    fn failed_checks_retry_sooner_with_growing_delay() {
+        let secs: Vec<u64> = (0..6).map(|n| next_check(n).as_secs()).collect();
+        assert_eq!(secs, [86400, 300, 900, 3600, 3600, 3600]);
+        assert!(latest(None).is_err());
+        assert!(latest(Some(b"<html>".to_vec())).is_err());
+        assert!(latest(Some(br#"{"message":"rate limit"}"#.to_vec())).is_err());
+        let current = br#"{"tag_name":"v0.0.1","html_url":"https://github.com/nonsonoAxel/hwax/releases/tag/v0.0.1"}"#;
+        assert!(matches!(latest(Some(current.to_vec())), Ok(None)));
     }
 
     #[test]
