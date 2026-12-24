@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { plan, Subscriptions, type Plan } from "../src/lib/subscription.ts";
+import { forgetUnlisted, plan, Subscriptions, type Plan } from "../src/lib/subscription.ts";
 
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
@@ -47,4 +47,12 @@ test("removing the last key after a reconnect still unsubscribes", () => {
   s.remove("k");
   s.flush();
   assert.deepEqual(sent.at(-1), { sensors: [], intervalMs: 1000 });
+});
+
+test("readings of sensors that left the list are forgotten", () => {
+  const values = new Map([["a", 1], ["gone", 2]]);
+  const history = new Map([["gone", [2]]]);
+  forgetUnlisted(new Set(["a"]), values, history);
+  assert.deepEqual([...values], [["a", 1]]);
+  assert.equal(history.size, 0);
 });

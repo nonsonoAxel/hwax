@@ -14,6 +14,11 @@ export const plan = (keys: Iterable<KeyInfo>): Plan => {
   return { sensors: [...ids].sort(), intervalMs: ids.size ? min : 1000 };
 };
 
+/** Drops the readings of sensors the daemon no longer lists, so keys do not show a frozen value. */
+export const forgetUnlisted = (listed: { has(id: string): boolean }, ...readings: Map<string, unknown>[]): void => {
+  for (const m of readings) for (const id of m.keys()) if (!listed.has(id)) m.delete(id);
+};
+
 export class Subscriptions {
   private keys = new Map<string, KeyInfo>();
   private last?: Plan;
