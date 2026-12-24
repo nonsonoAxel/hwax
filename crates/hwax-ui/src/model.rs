@@ -102,6 +102,19 @@ pub fn search_key(d: &SensorDescriptor, labels: &[&str]) -> String {
 
 pub const MAX_LABEL_CHARS: usize = 64;
 
+/// File in `%APPDATA%\HWAX`; none in tests, which must not read or change the settings of this PC's user.
+fn user_file(name: &str) -> Option<PathBuf> {
+    std::env::var_os("APPDATA").filter(|_| !cfg!(test)).map(|d| PathBuf::from(d).join("HWAX").join(name))
+}
+
+/// Temp file + rename: a crash or a full disk leaves the old file.
+fn write_atomic(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
+    let tmp = path.with_extension("json.tmp");
+    path.parent().map_or(Ok(()), std::fs::create_dir_all)?;
+    std::fs::write(&tmp, data)?;
+    std::fs::rename(&tmp, path)
+}
+
 /// User renames, keyed `device:<group key>` / `sensor:<id>`, stored in `%APPDATA%\HWAX\labels.json`.
 #[derive(Default)]
 pub struct Labels {
@@ -111,7 +124,7 @@ pub struct Labels {
 
 impl Labels {
     pub fn load() -> Self {
-        let path = std::env::var_os("APPDATA").map(|d| PathBuf::from(d).join("HWAX").join("labels.json"));
+        let path = user_file("labels.json");
         let map = path
             .as_ref()
             .and_then(|p| std::fs::read(p).ok())
@@ -134,10 +147,7 @@ impl Labels {
         }
         let Some(path) = &self.path else { return Ok(()) };
         let json = serde_json::to_vec_pretty(&self.map).map_err(|e| e.to_string())?;
-        path.parent()
-            .map_or(Ok(()), std::fs::create_dir_all)
-            .and_then(|()| std::fs::write(path, json))
-            .map_err(|e| (tr().save_labels)(&e.to_string()))
+        write_atomic(path, &json).map_err(|e| (tr().save_labels)(&e.to_string()))
     }
 }
 
@@ -245,7 +255,7 @@ impl Default for Prefs {
 
 impl Prefs {
     pub fn load() -> Self {
-        let path = std::env::var_os("APPDATA").map(|d| PathBuf::from(d).join("HWAX").join("ui.json"));
+        let path = user_file("ui.json");
         let (prefs, loaded_from_disk) = match path.as_ref().and_then(|p| std::fs::read(p).ok()) {
             Some(b) => (parse(&b), true),
             None => (Prefs::default(), false),
@@ -274,7 +284,6 @@ impl Prefs {
     /// Persists atomically (temp file + rename). Returns the save error, if any.
     pub fn save(&self) -> Result<(), String> {
         let Some(path) = &self.path else { return Ok(()) };
-        let tmp = path.with_extension("json.tmp");
         let mut alerts_obj = serde_json::Map::new();
         for (k, t) in &self.alerts {
             if let Some(s) = t.sanitized() {
@@ -328,11 +337,7 @@ impl Prefs {
             "last_seen_version": self.last_seen_version,
         }))
         .map_err(|e| e.to_string())?;
-        path.parent()
-            .map_or(Ok(()), std::fs::create_dir_all)
-            .and_then(|()| std::fs::write(&tmp, json))
-            .and_then(|()| std::fs::rename(&tmp, path))
-            .map_err(|e| (tr().save_prefs)(&e.to_string()))
+        write_atomic(path, &json).map_err(|e| (tr().save_prefs)(&e.to_string()))
     }
 }
 

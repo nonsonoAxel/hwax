@@ -46,8 +46,11 @@ impl shell::App for App {
                 ctx.request_repaint_after(Duration::from_millis(100));
             }
         }
-        if self.prefs_save_at.is_some_and(|at| Instant::now() >= at) {
-            self.flush_prefs();
+        match self.prefs_save_at.map(|at| at.saturating_duration_since(Instant::now())) {
+            Some(Duration::ZERO) => self.flush_prefs(),
+            // With no sensor updates nothing else would wake the window for it.
+            Some(left) => ctx.request_repaint_after(left),
+            None => {}
         }
         self.sync_subscription(minimized);
         if self.logged_error != self.last_error {
