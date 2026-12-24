@@ -270,6 +270,20 @@ fn open_first_battery() -> Option<BatteryDetail> {
     }
 }
 
+/// Sensors read from `GetSystemPowerStatus`. `BatteryLifeTime` is -1 on AC power, so the remaining runtime is
+/// always offered and only has a value while discharging.
+fn base_descriptors(sps: &SYSTEM_POWER_STATUS, dev: &str) -> Vec<SensorDescriptor> {
+    let mut out = Vec::new();
+    if sps.BatteryLifePercent <= 100 {
+        out.push(desc("battery.0.charge".into(), dev, "Battery Charge", Cat, U::Percent, 0.0, 100.0));
+    }
+    if sps.ACLineStatus == 0 || sps.ACLineStatus == 1 {
+        out.push(desc("battery.0.ac".into(), dev, "AC Power", Cat, U::Count, 0.0, 1.0));
+    }
+    out.push(desc("battery.0.remaining_h".into(), dev, "Battery Remaining", Cat, U::Hour, 0.0, 24.0));
+    out
+}
+
 impl HardwareProvider for Battery {
     fn name(&self) -> &'static str {
         "battery"
@@ -291,16 +305,7 @@ impl HardwareProvider for Battery {
             .unwrap_or("System Battery")
             .to_string();
 
-        let mut out = Vec::new();
-        if sps.BatteryLifePercent <= 100 {
-            out.push(desc("battery.0.charge".into(), &dev, "Battery Charge", Cat, U::Percent, 0.0, 100.0));
-        }
-        if sps.ACLineStatus == 0 || sps.ACLineStatus == 1 {
-            out.push(desc("battery.0.ac".into(), &dev, "AC Power", Cat, U::Count, 0.0, 1.0));
-        }
-        if sps.BatteryLifeTime != u32::MAX {
-            out.push(desc("battery.0.remaining_h".into(), &dev, "Battery Remaining", Cat, U::Hour, 0.0, 24.0));
-        }
+        let mut out = base_descriptors(&sps, &dev);
         if let Some(d) = &self.detail {
             if d.health_pct.is_some() {
                 out.push(desc("battery.0.health".into(), &dev, "Battery Health", Cat, U::Percent, 0.0, 100.0));
@@ -392,6 +397,12 @@ mod tests {
         assert!((decode_health_pct(50_000, 42_500).unwrap() - 85.0).abs() < 1e-9);
         assert_eq!(decode_health_pct(50_000, 55_000), Some(100.0));
         assert_eq!(decode_health_pct(50_000, 0), Some(0.0));
+    }
+
+    #[test]
+    fn remaining_runtime_is_offered_when_started_on_ac() {
+        let sps = SYSTEM_POWER_STATUS { ACLineStatus: 1, BatteryLifePercent: 80, BatteryLifeTime: u32::MAX, ..Default::default() };
+        assert!(base_descriptors(&sps, "Battery").iter().any(|d| d.id == "battery.0.remaining_h"));
     }
 
     #[test]
