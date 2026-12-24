@@ -94,6 +94,12 @@ fn node_perf(h: u32, node: u32) -> Option<D3DKMT_NODE_PERFDATA> {
     query(h, KMTQAITYPE_NODEPERFDATA, &mut p).then_some(p)
 }
 
+/// Core temperature from the kernel reading (tenths of °C) or else from the vendor API. 0 means no reading: some drivers
+/// report a maximum but leave the temperature empty.
+fn core_temp(kmt: Option<u32>, vendor: impl FnOnce() -> Option<f64>) -> Option<f64> {
+    kmt.filter(|&t| t > 0).map(|t| t as f64 / 10.0).or_else(vendor)
+}
+
 /// Running time per node; `None` when no node answers (adapter gone or reset).
 fn busy_times(g: &Gpu) -> Option<Vec<i64>> {
     let times: Vec<Option<i64>> = (0..g.nodes)
@@ -291,6 +297,8 @@ impl HardwareProvider for GpuKmt {
             if !metrics.contains(&"load.core") {
                 g.last_busy = None;
             }
+            let kmt_temp = pd.filter(|_| g.temp_from_kmt).map(|p| p.Temperature);
+            let kmt_has_temp = core_temp(kmt_temp, || None).is_some();
             let mut mem = None;
             let mut nv_thermals = None;
             let mut nv_throttle = None;
@@ -300,28 +308,29 @@ impl HardwareProvider for GpuKmt {
                 && metrics.iter().any(|m| {
                     matches!(*m, "power" | "temp.hotspot" | "temp.memory" | "fan.0.percent")
                         || (*m == "fan.0.rpm" && !g.fan_from_kmt)
-                        || (*m == "temp.core" && !g.temp_from_kmt)
+                        || (*m == "temp.core" && !kmt_has_temp)
                 });
             let need_intel = g.intel.is_some()
                 && metrics.iter().any(|m| {
                     matches!(*m, "power" | "temp.memory" | "throttle.thermal" | "throttle.power")
                         || (*m == "fan.0.rpm" && !g.fan_from_kmt)
-                        || (*m == "temp.core" && !g.temp_from_kmt)
+                        || (*m == "temp.core" && !kmt_has_temp)
                         || (*m == "clock.core" && g.core_node.is_none())
                 });
             for m in metrics {
                 let v = match m {
-                    "temp.core" if g.temp_from_kmt => pd.map(|p| p.Temperature as f64 / 10.0),
-                    "temp.core" => amd_metrics
-                        .get_or_insert_with(|| need_amd.then(|| g.amd.as_mut().and_then(AdlxGpu::read_metrics)).flatten())
-                        .and_then(|a| a.temp_c)
-                        .or_else(|| {
-                            intel_metrics
-                                .get_or_insert_with(|| {
-                                    need_intel.then(|| g.intel.as_mut().and_then(IgclGpu::read_metrics)).flatten()
-                                })
-                                .and_then(|x| x.gpu_temp)
-                        }),
+                    "temp.core" => core_temp(kmt_temp, || {
+                        amd_metrics
+                            .get_or_insert_with(|| need_amd.then(|| g.amd.as_mut().and_then(AdlxGpu::read_metrics)).flatten())
+                            .and_then(|a| a.temp_c)
+                            .or_else(|| {
+                                intel_metrics
+                                    .get_or_insert_with(|| {
+                                        need_intel.then(|| g.intel.as_mut().and_then(IgclGpu::read_metrics)).flatten()
+                                    })
+                                    .and_then(|x| x.gpu_temp)
+                            })
+                    }),
                     "fan.0.percent" => amd_metrics
                         .get_or_insert_with(|| need_amd.then(|| g.amd.as_mut().and_then(AdlxGpu::read_metrics)).flatten())
                         .and_then(|a| a.fan_pct),
@@ -443,6 +452,14 @@ mod tests {
         let after = handles();
         println!("handles {before} -> {after}");
         assert!(after < before + 20, "handles {before} -> {after}");
+    }
+
+    #[test]
+    fn zero_temperature_falls_back_to_the_vendor_reading() {
+        assert_eq!(core_temp(Some(0), || Some(48.0)), Some(48.0));
+        assert_eq!(core_temp(Some(0), || None), None);
+        assert_eq!(core_temp(Some(615), || Some(48.0)), Some(61.5));
+        assert_eq!(core_temp(None, || Some(48.0)), Some(48.0));
     }
 
     /// An adapter that stopped answering (driver update, TDR, disabled): no reading, not a zero.
