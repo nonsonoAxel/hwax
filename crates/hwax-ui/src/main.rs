@@ -765,3 +765,5 @@ fn main() -> Result<(), winit::error::EventLoopError> {
 
 #[cfg(test)]
 mod app_tests;
+#[cfg(test)]
+mod demo;
