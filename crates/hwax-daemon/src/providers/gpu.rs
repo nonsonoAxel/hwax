@@ -19,6 +19,7 @@ const RENDER: u32 = 1 << 0;
 const SOFTWARE: u32 = 1 << 2;
 const INDIRECT_DISPLAY: u32 = 1 << 6;
 const NO_PCI_BUS: u32 = u32::MAX;
+const VENDOR_AMD: u32 = 0x1002;
 
 struct Gpu {
     h: u32,
@@ -58,6 +59,11 @@ fn query<T>(h: u32, ty: KMTQUERYADAPTERINFOTYPE, v: &mut T) -> bool {
         PrivateDriverDataSize: size_of::<T>() as u32,
     };
     unsafe { D3DKMTQueryAdapterInfo(&mut q) == 0 }
+}
+
+fn vendor_id(h: u32) -> Option<u32> {
+    let mut q: D3DKMT_QUERY_DEVICE_IDS = unsafe { zeroed() };
+    query(h, KMTQAITYPE_PHYSICALADAPTERDEVICEIDS, &mut q).then_some(q.DeviceIds.VendorID)
 }
 
 /// `id` is a node or segment id depending on `ty`.
@@ -122,7 +128,9 @@ impl HardwareProvider for GpuKmt {
         let mut out = Vec::new();
         let mut seen_bus = Vec::new();
         let mut nv_gpus = NvGpu::probe();
-        let mut amd_gpus = AdlxGpu::probe();
+        // Probed on the first AMD adapter only: every ADLXInitialize/Terminate cycle leaks memory, handles and
+        // threads inside amdadlx64.dll, which can be installed with no AMD GPU enabled.
+        let mut amd_gpus: Option<Vec<AdlxGpu>> = None;
         let mut intel_gpus = IgclGpu::probe();
         for a in list {
             let mut ty = 0u32;
@@ -159,7 +167,10 @@ impl HardwareProvider for GpuKmt {
                 intel: None,
             };
             g.nv = nv_gpus.iter().position(|b| b.bus == addr.BusNumber).map(|k| nv_gpus.swap_remove(k));
-            g.amd = amd_gpus.iter().position(|b| b.bus == addr.BusNumber).map(|k| amd_gpus.swap_remove(k));
+            if vendor_id(g.h).is_none_or(|v| v == VENDOR_AMD) {
+                let amd_gpus = amd_gpus.get_or_insert_with(AdlxGpu::probe);
+                g.amd = amd_gpus.iter().position(|b| b.bus == addr.BusNumber).map(|k| amd_gpus.swap_remove(k));
+            }
             g.intel = intel_gpus.iter().position(|b| b.bus == addr.BusNumber).map(|k| intel_gpus.swap_remove(k));
             g.vram_segs = (0..info.1)
                 .filter(|&s| {
@@ -384,5 +395,33 @@ impl HardwareProvider for GpuKmt {
             }
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessHandleCount};
+
+    fn handles() -> u32 {
+        let mut n = 0;
+        unsafe { GetProcessHandleCount(GetCurrentProcess(), &mut n) };
+        n
+    }
+
+    #[test]
+    #[ignore = "counts process handles: run alone, on a PC with the AMD driver installed"]
+    fn reprobe_does_not_grow_handles() {
+        let probe = || GpuKmt::default().probe().map(|d| d.len());
+        for _ in 0..3 {
+            let _ = probe();
+        }
+        let before = handles();
+        for _ in 0..30 {
+            let _ = probe();
+        }
+        let after = handles();
+        println!("handles {before} -> {after}");
+        assert!(after < before + 20, "handles {before} -> {after}");
     }
 }
