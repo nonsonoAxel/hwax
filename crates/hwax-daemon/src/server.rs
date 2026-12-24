@@ -1,4 +1,5 @@
 use crate::subscription::{ClientId, Hub, Registration};
+use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
 use hwax_protocol::{ClientMessage, ErrorCode, ServerMessage, CLOSE_ACCESS_DISABLED, DIAGNOSTICS_QUERY, UI_CLIENT_QUERY, WS_PATH};
 use std::net::SocketAddr;
@@ -11,6 +12,7 @@ use tokio_tungstenite::tungstenite::http::StatusCode;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::protocol::{CloseFrame, WebSocketConfig};
 use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::WebSocketStream;
 use tracing::{debug, info, warn};
 
 const MAX_CLIENTS: usize = 64;
@@ -109,6 +111,24 @@ fn handle_text(hub: &Hub, id: ClientId, ui: bool, text: &str) -> Option<ServerMe
     }
 }
 
+/// Tells a client that external access is disabled and closes. Reads until the client closes too: dropping a socket
+/// with unread data resets the connection on Windows, and the client would lose the close code.
+async fn dismiss(
+    sink: &mut SplitSink<WebSocketStream<TcpStream>, Message>,
+    source: &mut SplitStream<WebSocketStream<TcpStream>>,
+    hub: &Hub,
+) -> anyhow::Result<()> {
+    let bye = async {
+        sink.send(Message::text(serde_json::to_string(&hub.access_disabled_message())?)).await?;
+        let frame = CloseFrame { code: CloseCode::from(CLOSE_ACCESS_DISABLED), reason: "external access disabled".into() };
+        sink.send(Message::Close(Some(frame))).await?;
+        while let Some(Ok(_)) = source.next().await {}
+        anyhow::Ok(())
+    };
+    // A stalled client does not get to hold the connection open.
+    tokio::time::timeout(Duration::from_secs(1), bye).await.unwrap_or(Ok(()))
+}
+
 async fn handle(stream: TcpStream, peer: SocketAddr, hub: &Hub) -> anyhow::Result<()> {
     stream.set_nodelay(true)?;
     let cfg = WebSocketConfig::default().max_message_size(Some(MAX_MESSAGE)).max_frame_size(Some(MAX_MESSAGE));
@@ -123,14 +143,9 @@ async fn handle(stream: TcpStream, peer: SocketAddr, hub: &Hub) -> anyhow::Resul
     let ws = tokio::time::timeout(HANDSHAKE_TIMEOUT, tokio_tungstenite::accept_hdr_async_with_config(stream, callback, Some(cfg)))
         .await??;
     let (mut sink, mut source) = ws.split();
-    let close_disabled = || {
-        Message::Close(Some(CloseFrame { code: CloseCode::from(CLOSE_ACCESS_DISABLED), reason: "external access disabled".into() }))
-    };
     if !ui && !hub.settings().external_access {
         debug!(%peer, "external client refused: access disabled");
-        sink.send(Message::text(serde_json::to_string(&hub.access_disabled_message())?)).await?;
-        sink.send(close_disabled()).await?;
-        return Ok(());
+        return dismiss(&mut sink, &mut source, hub).await;
     }
     let Registration { id, tx, mut rx, kicked } = hub.register(ui, diagnostics);
     info!(client = id, %peer, ui, "client connected");
@@ -184,13 +199,7 @@ async fn handle(stream: TcpStream, peer: SocketAddr, hub: &Hub) -> anyhow::Resul
     };
     hub.unregister(id);
     if kick {
-        let bye = async {
-            sink.send(Message::text(serde_json::to_string(&hub.access_disabled_message())?)).await?;
-            sink.send(close_disabled()).await?;
-            anyhow::Ok(())
-        };
-        // A stalled client does not get to hold the connection open.
-        let _ = tokio::time::timeout(Duration::from_secs(1), bye).await;
+        let _ = dismiss(&mut sink, &mut source, hub).await;
     }
     let _ = tokio::time::timeout(Duration::from_secs(1), sink.close()).await;
     info!(client = id, "client disconnected");
@@ -244,6 +253,39 @@ mod tests {
         assert_eq!(u16::from(close.code), CLOSE_ACCESS_DISABLED);
         tokio::time::timeout(Duration::from_secs(3), plugin_conn).await.unwrap().unwrap().unwrap();
         assert!(!ui_conn.is_finished());
+    }
+
+    /// A client that sends its requests on open (the plugin does) must still learn why it is being disconnected:
+    /// dropping the socket with that request unread resets the connection, which discards the close frame.
+    #[tokio::test]
+    async fn refused_client_that_already_sent_a_request_still_gets_the_close_code() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let settings = DaemonSettings { external_access: false, ..Default::default() };
+        let hub = Arc::new(Hub::new(Vec::new(), KernelStatus::Active { driver: "pawnio".into() }, settings));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (client, server) = tokio::join!(TcpStream::connect(addr), listener.accept());
+        let (mut client, (stream, peer)) = (client.unwrap(), server.unwrap());
+        let conn = tokio::spawn(async move { handle(stream, peer, &hub).await });
+        // Raw socket: nothing is read into user space before the request goes out.
+        let upgrade = format!(
+            "GET {WS_PATH} HTTP/1.1\r\nHost: {addr}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\
+             Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+        );
+        client.write_all(upgrade.as_bytes()).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        // Masked (zero key) text frame.
+        let request = br#"{"op":"sensors.list"}"#;
+        let mut frame = vec![0x81, 0x80 | request.len() as u8, 0, 0, 0, 0];
+        frame.extend_from_slice(request);
+        client.write_all(&frame).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        let mut received = Vec::new();
+        client.read_to_end(&mut received).await.expect("connection reset");
+        assert!(received.windows(2).any(|w| w == CLOSE_ACCESS_DISABLED.to_be_bytes()), "no close code");
+        drop(client);
+        tokio::time::timeout(Duration::from_secs(3), conn).await.unwrap().unwrap().unwrap();
     }
 
     #[test]
