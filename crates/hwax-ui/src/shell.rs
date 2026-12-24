@@ -302,7 +302,10 @@ impl<A: App> Shell<A> {
                 if let Some(saved) = self.saved_normal.take() {
                     let _ = g.window.request_inner_size(saved.size);
                     if let Some(pos) = saved.pos {
-                        g.window.set_outer_position(pos);
+                        // Its monitor may have been unplugged while the widget was up.
+                        let mons = monitor_rects(g.window.available_monitors());
+                        let [x, y] = crate::model::restore_pos([pos.x, pos.y], [saved.size.width, saved.size.height], &mons);
+                        g.window.set_outer_position(PhysicalPosition::new(x, y));
                     }
                     if saved.maximized {
                         g.window.set_maximized(true);

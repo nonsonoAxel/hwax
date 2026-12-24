@@ -575,6 +575,21 @@ pub fn clamp_widget_pos(pos: [i32; 2], size: [u32; 2], monitors: &[([i32; 2], [u
     best.map_or(pos, |(_, p)| p)
 }
 
+/// Where to put a window back: unchanged while any of it is on a monitor (snapped windows hang a few pixels
+/// outside), else moved onto the nearest one.
+pub fn restore_pos(pos: [i32; 2], size: [u32; 2], monitors: &[([i32; 2], [u32; 2])]) -> [i32; 2] {
+    let span = |p: i32, len: u32| (i64::from(p), i64::from(p) + i64::from(len));
+    let meets = |a: (i64, i64), b: (i64, i64)| a.0 < b.1 && b.0 < a.1;
+    let on_screen = monitors
+        .iter()
+        .any(|&([mx, my], [mw, mh])| meets(span(pos[0], size[0]), span(mx, mw)) && meets(span(pos[1], size[1]), span(my, mh)));
+    if on_screen {
+        pos
+    } else {
+        clamp_widget_pos(pos, size, monitors)
+    }
+}
+
 /// Rejects non-finite or absurd main-window sizes (logical px) read from or written to `ui.json`.
 pub fn sanitize_main_size(s: [f64; 2]) -> Option<[f64; 2]> {
     s.iter().all(|v| v.is_finite() && (100.0..=16384.0).contains(v)).then_some(s)
@@ -1179,6 +1194,16 @@ impl Debounce {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn restore_pos_brings_a_window_back_from_a_removed_monitor() {
+        let mons = [([0, 0], [1920, 1080])];
+        assert_eq!(restore_pos([-7, 0], [700, 400], &mons), [-7, 0]);
+        assert_eq!(restore_pos([1900, 500], [700, 400], &mons), [1900, 500]);
+        assert_eq!(restore_pos([2500, 100], [700, 400], &mons), [1220, 100]);
+        assert_eq!(restore_pos([100, -900], [700, 400], &mons), [100, 0]);
+        assert_eq!(restore_pos([2500, 100], [700, 400], &[]), [2500, 100]);
+    }
 
     #[test]
     fn debounce_coalesces_bursts_and_caps_the_wait() {
