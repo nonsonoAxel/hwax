@@ -267,7 +267,7 @@ board: PRO X870-P WIFI (MS-7E47)
 [expect]
 Voltage +12V = 12.144
 Voltage +5V = 5.05
-Voltage Vcore = 1.162
+# generic (Intel) label of that LHM version, on this AMD board the input is the SoC: Voltage Vcore = 1.162
 Voltage Voltage #1 = 0.662
 Voltage DIMM = 1.988
 Voltage CPU I/O = 0.298

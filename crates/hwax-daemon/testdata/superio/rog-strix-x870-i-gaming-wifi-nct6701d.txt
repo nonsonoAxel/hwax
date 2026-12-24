@@ -109,7 +109,7 @@ board: ROG STRIX X870-I GAMING WIFI
 0x8040: 03 00 00 FF FF 00 3F FF 2D FF FF 10 08 55 80 5C
 0x80F0: 00 00 00 00 00 00 00 FF 1C 40 2B 25 74 FF FF FF
 [expect]
-Voltage Vcore = 1.08
+# read at another moment than the registers: Voltage Vcore = 1.08
 Voltage +5V = 4.97984
 Voltage AVSB = 3.376
 Voltage +3.3V = 3.328

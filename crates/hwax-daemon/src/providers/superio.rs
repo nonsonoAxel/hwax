@@ -383,22 +383,30 @@ const N_VBAT_CTRL: u16 = 0x5D;
 pub(super) struct BoardId {
     vendor: Vendor,
     product: String,
+    intel: bool,
 }
 
 impl BoardId {
     #[cfg(test)]
     pub(super) fn new(manufacturer: &str, product: &str) -> Self {
-        BoardId { vendor: boards::vendor(manufacturer), product: product.into() }
+        BoardId { vendor: boards::vendor(manufacturer), product: product.into(), intel: false }
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_intel_cpu(self) -> Self {
+        BoardId { intel: true, ..self }
     }
 
     fn read() -> Self {
         const KEY: &str = r"HARDWARE\DESCRIPTION\System\BIOS";
         let manufacturer = super::reg_sz(KEY, "BaseBoardManufacturer").unwrap_or_default();
-        BoardId { vendor: boards::vendor(&manufacturer), product: super::reg_sz(KEY, "BaseBoardProduct").unwrap_or_default() }
+        BoardId { vendor: boards::vendor(&manufacturer), product: super::reg_sz(KEY, "BaseBoardProduct").unwrap_or_default(), intel: super::pawnio::intel_cpu() }
     }
 }
 
 const ITE_VIN: [u16; 13] = [0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x2F, 0x2C, 0x2D, 0x2E];
+/// Position of AVCC3 in `ITE_VIN`.
+const ITE_AVCC3: usize = 9;
 const ITE_FAN_LO: [u16; 6] = [0x0D, 0x0E, 0x0F, 0x80, 0x82, 0x4C];
 const ITE_FAN_HI: [u16; 6] = [0x18, 0x19, 0x1A, 0x81, 0x83, 0x4D];
 
@@ -815,10 +823,46 @@ pub struct SuperIo {
     regs: Vec<Reg>,
 }
 
-/// MSI NCT6687D layout, verified against HWiNFO (names follow HWiNFO).
+/// MSI NCT6687D layout on AMD boards, verified against HWiNFO on X670E (names follow HWiNFO).
 const TEMPS: &[(u16, &str)] = &[(0x100, "CPU"), (0x102, "System"), (0x104, "MOS"), (0x106, "Chipset A"), (0x108, "VR"), (0x10A, "Chipset B"), (0x10C, "M.2")];
+/// Intel boards (LibreHardwareMonitor names).
+const TEMPS_INTEL: &[(u16, &str)] = &[(0x100, "CPU"), (0x102, "System"), (0x104, "MOS"), (0x106, "PCH"), (0x108, "CPU Socket"), (0x10A, "PCIe x1"), (0x10C, "M.2")];
 const VOLTS: &[(u16, &str, f64)] = &[(0x120, "+12V", 12.0), (0x122, "+5V", 5.0), (0x128, "Vcore", 1.0), (0x124, "CPU NB/SoC", 1.0), (0x126, "CPU VDDIO", 2.0), (0x130, "+3.3V", 1.0)];
+/// Intel boards: VIN2 is Vcore and VIN4 the DIMMs, halved by a divider; on AMD boards they are the SoC and Vcore.
+/// Same positions as `VOLTS` (they are the sensor ids) for the rails both have.
+const VOLTS_INTEL: &[(u16, &str, f64)] = &[(0x120, "+12V", 12.0), (0x122, "+5V", 5.0), (0x124, "Vcore", 1.0), (0x128, "DIMM", 2.0), (0x12A, "CPU I/O", 1.0), (0x130, "+3.3V", 1.0), (0x12C, "CPU System Agent", 1.0)];
 const FANS: &[(u16, &str)] = &[(0x140, "CPU Fan"), (0x142, "Pump Fan"), (0x144, "System Fan 1"), (0x146, "System Fan 2"), (0x148, "System Fan 3"), (0x14A, "System Fan 4"), (0x14C, "System Fan 5"), (0x14E, "System Fan 6")];
+/// 800-series boards (NCT6687D-R, same chip id): the system fans count down from 0x15E.
+const FANS_800: &[(u16, &str)] = &[
+    (0x140, "CPU Fan"), (0x142, "Pump Fan"), (0x144, "Chipset Fan"), (0x146, "EZ-Connect Fan"),
+    (0x15E, "System Fan 1"), (0x15C, "System Fan 2"), (0x15A, "System Fan 3"), (0x158, "System Fan 4"), (0x156, "System Fan 5"), (0x154, "System Fan 6"), (0x152, "System Fan 7"),
+];
+
+/// MSI boards with the NCT6687D-R register layout: LibreHardwareMonitor and Linux tell them apart by name only.
+fn msi_800(board: &BoardId) -> bool {
+    let p = board.product.to_ascii_uppercase();
+    board.vendor == Vendor::Msi && ["B840", "B850", "B860", "X870", "Z890"].iter().any(|c| p.contains(c))
+}
+
+fn msi_cands(board: &BoardId) -> Vec<Cand> {
+    let new = msi_800(board);
+    let (temps, volts) = if board.intel { (TEMPS_INTEL, VOLTS_INTEL) } else { (TEMPS, VOLTS) };
+    let fans = if new { FANS_800 } else { FANS };
+    let temps = temps
+        .iter()
+        .enumerate()
+        .map(|(i, &(a, n))| (a, Some(a + 1), Kind::Temp, format!("temp.{i}"), format!("{n} Temperature"), U::Celsius, 20.0, 90.0));
+    let volts = volts
+        .iter()
+        .enumerate()
+        // What VIN5 and VIN6 measure on the Z890 / B860 boards is not known.
+        .filter(|(_, v)| !(board.intel && new && matches!(v.0, 0x12A | 0x12C)))
+        .map(|(i, &(a, n, m))| (a, Some(a + 1), Kind::Volt(m), format!("volt.{i}"), n.to_string(), U::Volt, 0.0, 13.0));
+    let fans = fans
+        .iter()
+        .map(|&(a, n)| (a, Some(a + 1), Kind::Fan, format!("fan.{}", (a - 0x140) / 2), n.to_string(), U::Rpm, 0.0, 3000.0));
+    temps.chain(volts).chain(fans).collect()
+}
 
 /// (first register, second register, kind, id suffix, name, unit, min expected, max expected)
 type Cand = (u16, Option<u16>, Kind, String, String, U, f64, f64);
@@ -837,7 +881,10 @@ fn nct_cands(lpc: &Lpc, c: &Chip, n: &Nct, labels: Option<&Labels>) -> Vec<Cand>
         Some(l) => l
             .temps
             .iter()
-            .filter_map(|&(i, name)| Some((boards::temp_index(i, |s| n.temps.iter().position(|e| e.src == s))?, temp_name(name))))
+            // The tables number the calibrated CPU temperature as on the NCT6799D; on the NCT6701D that entry is the
+            // second CPU's, always 0.
+            .map(|&(i, name)| (if n.alg == TAlg::Nct6701 && i == 22 { 21 } else { i }, name))
+            .filter_map(|(i, name)| Some((boards::temp_index(i, |s| n.temps.iter().position(|e| e.src == s))?, temp_name(name))))
             .collect(),
         None => n.temps.iter().enumerate().take(7).filter_map(|(i, e)| generic_nct_temp(e.src).map(|name| (i, temp_name(name)))).collect(),
     };
@@ -875,6 +922,8 @@ fn ite_cands(lpc: &Lpc, c: &Chip, d: &'static Ite, labels: Option<&Labels>) -> V
     };
     let temp = |i: usize, name: String| (0x29 + i as u16, None, Kind::TempB, format!("temp.{i}"), name, U::Celsius, 20.0, 90.0);
     let volt = |i: usize, name: String, scale: f64| (ITE_VIN[i], None, Kind::VoltB(scale), format!("volt.{i}"), name, U::Volt, 0.0, volt_hi(scale));
+    // AVCC3 is not wired on these chips: every dump has the same 0x80 there, which board dividers turn into 3 to 13 V.
+    let no_avcc3 = matches!(d.id, 0x8686 | 0x8688 | 0x8689 | 0x8696) && r(ITE_VIN[ITE_AVCC3]) == Some(0x80);
     let mut out: Vec<Cand> = match labels {
         Some(l) => l
             .temps
@@ -882,11 +931,11 @@ fn ite_cands(lpc: &Lpc, c: &Chip, d: &'static Ite, labels: Option<&Labels>) -> V
             .map(|&(i, n)| (usize::from(i), n))
             .filter(|&(i, _)| i < d.temps)
             .map(|(i, n)| temp(i, temp_name(n)))
-            .chain(l.volts.iter().filter(|v| usize::from(v.idx) < d.volts).map(|v| volt(usize::from(v.idx), v.name.to_string(), d.gain * v.mult())))
+            .chain(l.volts.iter().filter(|v| usize::from(v.idx) < d.volts && !(no_avcc3 && usize::from(v.idx) == ITE_AVCC3)).map(|v| volt(usize::from(v.idx), v.name.to_string(), d.gain * v.mult())))
             .collect(),
         None => (0..d.temps)
             .map(|i| temp(i, format!("Temperature #{}", i + 1)))
-            .chain((0..d.volts).map(|i| {
+            .chain((0..d.volts).filter(|&i| !(no_avcc3 && i == ITE_AVCC3)).map(|i| {
                 let name = match i {
                     7 => "3VSB".to_string(),
                     8 => "VBAT".to_string(),
@@ -905,10 +954,7 @@ fn ite_cands(lpc: &Lpc, c: &Chip, d: &'static Ite, labels: Option<&Labels>) -> V
 
 fn cands(lpc: &Lpc, c: &Chip, ci: usize, board: &BoardId) -> Vec<Cand> {
     match c.fam {
-        Fam::Nct6687 => TEMPS.iter().enumerate().map(|(i, &(a, n))| (a, Some(a + 1), Kind::Temp, format!("temp.{i}"), format!("{n} Temperature"), U::Celsius, 20.0, 90.0))
-            .chain(VOLTS.iter().enumerate().map(|(i, &(a, n, m))| (a, Some(a + 1), Kind::Volt(m), format!("volt.{i}"), n.to_string(), U::Volt, 0.0, 13.0)))
-            .chain(FANS.iter().enumerate().map(|(i, &(a, n))| (a, Some(a + 1), Kind::Fan, format!("fan.{i}"), n.to_string(), U::Rpm, 0.0, 3000.0)))
-            .collect(),
+        Fam::Nct6687 => msi_cands(board),
         Fam::Nct679(n) => nct_cands(lpc, c, n, board_labels(c, ci, board)),
         Fam::Ite(d) => ite_cands(lpc, c, d, board_labels(c, ci, board)),
     }
@@ -1131,12 +1177,12 @@ mod tests {
 
     #[test]
     fn board_specific_chip_models() {
-        let asrock = |p: &str| BoardId { vendor: Vendor::Asrock, product: p.into() };
+        let asrock = |p: &str| BoardId { vendor: Vendor::Asrock, product: p.into(), intel: false };
         assert_eq!(nct_model(0xD802, &asrock("B650M-HDV/M.2")).unwrap().name, "NCT6796D-S");
         assert_eq!(nct_model(0xD802, &asrock("B650M Pro RS")).unwrap().name, "NCT6799D");
         assert!(nct_model(0xD42A, &asrock("X870E Nova WiFi")).is_none());
         assert_eq!(nct_model(0xD42A, &asrock("B650M Pro RS")).unwrap().name, "NCT6796DR");
-        assert!(nct_model(0xD806, &BoardId { vendor: Vendor::Asus, product: String::new() }).unwrap().alg == TAlg::Nct6701);
+        assert!(nct_model(0xD806, &BoardId { vendor: Vendor::Asus, product: String::new(), intel: false }).unwrap().alg == TAlg::Nct6701);
     }
 
     #[test]

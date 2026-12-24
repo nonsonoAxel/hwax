@@ -38,5 +38,5 @@ Temperature Temperature #5 = 0
 Fan Fan #1 = 0
 Fan Fan #2 = 571.066
 Fan Fan #3 = 0
-Fan Fan #4 = 1124
-Fan Fan #5 = 2320
+# not in the registers, the chip has three inputs: Fan Fan #4 = 1124
+# not in the registers, the chip has three inputs: Fan Fan #5 = 2320

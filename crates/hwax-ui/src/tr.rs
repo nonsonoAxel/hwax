@@ -402,6 +402,7 @@ impl Tr {
             "CPU Optional Fan" => Some("Ventola CPU opzionale"),
             "Chassis Fan" => Some("Ventola case"),
             "Chipset Fan" => Some("Ventola chipset"),
+            "EZ-Connect Fan" => Some("Ventola EZ-Connect"),
             "Extra Flow Fan" => Some("Ventola Extra Flow"),
             "AIO Pump" => Some("Pompa AIO"),
             "Water Pump" => Some("Pompa liquido"),

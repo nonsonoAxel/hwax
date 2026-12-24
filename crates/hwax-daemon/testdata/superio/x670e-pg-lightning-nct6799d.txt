@@ -108,7 +108,7 @@ board: X670E PG Lightning
 0x8040: 03 00 00 FF FF 00 3F FF 2D FF FF 10 08 55 80 5C
 0x80F0: 00 00 00 00 00 00 00 FF 1C 44 25 0A F3 FF FF FF
 [expect]
-Voltage Vcore = 2.608
+# that LHM version doubles it: Voltage Vcore = 2.608
 Voltage Voltage #2 = 1.824
 Voltage AVCC = 3.44
 Voltage +3.3V = 3.312

@@ -109,7 +109,7 @@ board: B360M BAZOOKA (MS-7B24)
 0x8040: 23 00 00 DF FF 00 2F FF 2D FF FF 10 00 55 80 5C
 0x80F0: 00 00 00 00 00 00 00 FF 1C 00 5D 02 8B FF FF FF
 [expect]
-Voltage Vcore = 1.168
+# read at another moment than the registers: Voltage Vcore = 1.168
 Voltage Voltage #2 = 1
 Voltage AVCC = 3.344
 Voltage +3.3V = 3.312

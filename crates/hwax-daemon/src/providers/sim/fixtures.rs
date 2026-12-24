@@ -7,13 +7,19 @@
 //! base: 0x0290
 //! board_vendor: ASUSTeK COMPUTER INC.
 //! board: ROG STRIX X670E-E GAMING WIFI
+//! cpu: amd                       (or intel; optional)
 //! [regs]
 //! 0x0000: 00 11 22 -- ...        (16 bytes per line; `--` = unknown)
 //! [expect]
 //! Temperature CPU = 41.0         (<kind> <LibreHardwareMonitor name> = value; kind: Temperature | Voltage | Fan)
 //! ```
+//!
+//! Every expected temperature and spinning fan must be read, under any name; a voltage only when HWAX has one with
+//! that name. Names LibreHardwareMonitor makes up for unlabelled inputs ("Voltage #7") are ignored, except fans.
+//! Values that moved between the register dump and the sensor list are commented out in the dumps, with the reason.
 use super::lpc::{Chip, Kind, SimLpc};
-use super::tests::{probe_sio, read_all};
+use super::tests::{probe_board, read_all};
+use crate::providers::superio::BoardId;
 use hwax_protocol::SensorUnit as U;
 
 #[derive(Debug, PartialEq)]
@@ -29,6 +35,7 @@ struct Fixture {
     base: u16,
     vendor: String,
     board: String,
+    intel: bool,
     regs: Vec<(u16, u8)>,
     expect: Vec<Expect>,
 }
@@ -38,7 +45,7 @@ fn hex(s: &str) -> Result<u16, String> {
 }
 
 fn parse(text: &str) -> Result<Fixture, String> {
-    let mut f = Fixture { slot: 0, chip: 0, base: 0, vendor: String::new(), board: String::new(), regs: Vec::new(), expect: Vec::new() };
+    let mut f = Fixture { slot: 0, chip: 0, base: 0, vendor: String::new(), board: String::new(), intel: false, regs: Vec::new(), expect: Vec::new() };
     let mut section = "";
     for line in text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
         if line.starts_with('[') {
@@ -55,6 +62,7 @@ fn parse(text: &str) -> Result<Fixture, String> {
                     "base" => f.base = hex(v)?,
                     "board_vendor" => f.vendor = v.into(),
                     "board" => f.board = v.into(),
+                    "cpu" => f.intel = v == "intel",
                     k => return Err(format!("unknown header {k:?}")),
                 }
             }
@@ -98,6 +106,15 @@ fn close(unit: U, got: f64, want: f64) -> bool {
     (got - want).abs() <= tolerance + 1e-9
 }
 
+/// Whether HWAX must show this value even when it uses another name for it.
+fn required(e: &Expect) -> bool {
+    match e.unit {
+        U::Celsius => (1.0..120.0).contains(&e.value) && !e.name.starts_with("Temperature #"),
+        U::Rpm => e.value > 0.0,
+        _ => false,
+    }
+}
+
 /// Replays one dump; `Err` lists every expectation HWAX does not reproduce.
 fn check(text: &str) -> Result<(), String> {
     let f = parse(text)?;
@@ -110,7 +127,9 @@ fn check(text: &str) -> Result<(), String> {
     let mut chips = [None, None];
     chips[f.slot] = Some(chip);
     let [a, b] = chips;
-    let (mut sio, sim, found) = probe_sio(SimLpc::new(a, b), &f.vendor, &f.board);
+    let board = BoardId::new(&f.vendor, &f.board);
+    let board = if f.intel { board.with_intel_cpu() } else { board };
+    let (mut sio, sim, found) = probe_board(SimLpc::new(a, b), &board);
     let found = found.map_err(|e| format!("probe failed: {e}"))?;
     let readings = read_all(&mut sio, &found);
     super::assert_safe(&sim.0.borrow().log);
@@ -129,10 +148,12 @@ fn check(text: &str) -> Result<(), String> {
                 used[i] = true;
                 match readings.get(&found[i].id) {
                     Some(&v) if close(e.unit, v, e.value) => {}
+                    None if e.value == 0.0 => {}
                     v => missing.push(format!("{:?} {} = {} but HWAX reads {v:?}", e.unit, e.name, e.value)),
                 }
             }
-            None => by_value.push(e),
+            None if required(e) => by_value.push(e),
+            None => {}
         }
     }
     for e in by_value {

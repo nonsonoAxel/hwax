@@ -267,7 +267,7 @@ board: X670E GAMING PLUS WIFI (MS-7E16)
 [expect]
 Voltage +12V = 12
 Voltage +5V = 5.09
-Voltage Vcore = 1.208
+# generic (Intel) label of that LHM version, on this AMD board the input is the SoC: Voltage Vcore = 1.208
 Voltage Voltage #1 = 0.624
 Voltage DIMM = 1.94
 Voltage CPU I/O = 0.652

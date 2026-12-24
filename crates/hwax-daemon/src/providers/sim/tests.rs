@@ -20,9 +20,13 @@ const GIGABYTE: &str = "Gigabyte Technology Co., Ltd.";
 const MSI: &str = "Micro-Star International Co., Ltd.";
 
 pub(super) fn probe_sio(machine: SimLpc, vendor: &str, board: &str) -> (SuperIo, Shared<SimLpc>, Result<Found>) {
+    probe_board(machine, &BoardId::new(vendor, board))
+}
+
+pub(super) fn probe_board(machine: SimLpc, board: &BoardId) -> (SuperIo, Shared<SimLpc>, Result<Found>) {
     let sim = Shared::new(machine);
     let mut sio = SuperIo::default();
-    let found = sio.probe_with(Module::sim(sim.clone()), IsaLock::sim(), &BoardId::new(vendor, board));
+    let found = sio.probe_with(Module::sim(sim.clone()), IsaLock::sim(), board);
     (sio, sim, found)
 }
 
@@ -209,6 +213,18 @@ fn gigabyte_dual() -> SimLpc {
     SimLpc::new(Some(main), Some(second))
 }
 
+/// On the IT8688E family the AVCC3 register is stuck at 0x80: with a board divider it would show 3 to 13 V.
+#[test]
+fn ite_unwired_avcc3_is_not_a_voltage() {
+    let has_avcc3 = |id: u16, raw: u8| {
+        let chip = Chip::new(id, 0x0A40).with(&[(0x58, 0x90), (0x00, 0x10), (0x0C, 0x30), (0x29, 35), (0x2F, raw)]);
+        let found = probe_sio(SimLpc::new(Some(chip), None), GIGABYTE, "AX370-Gaming K7").2.unwrap();
+        names(&found).iter().any(|n| matches!(*n, "AVCC3" | "Voltage #10"))
+    };
+    assert!(!has_avcc3(0x8686, 0x80));
+    assert!(has_avcc3(0x8686, 0x24), "a register that moves is still read");
+}
+
 #[test]
 fn gigabyte_dual_ite() {
     let (mut sio, sim, found) = probe_sio(gigabyte_dual(), GIGABYTE, "X570 AORUS MASTER");
@@ -242,7 +258,7 @@ fn gigabyte_dual_ite() {
 #[test]
 fn nct6701d_hwm_device() {
     let chip = |active| {
-        let mut c = Chip::nuvoton(0xD806, 0x0290).with(&[(0x4F5, 45), (0x480, 90)]).with(&nct_fan(1, 800.0));
+        let mut c = Chip::nuvoton(0xD806, 0x0290).with(&[(0x4F4, 45), (0x4F5, 0), (0x480, 90)]).with(&nct_fan(1, 800.0));
         c.active = active;
         SimLpc::new(Some(c), None)
     };

@@ -20,7 +20,7 @@ board: B650 EAGLE AX
 0x0090: 00 00 00 00 FF 10 30 30 42 99 00 00 01 67 F2 32
 0x00A0: 00 14 46 84 06 01 00 7F 7F 7F 96 80 00 00 0F 98
 [expect]
-Voltage Vcore = 1.068
+# read at another moment than the registers: Voltage Vcore = 1.068
 Voltage +3.3V = 3.34419
 Voltage +12V = 12.168
 Voltage +5V = 5.01
@@ -29,7 +29,7 @@ Voltage Vcore Misc = 1.128
 Voltage Dual DDR5 5V = 4.92
 Voltage +3V Standby = 3.312
 Voltage CMOS Battery = 3.192
-Voltage AVCC3 = 3.072
+# not a measurement, the register is always 0x80 on this chip: Voltage AVCC3 = 3.072
 Temperature System = 29
 Temperature PCH = 33
 Temperature CPU = 50

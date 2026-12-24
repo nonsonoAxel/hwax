@@ -71,6 +71,21 @@ const IT: Record<string, string> = {
   "System (SYSTIN)": "Sistema (SYSTIN)",
   "CPU Fan": "Ventola CPU",
   "Pump Fan": "Ventola pompa",
+  "CPU Optional Fan": "Ventola CPU opzionale",
+  "Chassis Fan": "Ventola case",
+  "Chipset Fan": "Ventola chipset",
+  "EZ-Connect Fan": "Ventola EZ-Connect",
+  "Extra Flow Fan": "Ventola Extra Flow",
+  "AIO Pump": "Pompa AIO",
+  "Water Pump": "Pompa liquido",
+  "CMOS Battery": "Batteria CMOS",
+  "Motherboard Temperature": "Temperatura scheda madre",
+  "CPU Core Temperature": "Temperatura core CPU",
+  "CPU Socket Temperature": "Temperatura socket CPU",
+  "Chipset Temperature": "Temperatura chipset",
+  "PCH Temperature": "Temperatura PCH",
+  "VRM MOS Temperature": "Temperatura MOS VRM",
+  "Thermistor Sensor Temperature": "Temperatura termistore",
 };
 
 // Numbered names; `(\d+)` is always the whole number token, as in tr.rs.
@@ -86,7 +101,10 @@ const IT_DYNAMIC: [RegExp, (n: string) => string][] = [
   [/^DIMM #(\d+) Temperature$/, (n) => `Temperatura DIMM #${n}`],
   [/^DIMM (\d+) Temperature$/, (n) => `Temperatura DIMM ${n}`],
   [/^Temperature #(\d+)$/, (n) => `Temperatura #${n}`],
-  [/^System Fan (\d+)$/, (n) => `Ventola sistema ${n}`],
+  [/^System Fan (#?\d+)$/, (n) => `Ventola sistema ${n}`],
+  [/^Chassis Fan (#\d+)$/, (n) => `Ventola case ${n}`],
+  [/^CPU Fan (#\d+)$/, (n) => `Ventola CPU ${n}`],
+  [/^System (#\d+) Temperature$/, (n) => `Temperatura sistema ${n}`],
   [/^Fan (\d+)$/, (n) => `Ventola ${n}`],
   [/^Voltage #(\d+)$/, (n) => `Tensione #${n}`],
 ];

@@ -17,6 +17,7 @@ chip: 0xD428            chip id as read from the Super I/O
 base: 0x0290            hardware monitor base address
 board_vendor: ...       SMBIOS baseboard manufacturer
 board: ...              SMBIOS baseboard product
+cpu: intel              only on Intel boards: MSI wires the NCT6687D differently there
 [regs]
 0x0000: 00 11 22 -- ... 16 bytes per line; `--` and absent lines = not in the dump
 [expect]
@@ -33,6 +34,7 @@ Things to know before comparing:
   speed) and floating `AUXTIN` inputs can differ for that reason.
 - The port is not written in the reports. `slot` follows the usual wiring: 0x2E for the main chip, 0x4E for NCT6687D
   and for a secondary ITE chip.
+- An expectation HWAX must not reproduce is commented out, with the reason in front of it.
 - A file with an empty `[expect]` is a register dump only (the report's LHM/OHM version listed no sensors).
 
 ## Licence

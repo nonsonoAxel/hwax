@@ -109,7 +109,7 @@ board: Z370 Pro4
 0x8040: 03 00 10 FF DF 00 3F FF 2D FF FF 10 08 55 80 5C
 0x80F0: 00 00 00 00 00 00 00 00 00 00 00 0F 6E FF FF FF
 [expect]
-Voltage Vcore = 1.12
+# read at another moment than the registers: Voltage Vcore = 1.12
 Voltage Voltage #2 = 1.728
 Voltage AVCC = 3.44
 Voltage +3.3V = 3.44

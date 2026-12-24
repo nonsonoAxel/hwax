@@ -7,6 +7,7 @@ chip: 0xD592
 base: 0x0A20
 board_vendor: Micro-Star International Co., Ltd.
 board: PRO Z690-A DDR4(MS-7D25)
+cpu: intel
 [regs]
 0x0000: D5 92 1C 00 00 00 00 03 FF 00 FC 83 01 00 01 F8
 0x0010: 3F E6 2F 00 00 00 06 71 FF FF FE FF FF FF FF FF
@@ -267,7 +268,7 @@ board: PRO Z690-A DDR4(MS-7D25)
 [expect]
 Voltage +12V = 12.048
 Voltage +5V = 5.08
-Voltage Vcore = 0.708
+# read at another moment than the registers: Voltage Vcore = 0.708
 Voltage Voltage #1 = 0.782
 Voltage DIMM = 1.364
 Voltage CPU I/O = 1.338

@@ -21,7 +21,7 @@ board: X570 AORUS PRO
 0x0090: 00 00 00 00 FF 10 10 10 42 99 00 00 01 E6 F2 2F
 0x00A0: 00 14 41 7F 1C 01 00 50 7F 7F 96 80 00 00 0F 98
 [expect]
-Voltage Vcore = 1.248
+# read at another moment than the registers: Voltage Vcore = 1.248
 Voltage +3.3V = 3.3244
 Voltage +12V = 12.168
 Voltage +5V = 4.92

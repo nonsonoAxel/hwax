@@ -130,6 +130,6 @@ Temperature Temperature #5 = 46
 Fan Fan #1 = 0
 Fan Fan #2 = 2109.38
 Fan Fan #3 = 0
-Fan Fan #4 = 940.767
+# counter caught at 3 in the register dump, too low to be a speed: Fan Fan #4 = 940.767
 Fan Fan #5 = 0
 Fan Fan #6 = 0
