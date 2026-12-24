@@ -268,7 +268,7 @@ impl HardwareProvider for GpuKmt {
             } else if g.amd.as_ref().is_some_and(AdlxGpu::has_fan_rpm) || g.intel.as_ref().is_some_and(IgclGpu::has_fan_rpm) {
                 add("fan.0.rpm", "GPU Fan Speed", U::Rpm, 0.0, 4000.0);
             }
-            if g.amd.as_ref().is_some_and(AdlxGpu::has_fan_pct) {
+            if g.amd.as_ref().is_some_and(AdlxGpu::has_fan_pct) || g.intel.as_ref().is_some_and(IgclGpu::has_fan_pct) {
                 add("fan.0.percent", "GPU Fan #0", U::Percent, 0.0, 100.0);
             }
             if g.nv.as_ref().is_some_and(NvGpu::has_throttle) || g.intel.as_ref().is_some_and(IgclGpu::has_throttle) {
@@ -312,7 +312,7 @@ impl HardwareProvider for GpuKmt {
                 });
             let need_intel = g.intel.is_some()
                 && metrics.iter().any(|m| {
-                    matches!(*m, "power" | "temp.memory" | "throttle.thermal" | "throttle.power")
+                    matches!(*m, "power" | "temp.memory" | "fan.0.percent" | "throttle.thermal" | "throttle.power")
                         || (*m == "fan.0.rpm" && !g.fan_from_kmt)
                         || (*m == "temp.core" && !kmt_has_temp)
                         || (*m == "clock.core" && g.core_node.is_none())
@@ -333,7 +333,12 @@ impl HardwareProvider for GpuKmt {
                     }),
                     "fan.0.percent" => amd_metrics
                         .get_or_insert_with(|| need_amd.then(|| g.amd.as_mut().and_then(AdlxGpu::read_metrics)).flatten())
-                        .and_then(|a| a.fan_pct),
+                        .and_then(|a| a.fan_pct)
+                        .or_else(|| {
+                            intel_metrics
+                                .get_or_insert_with(|| need_intel.then(|| g.intel.as_mut().and_then(IgclGpu::read_metrics)).flatten())
+                                .and_then(|x| x.fan_pct)
+                        }),
                     "temp.hotspot" => nv_thermals
                         .get_or_insert_with(|| g.nv.as_mut().and_then(NvGpu::read_thermals))
                         .and_then(|t| t.hotspot)
