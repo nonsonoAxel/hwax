@@ -1,0 +1,37 @@
+# source: https://github.com/LibreHardwareMonitor/LibreHardwareMonitor/issues/1030
+# source: https://github.com/LibreHardwareMonitor/LibreHardwareMonitor/files/11068646/LibreHardwareMonitor.Report.txt
+# lhm: 0.9.2.0, LibreHardwareMonitor report dated by its post 2023-03-25
+# note: slot not stated in the report: 1 assumed from the usual wiring of this chip
+# note: chip 2 of 2 in the report
+slot: 1
+chip: 0x8733
+base: 0x0A60
+board_vendor: Gigabyte Technology Co., Ltd.
+board: AX370-Gaming K7
+[regs]
+0x0000: 19 10 40 00 FF FF 00 00 00 80 48 00 30 B6 FF FF
+0x0010: FF FF FF 77 C7 00 00 02 08 FF FF FF FF FF FF FF
+0x0020: 53 3D 60 9A A4 8A FF 9A 7E 29 C9 28 80 AF 7B 7B
+0x0030: FF 00 FF 00 FF 00 FF 00 FF 00 FF 00 FF 00 FF 00
+0x0040: 7F 7F 7F 7F 7F 7F 5F 40 AD 6A D4 00 FF FF FF FF
+0x0050: FF 38 7F 7F 7F 40 00 00 90 00 0C 12 65 00 00 00
+0x0060: 00 14 41 5C 1C 03 00 FF 00 14 41 FF 1C 03 00 FF
+0x0070: 00 14 41 33 1C 03 00 FF FF FF FF 80 FF FF FF FF
+0x0080: FF FF FF FF FF FF FF FF 00 00 00 00 00 30 00 01
+0x0090: FF 00 00 00 FF 00 00 00 10 97 00 00 40 32 C1 81
+0x00A0: BD AB C0 EE CE BC 68 D6 48 C1 63 2C 3F 3F 00 00
+[expect]
+Voltage Voltage #1 = 0.9047
+Voltage Voltage #2 = 0.6649
+Voltage Voltage #3 = 1.0464
+Voltage Voltage #4 = 1.6786
+Voltage Voltage #5 = 1.7876
+Voltage Voltage #6 = 1.5042
+Voltage Voltage #7 = 2.7795
+Voltage 3VSB = 3.3572
+Voltage VBat = 2.7468
+Temperature Temperature #1 = 41
+Temperature Temperature #3 = 40
+Fan Fan #1 = 308.36
+Fan Fan #2 = 0
+Fan Fan #3 = 0

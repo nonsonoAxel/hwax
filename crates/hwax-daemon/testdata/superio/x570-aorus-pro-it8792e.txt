@@ -1,0 +1,37 @@
+# source: https://github.com/LibreHardwareMonitor/LibreHardwareMonitor/pull/2014#issuecomment-3512785648
+# source: https://github.com/user-attachments/files/23458606/LibreHardwareMonitor.Report.txt
+# lhm: 0.9.5.0, LibreHardwareMonitor report dated by its post 2025-11-10
+# note: slot not stated in the report: 1 assumed from the usual wiring of this chip
+# note: chip 2 of 2 in the report
+slot: 1
+chip: 0x8733
+base: 0x0A60
+board_vendor: Gigabyte Technology Co., Ltd.
+board: X570 AORUS PRO
+[regs]
+0x0000: 19 10 40 00 FF FF 00 00 00 80 48 00 30 EC 79 73
+0x0010: FF FF FF 77 C7 00 00 02 00 01 03 FF FF FF FF FF
+0x0020: A5 3E 5B B7 A4 6C FF 99 9A 1C C9 1E 80 21 3F 3F
+0x0030: FF 00 FF 00 FF 00 FF 00 FF 00 FF 00 FF 00 FF 00
+0x0040: 7F 7F 7F 7F 7F 7F 5F 40 AD 6A D4 00 FF FF FF FF
+0x0050: FF 38 7F 7F 7F 40 00 00 90 00 07 12 65 00 00 00
+0x0060: 00 14 41 A8 1C 03 00 FF 00 14 41 A8 1C 03 00 FF
+0x0070: 00 14 41 69 1C 03 00 FF FF FF FF 80 FF FF FF FF
+0x0080: FF FF FF FF FF FF FF FF 00 00 00 00 00 2D 00 AE
+0x0090: FF 00 00 00 FF 00 00 00 01 97 00 00 40 3C C1 08
+0x00A0: 6E EA 1F 7D 4C 4F FF 79 DF 99 DF E8 3F 3F 00 00
+[expect]
+Voltage VIN0 = 1.815
+Voltage DDRVTT AB = 0.682
+Voltage Chipset Core = 1.001
+Voltage Voltage #4 = 2.013
+Voltage CPU VDD18 = 1.815
+Voltage PM_CLDO12 = 1.199
+Voltage Voltage #7 = 2.805
+Voltage +3V Standby = 3.366
+Voltage CMOS Battery = 3.388
+Temperature PCIe x8 = 28
+Temperature System #2 = 30
+Fan System Fan #5 / Pump = 2848.1
+Fan System Fan #6 / Pump = 1790.45
+Fan System Fan #4 = 752.508

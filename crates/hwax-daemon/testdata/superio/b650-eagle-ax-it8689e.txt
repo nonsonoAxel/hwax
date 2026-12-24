@@ -1,0 +1,43 @@
+# source: https://github.com/Rem0o/FanControl.Releases/issues/4064
+# source: https://github.com/user-attachments/files/28873820/LHM.report.txt
+# lhm: 0.9.6.0, LibreHardwareMonitor report dated by its post 2026-06-12
+# note: slot not stated in the report: 0 assumed from the usual wiring of this chip
+slot: 0
+chip: 0x8689
+base: 0x0A40
+board_vendor: Gigabyte Technology Co., Ltd.
+board: B650 EAGLE AX
+[regs]
+0x0000: 19 10 00 80 DF FF 00 20 FF 98 48 C0 30 CC DC EC
+0x0010: FF FF FF 77 C0 7F 7F 7F 02 01 01 FF FF FF FF FF
+0x0020: 5D A8 A9 A7 66 5E A4 8A 85 1D 21 32 1F 27 2B 80
+0x0030: FF 00 FF 00 FF 00 FF 00 FF 00 FF 00 FF 00 FF 00
+0x0040: 7F 7F 7F 7F 7F 7F 5F 40 AD 6A D4 00 00 00 00 00
+0x0050: FF 18 7F 7F 7F 40 00 00 90 00 26 12 65 00 00 00
+0x0060: 00 14 46 84 06 01 00 C0 00 14 3C 84 05 01 00 FF
+0x0070: 00 14 3C 84 05 01 00 3E 00 14 3C 84 05 01 00 7F
+0x0080: 9F 02 EC 02 FF FF FF FF 00 00 00 00 00 AB 00 06
+0x0090: 00 00 00 00 FF 10 30 30 42 99 00 00 01 67 F2 32
+0x00A0: 00 14 46 84 06 01 00 7F 7F 7F 96 80 00 00 0F 98
+[expect]
+Voltage Vcore = 1.068
+Voltage +3.3V = 3.34419
+Voltage +12V = 12.168
+Voltage +5V = 5.01
+Voltage Vcore SoC = 1.224
+Voltage Vcore Misc = 1.128
+Voltage Dual DDR5 5V = 4.92
+Voltage +3V Standby = 3.312
+Voltage CMOS Battery = 3.192
+Voltage AVCC3 = 3.072
+Temperature System = 29
+Temperature PCH = 33
+Temperature CPU = 50
+Temperature PCIe x16 = 31
+Temperature VRM MOS = 39
+Temperature VSoC MOS = 43
+Fan CPU Fan = 952.045
+Fan System Fan #1 = 1427.06
+Fan System Fan #2 = 1377.55
+Fan System Fan #3 = 1008.97
+Fan CPU Optional Fan = 907.258
