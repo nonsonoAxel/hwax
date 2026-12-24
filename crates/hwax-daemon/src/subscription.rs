@@ -85,9 +85,15 @@ impl SubscriptionManager {
     pub fn take_due(&mut self, now: Instant) -> (Vec<(ClientId, Vec<SensorId>)>, HashSet<SensorId>) {
         let mut due = Vec::new();
         let mut union = HashSet::new();
-        for (&id, c) in self.clients.iter_mut().filter(|(_, c)| c.next_due <= now) {
+        if self.next_deadline().is_none_or(|d| d > now) {
+            return (due, union);
+        }
+        // Clients almost due join this poll and stay in phase with it: rate sensors (network, CPU/GPU load, power) are
+        // deltas since the previous poll, so a second poll a few ms later would hand out noise on every tick.
+        let horizon = now + Duration::from_millis(COALESCE_MS);
+        for (&id, c) in self.clients.iter_mut().filter(|(_, c)| c.next_due <= horizon) {
             let iv = Duration::from_millis(c.interval_ms);
-            c.next_due += iv;
+            c.next_due = if c.next_due > now { now + iv } else { c.next_due + iv };
             if c.next_due <= now {
                 c.next_due = now + iv;
             }
@@ -98,6 +104,7 @@ impl SubscriptionManager {
     }
 }
 
+const COALESCE_MS: u64 = hwax_protocol::MIN_INTERVAL_MS / 2;
 const OUT_QUEUE: usize = 16;
 pub const REFRESH_COOLDOWN: Duration = Duration::from_secs(3);
 
@@ -213,6 +220,26 @@ impl Hub {
     pub(crate) fn fill_queues(&self) -> bool {
         let m = self.status_message();
         self.lock().sinks.values().filter(|c| c.tx.try_send(m.clone()).is_ok()).count() > 0
+    }
+
+    /// The poller's scheduling step at `now`, then a consistency check of the subscription bookkeeping.
+    #[cfg(test)]
+    pub(crate) fn step_and_check(&self, now: Instant) {
+        let mut st = self.lock();
+        let (due, union) = st.subs.take_due(now);
+        assert!(due.iter().all(|(_, s)| s.iter().all(|id| union.contains(id))));
+        let mut counted = HashMap::new();
+        for (id, c) in &st.subs.clients {
+            assert!(st.sinks.contains_key(id), "subscription of a client that left");
+            assert!((hwax_protocol::MIN_INTERVAL_MS..=hwax_protocol::MAX_INTERVAL_MS).contains(&c.interval_ms));
+            assert!(!c.sensors.is_empty());
+            for s in &c.sensors {
+                assert!(self.catalog().known.contains(s), "unknown sensor kept: {s}");
+                *counted.entry(s.clone()).or_insert(0usize) += 1;
+            }
+        }
+        assert_eq!(counted, st.subs.refcount);
+        assert!(st.subs.next_deadline().is_none_or(|d| d > now), "still due after take_due");
     }
 
     pub fn shutdown(&self) {
@@ -498,6 +525,25 @@ mod tests {
         assert!(hub.request_refresh());
         assert!(hub.refresh_requested());
         assert!(!hub.request_refresh());
+    }
+
+    #[test]
+    fn out_of_phase_clients_are_polled_together() {
+        // Rate sensors are deltas since the previous poll: a second poll a few ms later reads noise.
+        let mut m = SubscriptionManager::default();
+        let t0 = Instant::now();
+        let ms = Duration::from_millis;
+        m.subscribe(1, set(&["net"]), 1000, t0);
+        m.take_due(t0);
+        m.subscribe(2, set(&["net"]), 1000, t0 + ms(5));
+        m.take_due(t0 + ms(5));
+        let mut last = t0 + ms(5);
+        for _ in 0..5 {
+            let now = m.next_deadline().unwrap();
+            assert!(now.duration_since(last) >= ms(hwax_protocol::MIN_INTERVAL_MS / 2), "polled {:?} apart", now - last);
+            assert_eq!(m.take_due(now).0.len(), 2);
+            last = now;
+        }
     }
 
     #[test]

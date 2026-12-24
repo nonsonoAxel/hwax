@@ -15,7 +15,7 @@ import { HwaxClient } from "../lib/client.ts";
 import { deviceLabel, LabelStore, sensorLabel } from "../lib/labels.ts";
 import { CATEGORY_COLOR, clampInterval, compareSensors, DEFAULT_ACCENT, stepId, type Sensor } from "../lib/protocol.ts";
 import { renderKey, renderStrip, type Mode, type State } from "../lib/render.ts";
-import { Subscriptions } from "../lib/subscription.ts";
+import { forgetUnlisted, Subscriptions } from "../lib/subscription.ts";
 
 type Settings = { sensorId?: string; label?: string; mode?: Mode; accent?: string; intervalMs?: number; warnAbove?: number; critAbove?: number };
 type Entry = {
@@ -131,6 +131,7 @@ client.onState = (c) => {
 };
 client.onSensors = (list) => {
   byId = new Map(list.map((s) => [s.id, s]));
+  forgetUnlisted(byId, values, history);
   void labels.refresh().then(() => {
     drawAll();
     pushToPI();
