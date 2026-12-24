@@ -51,7 +51,16 @@ impl IsaLock {
         }
         (!h.is_null()).then_some(IsaLock(h))
     }
+    /// No OS mutex: always free.
+    #[cfg(test)]
+    pub(super) fn sim() -> Self {
+        IsaLock(std::ptr::null_mut())
+    }
     pub(super) fn hold(&self) -> Option<IsaGuard<'_>> {
+        #[cfg(test)]
+        if self.0.is_null() {
+            return Some(IsaGuard(self));
+        }
         matches!(unsafe { WaitForSingleObject(self.0, 100) }, WAIT_OBJECT_0 | WAIT_ABANDONED).then_some(IsaGuard(self))
     }
 }
@@ -377,6 +386,11 @@ pub(super) struct BoardId {
 }
 
 impl BoardId {
+    #[cfg(test)]
+    pub(super) fn new(manufacturer: &str, product: &str) -> Self {
+        BoardId { vendor: boards::vendor(manufacturer), product: product.into() }
+    }
+
     fn read() -> Self {
         const KEY: &str = r"HARDWARE\DESCRIPTION\System\BIOS";
         let manufacturer = super::reg_sz(KEY, "BaseBoardManufacturer").unwrap_or_default();
@@ -948,30 +962,19 @@ fn scan(lpc: &Lpc, chips: &[Chip], board: &BoardId) -> (Vec<SensorDescriptor>, V
     (out, regs)
 }
 
-impl HardwareProvider for SuperIo {
-    fn name(&self) -> &'static str {
-        NAME
-    }
-
-    fn probe(&mut self) -> Result<Vec<SensorDescriptor>> {
-        report::reset(Section::SuperIo);
-        let lock = IsaLock::new(ISA_MUTEX).ok_or_else(|| anyhow::anyhow!("ISA bus mutex unavailable"))?;
-        let module = Lib::load()
-            .and_then(|l| l.open_module(LPC_MODULE))
-            .inspect_err(|e| report::module(Section::SuperIo, "LpcIO", Some(e)))?;
-        report::module(Section::SuperIo, "LpcIO", None);
+impl SuperIo {
+    pub(super) fn probe_with(&mut self, module: Module, lock: IsaLock, board: &BoardId) -> Result<Vec<SensorDescriptor>> {
         let lpc = Lpc::new(module);
-        let board = BoardId::read();
         let (chips, out, regs) = {
             let _g = lock.hold().ok_or_else(|| anyhow::anyhow!("ISA bus busy"))?;
-            let chips = lpc.detect(&board);
-            let (out, regs) = scan(&lpc, &chips, &board);
+            let chips = lpc.detect(board);
+            let (out, regs) = scan(&lpc, &chips, board);
             (chips, out, regs)
         };
         for (ci, c) in chips.iter().enumerate() {
             let labels = match c.fam {
                 Fam::Nct6687 => "built-in NCT6687D (MSI) labels",
-                _ if board_labels(c, ci, &board).is_some() => "board-specific labels",
+                _ if board_labels(c, ci, board).is_some() => "board-specific labels",
                 _ => "generic names",
             };
             let n = regs.iter().filter(|r| r.ci == ci).count();
@@ -988,6 +991,22 @@ impl HardwareProvider for SuperIo {
             bail!("Super I/O found but no sensor responded");
         }
         Ok(out)
+    }
+}
+
+impl HardwareProvider for SuperIo {
+    fn name(&self) -> &'static str {
+        NAME
+    }
+
+    fn probe(&mut self) -> Result<Vec<SensorDescriptor>> {
+        report::reset(Section::SuperIo);
+        let lock = IsaLock::new(ISA_MUTEX).ok_or_else(|| anyhow::anyhow!("ISA bus mutex unavailable"))?;
+        let module = Lib::load()
+            .and_then(|l| l.open_module(LPC_MODULE))
+            .inspect_err(|e| report::module(Section::SuperIo, "LpcIO", Some(e)))?;
+        report::module(Section::SuperIo, "LpcIO", None);
+        self.probe_with(module, lock, &BoardId::read())
     }
 
     fn poll(&mut self, requested: &[SensorId]) -> Readings {
