@@ -115,6 +115,30 @@ fn write_atomic(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
     std::fs::rename(&tmp, path)
 }
 
+/// What one of the UI's JSON files held (`None` = missing or unreadable), whether it was there, and where to save it.
+/// A file that cannot be read or parsed is set aside as `<name>.json.bad`, so the next save does not erase it.
+fn load_or_set_aside<T>(path: Option<PathBuf>, parse: impl FnOnce(&[u8]) -> Option<T>) -> (Option<T>, bool, Option<PathBuf>) {
+    let Some(p) = &path else { return (None, false, None) };
+    let value = match std::fs::read(p) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (None, false, path),
+        read => read.ok().and_then(|b| parse(&b)),
+    };
+    if value.is_some() {
+        return (value, true, path);
+    }
+    match std::fs::rename(p, p.with_extension("json.bad")) {
+        Ok(()) => {
+            crate::diag::write("WARN", &format!("unreadable {} kept as .bad", p.file_name().unwrap_or_default().to_string_lossy()));
+            (None, true, path)
+        }
+        // Still in place: never write over it.
+        Err(e) => {
+            crate::diag::write("WARN", &format!("unreadable settings file, not saving over it: {e}"));
+            (None, true, None)
+        }
+    }
+}
+
 /// User renames, keyed `device:<group key>` / `sensor:<id>`, stored in `%APPDATA%\HWAX\labels.json`.
 #[derive(Default)]
 pub struct Labels {
@@ -124,13 +148,12 @@ pub struct Labels {
 
 impl Labels {
     pub fn load() -> Self {
-        let path = user_file("labels.json");
-        let map = path
-            .as_ref()
-            .and_then(|p| std::fs::read(p).ok())
-            .and_then(|b| serde_json::from_slice::<BTreeMap<String, String>>(&b).ok())
-            .unwrap_or_default();
-        Labels { map, path }
+        Labels::load_from(user_file("labels.json"))
+    }
+
+    fn load_from(path: Option<PathBuf>) -> Self {
+        let (map, _, path) = load_or_set_aside(path, |b| serde_json::from_slice(b).ok());
+        Labels { map: map.unwrap_or_default(), path }
     }
 
     pub fn get(&self, key: &str) -> Option<&str> {
@@ -255,12 +278,14 @@ impl Default for Prefs {
 
 impl Prefs {
     pub fn load() -> Self {
-        let path = user_file("ui.json");
-        let (prefs, loaded_from_disk) = match path.as_ref().and_then(|p| std::fs::read(p).ok()) {
-            Some(b) => (parse(&b), true),
-            None => (Prefs::default(), false),
-        };
-        Prefs { path, loaded_from_disk, ..prefs }
+        Prefs::load_from(user_file("ui.json"))
+    }
+
+    fn load_from(path: Option<PathBuf>) -> Self {
+        let (prefs, loaded_from_disk, path) = load_or_set_aside(path, |b| {
+            serde_json::from_slice::<serde_json::Map<String, serde_json::Value>>(b).ok().map(|_| parse(b))
+        });
+        Prefs { path, loaded_from_disk, ..prefs.unwrap_or_default() }
     }
 
     #[cfg(test)]
@@ -1882,5 +1907,34 @@ mod tests {
         assert!(!should_show_changelog(true, Some(""), "0.5.1"));
         assert!(should_show_changelog(true, Some("nightly"), "0.5.1"));
         assert!(!should_show_changelog(true, Some("nightly"), "nightly"));
+    }
+}
+
+#[cfg(test)]
+mod set_aside_tests {
+    use super::*;
+
+    #[test]
+    fn unreadable_settings_files_survive_the_next_save() {
+        let dir = std::env::temp_dir().join(format!("hwax-test-bad-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (ui, names) = (dir.join("ui.json"), dir.join("labels.json"));
+
+        let missing = Prefs::load_from(Some(ui.clone()));
+        assert!(!missing.loaded_from_disk && !dir.join("ui.json.bad").exists());
+
+        for broken in ["{\"theme\":", "[]"] {
+            std::fs::write(&ui, broken).unwrap();
+            let p = Prefs::load_from(Some(ui.clone()));
+            p.save().unwrap();
+            assert_eq!(std::fs::read_to_string(dir.join("ui.json.bad")).unwrap(), broken);
+        }
+
+        std::fs::write(&names, "{oops").unwrap();
+        Labels::load_from(Some(names.clone())).set("sensor:a", "A").unwrap();
+        assert_eq!(std::fs::read_to_string(dir.join("labels.json.bad")).unwrap(), "{oops");
+        assert_eq!(Labels::load_from(Some(names)).get("sensor:a"), Some("A"));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
