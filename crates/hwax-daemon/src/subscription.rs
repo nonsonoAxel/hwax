@@ -114,6 +114,7 @@ struct Client {
     /// UI that understands `diagnostics` (see `DIAGNOSTICS_QUERY`).
     diagnostics: bool,
     kicked: Arc<Notify>,
+    catalog_changed: Arc<Notify>,
 }
 
 /// What a connection gets from `Hub::register`.
@@ -123,6 +124,9 @@ pub struct Registration {
     pub rx: mpsc::Receiver<ServerMessage>,
     /// External access was switched off: close the connection. Apart from `rx`, which may be full if the client is stalled.
     pub kicked: Arc<Notify>,
+    /// The sensor set changed: send `catalog_update`. Not queued in `rx`, where a full queue would lose it for good;
+    /// changes a slow client has not picked up yet merge into one.
+    pub catalog_changed: Arc<Notify>,
 }
 
 struct Catalog {
@@ -185,9 +189,10 @@ impl Hub {
     pub fn register(&self, ui: bool, diagnostics: bool) -> Registration {
         let (tx, rx) = mpsc::channel(OUT_QUEUE);
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let kicked = Arc::new(Notify::new());
-        self.lock().sinks.insert(id, Client { tx: tx.clone(), ui, diagnostics, kicked: kicked.clone() });
-        Registration { id, tx, rx, kicked }
+        let (kicked, catalog_changed) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        let client = Client { tx: tx.clone(), ui, diagnostics, kicked: kicked.clone(), catalog_changed: catalog_changed.clone() };
+        self.lock().sinks.insert(id, client);
+        Registration { id, tx, rx, kicked, catalog_changed }
     }
 
     pub fn unregister(&self, id: ClientId) {
@@ -298,18 +303,22 @@ impl Hub {
         ServerMessage::Diagnostics { lines: self.catalog().diagnostics.clone() }
     }
 
-    /// New sensor set after a provider change: replace and push status + list to every client, the report to the UI.
-    fn set_catalog(&self, descriptors: Vec<SensorDescriptor>, kernel_status: KernelStatus, diagnostics: Vec<String>) {
+    /// What a client is sent after a sensor set change: the latest status and list, the report to the UI.
+    pub fn catalog_update(&self, id: ClientId) -> Vec<ServerMessage> {
+        let report = self.lock().sinks.get(&id).is_some_and(|c| c.diagnostics);
+        let mut out = vec![self.status_message(), self.sensors_list()];
+        if report {
+            out.push(self.diagnostics_message());
+        }
+        out
+    }
+
+    /// New sensor set after a provider change: replace it and tell every client.
+    pub(crate) fn set_catalog(&self, descriptors: Vec<SensorDescriptor>, kernel_status: KernelStatus, diagnostics: Vec<String>) {
         let known = descriptors.iter().map(|d| d.id.clone()).collect();
         *self.catalog.write().unwrap_or_else(|e| e.into_inner()) = Catalog { descriptors, known, kernel_status, diagnostics };
-        let (status, list, report) = (self.status_message(), self.sensors_list(), self.diagnostics_message());
-        let st = self.lock();
-        for c in st.sinks.values() {
-            let _ = c.tx.try_send(status.clone());
-            let _ = c.tx.try_send(list.clone());
-            if c.diagnostics {
-                let _ = c.tx.try_send(report.clone());
-            }
+        for c in self.lock().sinks.values() {
+            c.catalog_changed.notify_one();
         }
     }
 
@@ -508,15 +517,14 @@ mod tests {
     #[test]
     fn report_reaches_only_clients_that_understand_it() {
         let hub = Hub::new(Vec::new(), KernelStatus::Active { driver: "pawnio".into() }, DaemonSettings::default());
-        let mut plugin = hub.register(false, false).rx;
-        let mut old_ui = hub.register(true, false).rx;
-        let mut ui = hub.register(true, true).rx;
+        let plugin = hub.register(false, false).id;
+        let old_ui = hub.register(true, false).id;
+        let ui = hub.register(true, true).id;
         hub.set_catalog(Vec::new(), KernelStatus::Active { driver: "pawnio".into() }, vec!["CPU: x".into()]);
-        let drain = |rx: &mut mpsc::Receiver<ServerMessage>| std::iter::from_fn(|| rx.try_recv().ok()).collect::<Vec<_>>();
         let report = ServerMessage::Diagnostics { lines: vec!["CPU: x".into()] };
-        assert_eq!(drain(&mut plugin).len(), 2);
-        assert!(!drain(&mut old_ui).contains(&report));
-        assert_eq!(drain(&mut ui).last(), Some(&report));
+        assert_eq!(hub.catalog_update(plugin).len(), 2);
+        assert!(!hub.catalog_update(old_ui).contains(&report));
+        assert_eq!(hub.catalog_update(ui).last(), Some(&report));
     }
 
     #[test]
