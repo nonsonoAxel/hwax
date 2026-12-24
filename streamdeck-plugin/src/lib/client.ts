@@ -100,6 +100,8 @@ export class HwaxClient {
       else if (m.op === "sensors.list.result" && Array.isArray(m.sensors)) {
         this.sensors = m.sensors;
         this.onSensors?.(m.sensors);
+        // A hardware refresh drops vanished sensors from subscriptions: ask again, they may be back.
+        this.sendSub();
       }
     };
     ws.onerror = () => {};
