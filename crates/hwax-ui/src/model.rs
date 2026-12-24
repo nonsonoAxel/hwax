@@ -1190,14 +1190,15 @@ impl AutoRecord {
     }
 }
 
-/// Trailing debounce for bursts of system events (device hot-plug, resume): each `bump` pushes the deadline
-/// to `now + delay`, never past `first + max`, so a steady stream still fires.
+/// Notices a service that is connected but has stopped sending readings.
 #[derive(Default)]
 pub struct TickWatch {
     since: Option<Instant>,
     stale: bool,
 }
 
+/// Trailing debounce for bursts of system events (device hot-plug, resume): each `bump` pushes the deadline
+/// to `now + delay`, never past `first + max`, so a steady stream still fires.
 #[derive(Default)]
 pub struct Debounce {
     first: Option<Instant>,
