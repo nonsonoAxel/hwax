@@ -109,7 +109,7 @@ struct Inner {
 pub struct Tray {
     hwnd: HWND,
     inner: Box<Inner>,
-    shown: Option<(u32, Level)>,
+    shown: Option<(u32, Level, String)>,
 }
 
 fn data(hwnd: HWND) -> NOTIFYICONDATAW {
@@ -264,11 +264,10 @@ impl Tray {
         }
     }
 
-    /// `NIM_MODIFY` only when the integer or level changed; the previous generated icon is destroyed after the swap.
+    /// `NIM_MODIFY` only when the integer, level or tooltip changed; the previous generated icon is destroyed after the swap.
     pub fn update(&mut self, st: TrayState) {
-        let want = st.icon.as_ref().map(|(v, l, _)| (*v, *l));
-        if want != self.shown {
-            self.shown = want;
+        if st.icon != self.shown {
+            self.shown.clone_from(&st.icon);
             let (icon, tip) = match st.icon {
                 Some((v, l, tip)) => (render(v, l), tip),
                 None => (null_mut(), "HWAX".into()),
@@ -427,6 +426,26 @@ mod tests {
             assert_eq!(cmd_for(id, &m), None, "{id}");
         }
         assert_eq!(menu_text("A&B"), wide("A&&B"));
+    }
+
+    #[test]
+    fn tooltip_follows_the_sensor_even_when_the_number_does_not_change() {
+        use winit::platform::windows::EventLoopBuilderExtWindows;
+        let el = winit::event_loop::EventLoop::<Ev>::with_user_event().with_any_thread(true).build().unwrap();
+        // No window: every Shell_NotifyIconW fails, so nothing appears in the notification area.
+        let inner = Inner {
+            proxy: el.create_proxy(),
+            logo: null_mut(),
+            icon: Cell::new(null_mut()),
+            tip: RefCell::new("HWAX".into()),
+            taskbar_created: 0,
+            show_existing: 0,
+        };
+        let mut tray = Tray { hwnd: null_mut(), inner: Box::new(inner), shown: None };
+        for tip in ["CPU 45", "GPU 45"] {
+            tray.update(TrayState { icon: Some((45, Level::Normal, tip.into())), balloons: Vec::new() });
+            assert_eq!(*tray.inner.tip.borrow(), tip);
+        }
     }
 
     #[test]
