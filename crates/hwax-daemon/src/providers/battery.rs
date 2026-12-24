@@ -19,6 +19,8 @@ use windows_sys::Win32::System::Power::{
     SYSTEM_POWER_STATUS,
 };
 
+/// `BATTERY_INFORMATION.Capabilities`: capacity and rate are in unspecified units, not mWh / mW.
+const BATTERY_CAPACITY_RELATIVE: u32 = 0x4000_0000;
 const BATTERY_FLAG_NO_BATTERY: u8 = 128;
 const BATTERY_FLAG_UNKNOWN: u8 = 255;
 const STATUS_MIN_INTERVAL: Duration = Duration::from_secs(5);
@@ -52,6 +54,7 @@ struct BatteryDetail {
     tag: u32,
     device_name: Option<String>,
     health_pct: Option<f64>,
+    relative: bool,
     status_cache: Option<(Instant, Option<BatteryStatusVals>)>,
 }
 
@@ -89,8 +92,9 @@ fn decode_voltage_v(voltage_mv: u32) -> Option<f64> {
     Some(f64::from(voltage_mv) / 1000.0)
 }
 
-fn decode_status(status: &BATTERY_STATUS) -> BatteryStatusVals {
-    BatteryStatusVals { power_w: decode_power_w(status.Rate), voltage_v: decode_voltage_v(status.Voltage) }
+fn decode_status(status: &BATTERY_STATUS, relative: bool) -> BatteryStatusVals {
+    let power_w = decode_power_w(status.Rate).filter(|_| !relative);
+    BatteryStatusVals { power_w, voltage_v: decode_voltage_v(status.Voltage) }
 }
 
 fn query_tag(handle: HANDLE) -> Option<u32> {
@@ -137,7 +141,7 @@ fn query_device_name(handle: HANDLE, tag: u32) -> Option<String> {
     Some(from_wide(&buf[..units])).filter(|s| !s.is_empty())
 }
 
-fn query_health(handle: HANDLE, tag: u32) -> Option<f64> {
+fn query_information(handle: HANDLE, tag: u32) -> Option<BATTERY_INFORMATION> {
     let bqi = BATTERY_QUERY_INFORMATION { BatteryTag: tag, InformationLevel: BatteryInformation, AtRate: 0 };
     let mut info = BATTERY_INFORMATION::default();
     let mut ret = 0u32;
@@ -157,10 +161,10 @@ fn query_health(handle: HANDLE, tag: u32) -> Option<f64> {
     if ok == 0 || (ret as usize) < size_of::<BATTERY_INFORMATION>() {
         return None;
     }
-    decode_health_pct(info.DesignedCapacity, info.FullChargedCapacity)
+    Some(info)
 }
 
-fn query_status(handle: HANDLE, tag: u32) -> Option<BatteryStatusVals> {
+fn query_status(handle: HANDLE, tag: u32, relative: bool) -> Option<BatteryStatusVals> {
     let wait = BATTERY_WAIT_STATUS { BatteryTag: tag, Timeout: 0, PowerState: 0, LowCapacity: 0, HighCapacity: 0 };
     let mut status = BATTERY_STATUS { PowerState: 0, Capacity: 0, Voltage: u32::MAX, Rate: i32::MIN };
     let mut ret = 0u32;
@@ -180,7 +184,7 @@ fn query_status(handle: HANDLE, tag: u32) -> Option<BatteryStatusVals> {
     if ok == 0 || (ret as usize) < size_of::<BATTERY_STATUS>() {
         return None;
     }
-    Some(decode_status(&status))
+    Some(decode_status(&status, relative))
 }
 
 fn open_first_battery() -> Option<BatteryDetail> {
@@ -258,16 +262,33 @@ fn open_first_battery() -> Option<BatteryDetail> {
             continue;
         };
         let device_name = query_device_name(handle.0, tag);
-        let health_pct = query_health(handle.0, tag);
-        let status = query_status(handle.0, tag);
+        let info = query_information(handle.0, tag);
+        let health_pct = info.and_then(|i| decode_health_pct(i.DesignedCapacity, i.FullChargedCapacity));
+        let relative = info.is_some_and(|i| i.Capabilities & BATTERY_CAPACITY_RELATIVE != 0);
+        let status = query_status(handle.0, tag, relative);
         return Some(BatteryDetail {
             handle,
             tag,
             device_name,
             health_pct,
+            relative,
             status_cache: Some((Instant::now(), status)),
         });
     }
+}
+
+/// Sensors read from `GetSystemPowerStatus`. `BatteryLifeTime` is -1 on AC power, so the remaining runtime is
+/// always offered and only has a value while discharging.
+fn base_descriptors(sps: &SYSTEM_POWER_STATUS, dev: &str) -> Vec<SensorDescriptor> {
+    let mut out = Vec::new();
+    if sps.BatteryLifePercent <= 100 {
+        out.push(desc("battery.0.charge".into(), dev, "Battery Charge", Cat, U::Percent, 0.0, 100.0));
+    }
+    if sps.ACLineStatus == 0 || sps.ACLineStatus == 1 {
+        out.push(desc("battery.0.ac".into(), dev, "AC Power", Cat, U::Count, 0.0, 1.0));
+    }
+    out.push(desc("battery.0.remaining_h".into(), dev, "Battery Remaining", Cat, U::Hour, 0.0, 24.0));
+    out
 }
 
 impl HardwareProvider for Battery {
@@ -291,16 +312,7 @@ impl HardwareProvider for Battery {
             .unwrap_or("System Battery")
             .to_string();
 
-        let mut out = Vec::new();
-        if sps.BatteryLifePercent <= 100 {
-            out.push(desc("battery.0.charge".into(), &dev, "Battery Charge", Cat, U::Percent, 0.0, 100.0));
-        }
-        if sps.ACLineStatus == 0 || sps.ACLineStatus == 1 {
-            out.push(desc("battery.0.ac".into(), &dev, "AC Power", Cat, U::Count, 0.0, 1.0));
-        }
-        if sps.BatteryLifeTime != u32::MAX {
-            out.push(desc("battery.0.remaining_h".into(), &dev, "Battery Remaining", Cat, U::Hour, 0.0, 24.0));
-        }
+        let mut out = base_descriptors(&sps, &dev);
         if let Some(d) = &self.detail {
             if d.health_pct.is_some() {
                 out.push(desc("battery.0.health".into(), &dev, "Battery Health", Cat, U::Percent, 0.0, 100.0));
@@ -354,7 +366,7 @@ impl HardwareProvider for Battery {
                 let st = match d.status_cache {
                     Some((t, st)) if now.duration_since(t) < STATUS_MIN_INTERVAL => st,
                     _ => {
-                        let st = query_status(d.handle.0, d.tag);
+                        let st = query_status(d.handle.0, d.tag, d.relative);
                         d.status_cache = Some((now, st));
                         st
                     }
@@ -392,6 +404,20 @@ mod tests {
         assert!((decode_health_pct(50_000, 42_500).unwrap() - 85.0).abs() < 1e-9);
         assert_eq!(decode_health_pct(50_000, 55_000), Some(100.0));
         assert_eq!(decode_health_pct(50_000, 0), Some(0.0));
+    }
+
+    #[test]
+    fn remaining_runtime_is_offered_when_started_on_ac() {
+        let sps = SYSTEM_POWER_STATUS { ACLineStatus: 1, BatteryLifePercent: 80, BatteryLifeTime: u32::MAX, ..Default::default() };
+        assert!(base_descriptors(&sps, "Battery").iter().any(|d| d.id == "battery.0.remaining_h"));
+    }
+
+    #[test]
+    fn relative_battery_has_no_power_in_watts() {
+        let status = BATTERY_STATUS { PowerState: 0, Capacity: 100, Voltage: 12_000, Rate: -200 };
+        assert_eq!(decode_status(&status, false).power_w, Some(0.2));
+        assert_eq!(decode_status(&status, true).power_w, None);
+        assert_eq!(decode_status(&status, true).voltage_v, Some(12.0));
     }
 
     #[test]
