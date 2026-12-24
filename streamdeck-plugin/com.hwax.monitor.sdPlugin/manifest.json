@@ -28,6 +28,22 @@
 					"ShowTitle": false
 				}
 			]
+		},
+		{
+			"Name": "Sensor Group",
+			"UUID": "com.hwax.monitor.group",
+			"Icon": "imgs/actions/group/icon",
+			"Tooltip": "Show up to four hardware sensors on one key.",
+			"PropertyInspectorPath": "ui/group.html",
+			"Controllers": [
+				"Keypad"
+			],
+			"States": [
+				{
+					"Image": "imgs/actions/group/key",
+					"ShowTitle": false
+				}
+			]
 		}
 	],
 	"Category": "HWAX",

@@ -3,18 +3,7 @@
 <head>
 <meta charset="utf-8">
 <title>Sensor Display</title>
-<style>
-html,body{margin:0;background:#2d2d2d;color:#d8d8d8;font:11px/1.2 "Segoe UI",Arial,sans-serif}
-.r{display:flex;align-items:center;min-height:30px;padding:0 8px}
-.r>label{flex:0 0 76px;color:#969696}
-.r>.c{flex:1;min-width:0;display:flex;gap:4px}
-select,input[type=text],input[type=number],button{flex:1;min-width:0;box-sizing:border-box;height:24px;background:#3d3d3d;color:#d8d8d8;border:0;border-radius:3px;padding:0 6px;font:inherit}
-input[type=color]{width:44px;height:24px;padding:0;background:#3d3d3d;border:0;border-radius:3px}
-button{flex:0 0 auto;cursor:pointer}
-button:hover,select:hover,input:hover{background:#4a4a4a}
-:focus-visible{outline:1px solid #4fa3ff}
-#note{display:none;margin:4px 8px;padding:6px 8px;background:#3a2f2f;border-radius:3px;color:#f0b4b4;align-items:center;gap:6px;justify-content:space-between}
-</style>
+<link rel="stylesheet" href="common.css">
 </head>
 <body>
 <div id="note"><span></span><button id="get" type="button" data-t="get"></button><button id="retry" type="button" data-t="retry"></button></div>
@@ -25,6 +14,7 @@ button:hover,select:hover,input:hover{background:#4a4a4a}
 <div class="r"><label for="warnAbove" data-t="warn"></label><div class="c"><input id="warnAbove" type="number" step="any"></div></div>
 <div class="r"><label for="critAbove" data-t="crit"></label><div class="c"><input id="critAbove" type="number" step="any"></div></div>
 <div class="r"><label for="interval" data-t="interval"></label><div class="c"><select id="interval"><option value="250">250 ms</option><option value="500">500 ms</option><option value="1000">1 s</option><option value="2000">2 s</option><option value="5000">5 s</option></select></div></div>
+<script src="common.js"></script>
 <script src="sensor.js"></script>
 </body>
 </html>

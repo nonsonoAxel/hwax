@@ -52,6 +52,7 @@ Boards, chips and what has not been confirmed on a real PC yet: [docs/hardware.m
 The setup can add the plugin. It is also on the Releases page as `HWAX-StreamDeck-<version>.streamDeckPlugin`: double-click it. It needs HWAX installed, with "External access" on in its settings.
 
 - **Keys:** text, mini bar or mini graph, custom label, colour and refresh interval.
+- **Sensor Group:** up to four sensors on one key, each with its own name and thresholds.
 - **Stream Deck+ dials:** the sensor shows on the touch strip; rotate to change sensor, press or tap to change style.
 - **Thresholds** turn the value amber or red.
 - **Language** (English or Italian) is the one set in HWAX.

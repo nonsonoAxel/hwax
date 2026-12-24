@@ -1,14 +1,14 @@
 import { clampInterval } from "./protocol.ts";
 
-export type KeyInfo = { sensorId?: string; intervalMs: number };
+export type KeyInfo = { sensorIds: string[]; intervalMs: number };
 export type Plan = { sensors: string[]; intervalMs: number };
 
 export const plan = (keys: Iterable<KeyInfo>): Plan => {
   const ids = new Set<string>();
   let min = Infinity;
   for (const k of keys) {
-    if (!k.sensorId) continue;
-    ids.add(k.sensorId);
+    if (!k.sensorIds.length) continue;
+    for (const id of k.sensorIds) ids.add(id);
     min = Math.min(min, clampInterval(k.intervalMs));
   }
   return { sensors: [...ids].sort(), intervalMs: ids.size ? min : 1000 };

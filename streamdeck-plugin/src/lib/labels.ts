@@ -24,6 +24,18 @@ export const deviceLabel = (l: Labels, category: string, device: string): string
 // A user rename from labels.json wins over the (localized) daemon name.
 export const sensorLabel = (l: Labels, s: Pick<Sensor, "id" | "name">, lang?: string): string => l[`sensor:${s.id}`] ?? sensorName(s.name, lang);
 
+/** Short name for tight rows, as in the horizontal HWAX widget: the user's rename if short, else from the sensor id. */
+export const sensorTag = (l: Labels, id: string): string => {
+  const own = l[`sensor:${id}`];
+  if (own && [...own].length <= 6) return own;
+  const [head = "", , metric = ""] = id.split(".");
+  if (head === "gpu" && (metric === "vram" || id.includes("mem"))) return "VRAM";
+  if (head === "storage") return metric.startsWith("read") ? "RD" : metric.startsWith("write") ? "WR" : "DISK";
+  if (head === "net") return metric.startsWith("rx") ? "RX" : metric.startsWith("tx") ? "TX" : "NET";
+  if (head === "battery") return "BAT";
+  return head.toUpperCase();
+};
+
 /** Language chosen in the HWAX UI (`ui.json`); undefined when it follows Windows. */
 export const parseLang = (text: string): string | undefined => {
   try {

@@ -27,6 +27,8 @@ export const clampInterval = (n: unknown): number => {
   const v = Number(n);
   return Number.isFinite(v) ? Math.min(MAX_INTERVAL, Math.max(MIN_INTERVAL, Math.round(v))) : DEFAULT_INTERVAL;
 };
+/** A number from the saved settings, or undefined. */
+export const finite = (v: unknown): number | undefined => (typeof v === "number" && Number.isFinite(v) ? v : undefined);
 export const compareSensors = (a: { category: Category; device: string; name: string }, b: { category: Category; device: string; name: string }): number =>
   CATEGORY_ORDER.indexOf(a.category) - CATEGORY_ORDER.indexOf(b.category) || a.device.localeCompare(b.device) || a.name.localeCompare(b.name);
 export const stepId = (ids: string[], cur: string | undefined, delta: number): string | undefined => {

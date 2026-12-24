@@ -72,14 +72,16 @@ export const truncate = (s: string, px: number, fs: number): string => {
 const safeAccent = (a: string | undefined): string => (a && /^#[0-9a-fA-F]{6}$/.test(a) ? a : "#4FA3FF");
 const f1 = (n: number): string => n.toFixed(1);
 
-const txt = (x: number, y: number, size: number, fill: string, body: string, weight = 400): string =>
-  `<text x="${x}" y="${y}" font-family="${FONT}" font-size="${f1(size)}" font-weight="${weight}" fill="${fill}" text-anchor="middle">${body}</text>`;
+const txt = (x: number, y: number, size: number, fill: string, body: string, weight = 400, anchor = "middle"): string =>
+  `<text x="${x}" y="${y}" font-family="${FONT}" font-size="${f1(size)}" font-weight="${weight}" fill="${fill}" text-anchor="${anchor}">${body}</text>`;
 
-const value = (v: number | undefined, unit: Unit | undefined, y: number, base: number, accent: string, cx: number, vw: number): string => {
+const ems = (n: string, u: string): number => (n === "—" ? 1 : (n.length + u.length * 0.5) * CW);
+
+const value = (v: number | undefined, unit: Unit | undefined, y: number, base: number, accent: string, cx: number, vw: number, anchor?: string): string => {
   const [n, u] = formatParts(v, unit);
-  const fs = Math.min(base, vw / ((n.length + u.length * 0.5) * CW));
+  const fs = Math.min(base, vw / ems(n, u));
   const tail = u ? `<tspan font-size="${f1(fs * 0.55)}" fill="${DIM}">${escapeXml(u)}</tspan>` : "";
-  return txt(cx, y, fs, accent, escapeXml(n) + tail, 700);
+  return txt(cx, y, fs, accent, escapeXml(n) + tail, 700, anchor);
 };
 
 export const WARN_COLOR = "#FFB020";
@@ -150,3 +152,32 @@ export const renderSvg = (i: RenderInput): string => {
 export const renderKey = (i: RenderInput): string => "data:image/svg+xml;charset=utf8," + encodeURIComponent(renderSvg(i));
 
 export const renderStrip = (i: RenderInput): string => "data:image/svg+xml;base64," + Buffer.from(renderSvg({ ...i, strip: true })).toString("base64");
+
+export type GroupRow = { label: string; value?: number; unit?: Unit; accent?: string; warn?: number; crit?: number };
+
+/** One key with a row per sensor: label above the value for one or two rows, beside it for three or four. */
+export const renderGroupSvg = (rows: GroupRow[], state: State, italian?: boolean): string => {
+  if (state !== "ok" || !rows.length) return renderSvg({ state: rows.length ? state : "no-sensor", italian });
+  const h = W / rows.length;
+  let body = "";
+  rows.forEach((r, i) => {
+    const y = i * h;
+    const accent = r.value === undefined ? DIM : (alertColor(r.value, r.warn, r.crit) ?? safeAccent(r.accent));
+    if (i) body += `<rect x="8" y="${f1(y - 0.5)}" width="${W - 16}" height="1" fill="#2A2A2E"/>`;
+    if (rows.length < 3) {
+      const [ly, vy, fs] = rows.length === 1 ? [28, 92, 52] : [23, 61, 40];
+      const ls = labelSize(r.label, W - 16, 20, 16);
+      body += txt(W / 2, y + ly, ls, DIM, escapeXml(truncate(r.label, W - 16, ls))) + value(r.value, r.unit, y + vy, fs, accent, W / 2, W - 12);
+      return;
+    }
+    const [n, u] = formatParts(r.value, r.unit);
+    const fs = Math.min(rows.length === 3 ? 32 : 28, 86 / ems(n, u));
+    const room = W - 12 - ems(n, u) * fs - 12;
+    const ls = labelSize(r.label, room, rows.length === 3 ? 22 : 20, 14);
+    const mid = y + h / 2;
+    body += txt(6, mid + ls * 0.36, ls, DIM, escapeXml(truncate(r.label, room, ls)), 400, "start") + value(r.value, r.unit, mid + fs * 0.36, fs, accent, W - 6, 86, "end");
+  });
+  return `<svg xmlns="http://www.w3.org/2000/svg" width="${W}" height="${W}" viewBox="0 0 ${W} ${W}"><rect width="${W}" height="${W}" fill="${BG}"/>${body}</svg>`;
+};
+
+export const renderGroupKey = (rows: GroupRow[], state: State, italian?: boolean): string => "data:image/svg+xml;charset=utf8," + encodeURIComponent(renderGroupSvg(rows, state, italian));
