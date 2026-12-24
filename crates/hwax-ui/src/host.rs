@@ -52,6 +52,7 @@ impl shell::App for App {
             Some(left) => ctx.request_repaint_after(left),
             None => {}
         }
+        self.flush_recording(ctx);
         self.sync_subscription(minimized);
         if self.logged_error != self.last_error {
             if let Some(e) = &self.last_error {

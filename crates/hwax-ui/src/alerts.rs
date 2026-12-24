@@ -89,6 +89,19 @@ impl App {
         }
     }
 
+    /// Rows stop when the service does: without this the last ones would sit in memory.
+    pub(crate) fn flush_recording(&mut self, ctx: &egui::Context) {
+        let Some(r) = &mut self.rec else { return };
+        match r.flush_due(Instant::now()) {
+            Ok(Some(left)) => ctx.request_repaint_after(left),
+            Ok(None) => {}
+            Err(e) => {
+                self.last_error = Some((tr().rec_err)(&e.to_string()));
+                self.stop_recording();
+            }
+        }
+    }
+
     pub(crate) fn toggle_recording(&mut self) {
         if self.rec.is_some() {
             return self.stop_recording();

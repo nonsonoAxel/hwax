@@ -152,6 +152,20 @@ impl Recorder {
         Ok(())
     }
 
+    /// Writes out rows buffered for `FLUSH_EVERY` even if no more rows come; `Some` = call again after that long.
+    pub fn flush_due(&mut self, now: Instant) -> std::io::Result<Option<Duration>> {
+        if self.w.buffer().is_empty() {
+            return Ok(None);
+        }
+        let left = FLUSH_EVERY.saturating_sub(now.saturating_duration_since(self.flushed));
+        if !left.is_zero() {
+            return Ok(Some(left));
+        }
+        self.flushed = now;
+        self.w.flush()?;
+        Ok(None)
+    }
+
     pub fn finish(mut self) -> std::io::Result<PathBuf> {
         self.w.flush()?;
         Ok(self.path)
@@ -173,6 +187,29 @@ mod tests {
         let (_, third) = create_free(&dir, "hwax-x").unwrap();
         assert_eq!([second, third], [dir.join("hwax-x-2.csv"), dir.join("hwax-x-3.csv")]);
         assert_eq!(std::fs::read_to_string(first).unwrap(), "kept");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn buffered_rows_reach_the_disk_without_further_rows() {
+        let dir = std::env::temp_dir().join(format!("hwax-test-flush-{}", std::process::id()));
+        let d = SensorDescriptor {
+            id: "a".into(),
+            device: "Dev".into(),
+            name: "S".into(),
+            category: hwax_protocol::SensorCategory::Cpu,
+            unit: hwax_protocol::SensorUnit::Percent,
+            min_expected: 0.0,
+            max_expected: 100.0,
+        };
+        let mut r = Recorder::start_in(&dir, std::iter::once(&d)).unwrap();
+        r.row(&[("a".to_string(), 7.0)].into()).unwrap();
+        assert_eq!(std::fs::metadata(&r.path).unwrap().len(), 0);
+        let now = Instant::now();
+        assert!(r.flush_due(now).unwrap().is_some_and(|left| left <= FLUSH_EVERY));
+        assert_eq!(r.flush_due(now + FLUSH_EVERY).unwrap(), None);
+        assert!(std::fs::read_to_string(&r.path).unwrap().contains("000\r\n"));
+        r.finish().unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
