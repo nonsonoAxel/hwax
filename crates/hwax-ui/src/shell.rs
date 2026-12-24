@@ -470,7 +470,8 @@ impl<A: App> ApplicationHandler<Ev> for Shell<A> {
             Ev::Show => self.show(),
             Ev::ToggleWidget => {
                 self.app.on_toggle_widget();
-                if self.hidden {
+                // Also when minimized: resizing a minimized window does not stick, restoring brings the old frame back.
+                if self.minimized() {
                     self.show();
                 }
                 self.sync_window();
