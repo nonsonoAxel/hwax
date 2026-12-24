@@ -5,7 +5,8 @@ import { sensorName } from "./sensor-names.ts";
 
 export type Labels = Record<string, string>;
 
-export const defaultLabelsPath = (): string => join(process.env.APPDATA ?? "", "HWAX", "labels.json");
+const hwaxFile = (name: string): string => join(process.env.APPDATA ?? "", "HWAX", name);
+export const defaultLabelsPath = (): string => hwaxFile("labels.json");
 
 export const parseLabels = (text: string): Labels => {
   try {
@@ -23,26 +24,60 @@ export const deviceLabel = (l: Labels, category: string, device: string): string
 // A user rename from labels.json wins over the (localized) daemon name.
 export const sensorLabel = (l: Labels, s: Pick<Sensor, "id" | "name">, lang?: string): string => l[`sensor:${s.id}`] ?? sensorName(s.name, lang);
 
-export class LabelStore {
-  labels: Labels = {};
+/** Language chosen in the HWAX UI (`ui.json`); undefined when it follows Windows. */
+export const parseLang = (text: string): string | undefined => {
+  try {
+    const l = JSON.parse(text)?.lang;
+    return l === "it" || l === "en" ? l : undefined;
+  } catch {
+    return undefined;
+  }
+};
+
+/** A file of the HWAX UI, read again only when it changes. */
+class WatchedFile<T> {
+  value: T;
   private path: string;
+  private parse: (text: string) => T;
+  private empty: T;
   private mtime = -1;
 
-  constructor(path: string = defaultLabelsPath()) {
+  constructor(path: string, parse: (text: string) => T, empty: T) {
     this.path = path;
+    this.parse = parse;
+    this.value = this.empty = empty;
   }
 
-  async refresh(): Promise<Labels> {
+  async refresh(): Promise<T> {
     try {
       const m = (await stat(this.path)).mtimeMs;
       if (m !== this.mtime) {
-        this.labels = parseLabels(await readFile(this.path, "utf8"));
+        this.value = this.parse(await readFile(this.path, "utf8"));
         this.mtime = m;
       }
     } catch {
-      this.labels = {};
+      this.value = this.empty;
       this.mtime = -1;
     }
-    return this.labels;
+    return this.value;
+  }
+}
+
+export class LabelStore extends WatchedFile<Labels> {
+  constructor(path: string = defaultLabelsPath()) {
+    super(path, parseLabels, {});
+  }
+  get labels(): Labels {
+    return this.value;
+  }
+}
+
+/** The Stream Deck app has no Italian, so its language says nothing: use the one of HWAX, else the one of Windows. */
+export class LangStore extends WatchedFile<string | undefined> {
+  constructor(path: string = hwaxFile("ui.json")) {
+    super(path, parseLang, undefined);
+  }
+  get lang(): string {
+    return this.value ?? Intl.DateTimeFormat().resolvedOptions().locale;
   }
 }

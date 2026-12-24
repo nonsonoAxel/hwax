@@ -62,7 +62,8 @@ test("sparkline with <2 points / range expansion", () => {
 });
 
 test("states", () => {
-  assert.ok(renderSvg({ state: "no-sensor" }).includes("Seleziona"));
+  assert.ok(renderSvg({ state: "no-sensor" }).includes("Select"));
+  assert.ok(renderSvg({ state: "no-sensor", italian: true }).includes("Seleziona"));
   const off = renderSvg({ ...base, state: "offline" });
   assert.ok(off.includes("HWAX offline") && off.includes('opacity="0.5"'));
   assert.ok(renderSvg({ ...base, state: "waiting" }).includes("—"));
@@ -75,7 +76,8 @@ test("data uri", () => {
 });
 
 test("disabled state", () => {
-  const s = renderSvg({ label: "CPU", state: "disabled" });
+  assert.match(renderSvg({ label: "CPU", state: "disabled" }), /turned off/);
+  const s = renderSvg({ label: "CPU", state: "disabled", italian: true });
   assert.match(s, /Accesso/);
   assert.match(s, /disattivato/);
 });

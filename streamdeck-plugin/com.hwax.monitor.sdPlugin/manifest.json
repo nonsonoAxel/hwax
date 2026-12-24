@@ -7,7 +7,7 @@
 			"Name": "Sensor Display",
 			"UUID": "com.hwax.monitor.sensor",
 			"Icon": "imgs/actions/sensor/icon",
-			"Tooltip": "Mostra un sensore hardware dal daemon HWAX.",
+			"Tooltip": "Show a hardware sensor read by HWAX.",
 			"PropertyInspectorPath": "ui/sensor.html",
 			"Controllers": [
 				"Keypad",
@@ -17,9 +17,9 @@
 				"layout": "layouts/sensor.json",
 				"Icon": "imgs/actions/sensor/icon",
 				"TriggerDescription": {
-					"Rotate": "Sensore precedente / successivo",
-					"Push": "Cambia modalità (testo, barra, grafico)",
-					"Touch": "Cambia modalità (testo, barra, grafico)"
+					"Rotate": "Previous / next sensor",
+					"Push": "Change style (text, bar, graph)",
+					"Touch": "Change style (text, bar, graph)"
 				}
 			},
 			"States": [
@@ -33,7 +33,7 @@
 	"Category": "HWAX",
 	"CategoryIcon": "imgs/plugin/category-icon",
 	"CodePath": "bin/plugin.js",
-	"Description": "Monitor hardware ultra leggero: mostra i sensori del daemon HWAX sui tasti.",
+	"Description": "Live PC sensors on your keys and dials: temperatures, load, power, fans, network. Needs the free HWAX app for Windows.",
 	"Icon": "imgs/plugin/marketplace",
 	"SDKVersion": 3,
 	"Software": {

@@ -15,6 +15,8 @@ export type RenderInput = {
   warn?: number;
   crit?: number;
   strip?: boolean;
+  /** Italian messages instead of English. */
+  italian?: boolean;
 };
 
 const FONT = "Segoe UI, Arial, sans-serif";
@@ -109,13 +111,14 @@ export const renderSvg = (i: RenderInput): string => {
   const ls = labelSize(i.label ?? "", w - 16, lmax, lmin);
   const label = escapeXml(truncate(i.label ?? "", w - 16, ls));
   const ly = k(28, 20);
+  const [pick1, pick2, off1, off2] = i.italian ? ["Seleziona", "un sensore", "Accesso", "disattivato"] : ["Select", "a sensor", "Access", "turned off"];
   let body = "";
   if (state === "no-sensor") {
-    body = txt(cx, k(66, 46), 17, DIM, "Seleziona") + txt(cx, k(90, 70), 17, DIM, "un sensore");
+    body = txt(cx, k(66, 46), 17, DIM, pick1) + txt(cx, k(90, 70), 17, DIM, pick2);
   } else if (state === "offline") {
     body = (label ? txt(cx, ly, ls, DIM, label) : "") + `<g opacity="0.5">${txt(cx, k(84, 64), 20, "#fff", "HWAX offline")}</g>`;
   } else if (state === "disabled") {
-    body = (label ? txt(cx, ly, ls, DIM, label) : "") + `<g opacity="0.6">${txt(cx, k(78, 54), 17, "#fff", "Accesso")}${txt(cx, k(100, 76), 17, "#fff", "disattivato")}</g>`;
+    body = (label ? txt(cx, ly, ls, DIM, label) : "") + `<g opacity="0.6">${txt(cx, k(78, 54), 17, "#fff", off1)}${txt(cx, k(100, 76), 17, "#fff", off2)}</g>`;
   } else if (state === "waiting") {
     body = txt(cx, ly, ls, DIM, label) + txt(cx, k(94, 78), k(48, 40), DIM, "—", 700);
   } else {

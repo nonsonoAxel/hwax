@@ -17,7 +17,7 @@ Plugin Stream Deck (SDK v3, Node 24) che mostra i sensori del daemon HWAX (`ws:/
     npx streamdeck restart com.hwax.monitor
     npx streamdeck pack com.hwax.monitor.sdPlugin      # crea il .streamDeckPlugin
 
-Le etichette personalizzate sono lette (sola lettura) da `%APPDATA%\HWAX\labels.json`.
+Le etichette personalizzate e la lingua (campo `lang`) sono lette (sola lettura) da `%APPDATA%\HWAX\labels.json` e `ui.json`; con lingua "auto" vale quella di Windows, perché l'app Stream Deck non ha l'italiano.
 `scripts/gen-icon.ts` rigenera le icone PNG del marketplace.
 
 ## Stream Deck+ e soglie

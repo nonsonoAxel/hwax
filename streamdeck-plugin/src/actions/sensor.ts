@@ -12,9 +12,10 @@ import streamDeck, {
   type WillDisappearEvent,
 } from "@elgato/streamdeck";
 import { HwaxClient } from "../lib/client.ts";
-import { deviceLabel, LabelStore, sensorLabel } from "../lib/labels.ts";
+import { deviceLabel, LabelStore, LangStore, sensorLabel } from "../lib/labels.ts";
 import { CATEGORY_COLOR, clampInterval, compareSensors, DEFAULT_ACCENT, stepId, type Sensor } from "../lib/protocol.ts";
 import { renderKey, renderStrip, type Mode, type State } from "../lib/render.ts";
+import { isItalian } from "../lib/sensor-names.ts";
 import { forgetUnlisted, Subscriptions } from "../lib/subscription.ts";
 
 type Settings = { sensorId?: string; label?: string; mode?: Mode; accent?: string; intervalMs?: number; warnAbove?: number; critAbove?: number };
@@ -36,12 +37,13 @@ const HISTORY = 20;
 const MODES = ["text", "bar", "graph"];
 const client = new HwaxClient();
 const labels = new LabelStore();
+const language = new LangStore();
 const entries = new Map<string, Entry>();
 const values = new Map<string, number>();
 const history = new Map<string, number[]>();
 let byId = new Map<string, Sensor>();
-// Sensor names follow the Stream Deck app language (Italian, else English).
-const lang = (): string => streamDeck.info.application.language;
+const lang = (): string => language.lang;
+const refreshFiles = (): Promise<unknown> => Promise.all([labels.refresh(), language.refresh()]);
 
 const subs = new Subscriptions(
   (p) => client.subscribe(p.sensors, p.intervalMs),
@@ -93,6 +95,7 @@ const draw = (e: Entry, force = false): void => {
     state,
     warn: e.warnAbove,
     crit: e.critAbove,
+    italian: isItalian(lang()),
   };
   const a = e.action;
   const img = a.isDial() ? renderStrip(input) : renderKey(input);
@@ -117,7 +120,7 @@ const sortedSensors = () =>
     }))
     .sort(compareSensors);
 
-const sensorsPayload = () => ({ event: "sensors", connected: client.connected, disabled: client.disabled, sensors: sortedSensors() });
+const sensorsPayload = () => ({ event: "sensors", connected: client.connected, disabled: client.disabled, italian: isItalian(lang()), sensors: sortedSensors() });
 
 const pushToPI = (): void => {
   if (streamDeck.ui.action) void streamDeck.ui.sendToPropertyInspector(sensorsPayload());
@@ -132,7 +135,7 @@ client.onState = (c) => {
 client.onSensors = (list) => {
   byId = new Map(list.map((s) => [s.id, s]));
   forgetUnlisted(byId, values, history);
-  void labels.refresh().then(() => {
+  void refreshFiles().then(() => {
     drawAll();
     pushToPI();
   });
@@ -169,9 +172,9 @@ export class SensorDisplay extends SingletonAction<Settings> {
     subs.set(ev.action.id, e);
     if (ev.action.isKey()) void ev.action.setTitle("");
     draw(e, true);
-    const before = labels.labels;
-    await labels.refresh();
-    if (labels.labels !== before && entries.get(ev.action.id) === e) draw(e);
+    const before = [labels.labels, lang()];
+    await refreshFiles();
+    if ((labels.labels !== before[0] || lang() !== before[1]) && entries.get(ev.action.id) === e) draw(e);
   }
 
   override onWillDisappear(ev: WillDisappearEvent<Settings>): void {
@@ -201,7 +204,7 @@ export class SensorDisplay extends SingletonAction<Settings> {
 
   override async onSendToPlugin(ev: SendToPluginEvent<{ event?: string }, Settings>): Promise<void> {
     if (ev.payload?.event !== "getSensors") return;
-    await labels.refresh();
+    await refreshFiles();
     if (!client.connected) client.reconnectNow();
     else if (!client.sensors) client.requestSensors();
     await streamDeck.ui.sendToPropertyInspector(sensorsPayload());

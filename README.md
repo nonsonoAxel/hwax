@@ -42,7 +42,7 @@ The installer can add the plugin for you. It is also published on its own as `HW
 - **Keys:** text, mini bar or mini graph, custom label, accent colour, refresh interval.
 - **Stream Deck+ dials:** the same action on a dial shows the sensor on the touch strip; rotate to change sensor, press or tap to change mode.
 - **Alerts:** optional "warning above" / "critical above" thresholds turn the value amber / red.
-- **Sensor names** follow the Stream Deck app language (Italian or English), like the HWAX UI; names renamed in the HWAX UI are used as they are.
+- **Language** (Italian or English) is the one of the HWAX UI, for sensor names, messages and the settings panel; names renamed in the HWAX UI are used as they are.
 
 ## Build
 

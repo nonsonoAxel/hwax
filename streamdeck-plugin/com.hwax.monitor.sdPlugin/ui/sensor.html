@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="it">
+<html lang="en">
 <head>
 <meta charset="utf-8">
 <title>Sensor Display</title>
@@ -17,14 +17,14 @@ button:hover,select:hover,input:hover{background:#4a4a4a}
 </style>
 </head>
 <body>
-<div id="note"><span>Daemon non raggiungibile</span><button id="retry" type="button">Riprova</button></div>
-<div class="r"><label for="sensor">Sensore</label><div class="c"><select id="sensor"></select></div></div>
-<div class="r"><label for="label">Etichetta</label><div class="c"><input id="label" type="text" maxlength="32"></div></div>
-<div class="r"><label for="mode">Modalità</label><div class="c"><select id="mode"><option value="text">Solo Testo</option><option value="bar">Mini Barra</option><option value="graph">Mini Grafico</option></select></div></div>
-<div class="r"><label for="accent">Colore</label><div class="c"><input id="accent" type="color" value="#4fa3ff"><button id="reset" type="button">Predefinito</button></div></div>
-<div class="r"><label for="warnAbove">Avviso sopra</label><div class="c"><input id="warnAbove" type="number" step="any" placeholder="vuoto = spento"></div></div>
-<div class="r"><label for="critAbove">Critico sopra</label><div class="c"><input id="critAbove" type="number" step="any" placeholder="vuoto = spento"></div></div>
-<div class="r"><label for="interval">Aggiornamento</label><div class="c"><select id="interval"><option value="250">250 ms</option><option value="500">500 ms</option><option value="1000">1 s</option><option value="2000">2 s</option><option value="5000">5 s</option></select></div></div>
+<div id="note"><span></span><button id="get" type="button" data-t="get"></button><button id="retry" type="button" data-t="retry"></button></div>
+<div class="r"><label for="sensor" data-t="sensor"></label><div class="c"><select id="sensor"></select></div></div>
+<div class="r"><label for="label" data-t="label"></label><div class="c"><input id="label" type="text" maxlength="32"></div></div>
+<div class="r"><label for="mode" data-t="mode"></label><div class="c"><select id="mode"><option value="text" data-t="text"></option><option value="bar" data-t="bar"></option><option value="graph" data-t="graph"></option></select></div></div>
+<div class="r"><label for="accent" data-t="accent"></label><div class="c"><input id="accent" type="color" value="#4fa3ff"><button id="reset" type="button" data-t="reset"></button></div></div>
+<div class="r"><label for="warnAbove" data-t="warn"></label><div class="c"><input id="warnAbove" type="number" step="any"></div></div>
+<div class="r"><label for="critAbove" data-t="crit"></label><div class="c"><input id="critAbove" type="number" step="any"></div></div>
+<div class="r"><label for="interval" data-t="interval"></label><div class="c"><select id="interval"><option value="250">250 ms</option><option value="500">500 ms</option><option value="1000">1 s</option><option value="2000">2 s</option><option value="5000">5 s</option></select></div></div>
 <script src="sensor.js"></script>
 </body>
 </html>
