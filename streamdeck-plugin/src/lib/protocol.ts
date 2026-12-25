@@ -16,7 +16,7 @@ export const CATEGORY_COLOR: Record<Category, string> = {
   Memory: "#C792EA",
   Storage: "#FFB86C",
   Network: "#5FD7D7",
-  Motherboard: "#F07178",
+  Motherboard: "#C3CEDD",
   Battery: "#34D399",
 };
 export const DEFAULT_ACCENT = "#4FA3FF";
