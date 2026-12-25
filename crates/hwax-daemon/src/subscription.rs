@@ -85,9 +85,15 @@ impl SubscriptionManager {
     pub fn take_due(&mut self, now: Instant) -> (Vec<(ClientId, Vec<SensorId>)>, HashSet<SensorId>) {
         let mut due = Vec::new();
         let mut union = HashSet::new();
-        for (&id, c) in self.clients.iter_mut().filter(|(_, c)| c.next_due <= now) {
+        if self.next_deadline().is_none_or(|d| d > now) {
+            return (due, union);
+        }
+        // Clients almost due join this poll and stay in phase with it: rate sensors (network, CPU/GPU load, power) are
+        // deltas since the previous poll, so a second poll a few ms later would hand out noise on every tick.
+        let horizon = now + Duration::from_millis(COALESCE_MS);
+        for (&id, c) in self.clients.iter_mut().filter(|(_, c)| c.next_due <= horizon) {
             let iv = Duration::from_millis(c.interval_ms);
-            c.next_due += iv;
+            c.next_due = if c.next_due > now { now + iv } else { c.next_due + iv };
             if c.next_due <= now {
                 c.next_due = now + iv;
             }
@@ -98,6 +104,7 @@ impl SubscriptionManager {
     }
 }
 
+const COALESCE_MS: u64 = hwax_protocol::MIN_INTERVAL_MS / 2;
 const OUT_QUEUE: usize = 16;
 pub const REFRESH_COOLDOWN: Duration = Duration::from_secs(3);
 
@@ -107,6 +114,7 @@ struct Client {
     /// UI that understands `diagnostics` (see `DIAGNOSTICS_QUERY`).
     diagnostics: bool,
     kicked: Arc<Notify>,
+    catalog_changed: Arc<Notify>,
 }
 
 /// What a connection gets from `Hub::register`.
@@ -116,6 +124,9 @@ pub struct Registration {
     pub rx: mpsc::Receiver<ServerMessage>,
     /// External access was switched off: close the connection. Apart from `rx`, which may be full if the client is stalled.
     pub kicked: Arc<Notify>,
+    /// The sensor set changed: send `catalog_update`. Not queued in `rx`, where a full queue would lose it for good;
+    /// changes a slow client has not picked up yet merge into one.
+    pub catalog_changed: Arc<Notify>,
 }
 
 struct Catalog {
@@ -178,9 +189,10 @@ impl Hub {
     pub fn register(&self, ui: bool, diagnostics: bool) -> Registration {
         let (tx, rx) = mpsc::channel(OUT_QUEUE);
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let kicked = Arc::new(Notify::new());
-        self.lock().sinks.insert(id, Client { tx: tx.clone(), ui, diagnostics, kicked: kicked.clone() });
-        Registration { id, tx, rx, kicked }
+        let (kicked, catalog_changed) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        let client = Client { tx: tx.clone(), ui, diagnostics, kicked: kicked.clone(), catalog_changed: catalog_changed.clone() };
+        self.lock().sinks.insert(id, client);
+        Registration { id, tx, rx, kicked, catalog_changed }
     }
 
     pub fn unregister(&self, id: ClientId) {
@@ -213,6 +225,26 @@ impl Hub {
     pub(crate) fn fill_queues(&self) -> bool {
         let m = self.status_message();
         self.lock().sinks.values().filter(|c| c.tx.try_send(m.clone()).is_ok()).count() > 0
+    }
+
+    /// The poller's scheduling step at `now`, then a consistency check of the subscription bookkeeping.
+    #[cfg(test)]
+    pub(crate) fn step_and_check(&self, now: Instant) {
+        let mut st = self.lock();
+        let (due, union) = st.subs.take_due(now);
+        assert!(due.iter().all(|(_, s)| s.iter().all(|id| union.contains(id))));
+        let mut counted = HashMap::new();
+        for (id, c) in &st.subs.clients {
+            assert!(st.sinks.contains_key(id), "subscription of a client that left");
+            assert!((hwax_protocol::MIN_INTERVAL_MS..=hwax_protocol::MAX_INTERVAL_MS).contains(&c.interval_ms));
+            assert!(!c.sensors.is_empty());
+            for s in &c.sensors {
+                assert!(self.catalog().known.contains(s), "unknown sensor kept: {s}");
+                *counted.entry(s.clone()).or_insert(0usize) += 1;
+            }
+        }
+        assert_eq!(counted, st.subs.refcount);
+        assert!(st.subs.next_deadline().is_none_or(|d| d > now), "still due after take_due");
     }
 
     pub fn shutdown(&self) {
@@ -271,18 +303,22 @@ impl Hub {
         ServerMessage::Diagnostics { lines: self.catalog().diagnostics.clone() }
     }
 
-    /// New sensor set after a provider change: replace and push status + list to every client, the report to the UI.
-    fn set_catalog(&self, descriptors: Vec<SensorDescriptor>, kernel_status: KernelStatus, diagnostics: Vec<String>) {
+    /// What a client is sent after a sensor set change: the latest status and list, the report to the UI.
+    pub fn catalog_update(&self, id: ClientId) -> Vec<ServerMessage> {
+        let report = self.lock().sinks.get(&id).is_some_and(|c| c.diagnostics);
+        let mut out = vec![self.status_message(), self.sensors_list()];
+        if report {
+            out.push(self.diagnostics_message());
+        }
+        out
+    }
+
+    /// New sensor set after a provider change: replace it and tell every client.
+    pub(crate) fn set_catalog(&self, descriptors: Vec<SensorDescriptor>, kernel_status: KernelStatus, diagnostics: Vec<String>) {
         let known = descriptors.iter().map(|d| d.id.clone()).collect();
         *self.catalog.write().unwrap_or_else(|e| e.into_inner()) = Catalog { descriptors, known, kernel_status, diagnostics };
-        let (status, list, report) = (self.status_message(), self.sensors_list(), self.diagnostics_message());
-        let st = self.lock();
-        for c in st.sinks.values() {
-            let _ = c.tx.try_send(status.clone());
-            let _ = c.tx.try_send(list.clone());
-            if c.diagnostics {
-                let _ = c.tx.try_send(report.clone());
-            }
+        for c in self.lock().sinks.values() {
+            c.catalog_changed.notify_one();
         }
     }
 
@@ -481,15 +517,14 @@ mod tests {
     #[test]
     fn report_reaches_only_clients_that_understand_it() {
         let hub = Hub::new(Vec::new(), KernelStatus::Active { driver: "pawnio".into() }, DaemonSettings::default());
-        let mut plugin = hub.register(false, false).rx;
-        let mut old_ui = hub.register(true, false).rx;
-        let mut ui = hub.register(true, true).rx;
+        let plugin = hub.register(false, false).id;
+        let old_ui = hub.register(true, false).id;
+        let ui = hub.register(true, true).id;
         hub.set_catalog(Vec::new(), KernelStatus::Active { driver: "pawnio".into() }, vec!["CPU: x".into()]);
-        let drain = |rx: &mut mpsc::Receiver<ServerMessage>| std::iter::from_fn(|| rx.try_recv().ok()).collect::<Vec<_>>();
         let report = ServerMessage::Diagnostics { lines: vec!["CPU: x".into()] };
-        assert_eq!(drain(&mut plugin).len(), 2);
-        assert!(!drain(&mut old_ui).contains(&report));
-        assert_eq!(drain(&mut ui).last(), Some(&report));
+        assert_eq!(hub.catalog_update(plugin).len(), 2);
+        assert!(!hub.catalog_update(old_ui).contains(&report));
+        assert_eq!(hub.catalog_update(ui).last(), Some(&report));
     }
 
     #[test]
@@ -498,6 +533,25 @@ mod tests {
         assert!(hub.request_refresh());
         assert!(hub.refresh_requested());
         assert!(!hub.request_refresh());
+    }
+
+    #[test]
+    fn out_of_phase_clients_are_polled_together() {
+        // Rate sensors are deltas since the previous poll: a second poll a few ms later reads noise.
+        let mut m = SubscriptionManager::default();
+        let t0 = Instant::now();
+        let ms = Duration::from_millis;
+        m.subscribe(1, set(&["net"]), 1000, t0);
+        m.take_due(t0);
+        m.subscribe(2, set(&["net"]), 1000, t0 + ms(5));
+        m.take_due(t0 + ms(5));
+        let mut last = t0 + ms(5);
+        for _ in 0..5 {
+            let now = m.next_deadline().unwrap();
+            assert!(now.duration_since(last) >= ms(hwax_protocol::MIN_INTERVAL_MS / 2), "polled {:?} apart", now - last);
+            assert_eq!(m.take_due(now).0.len(), 2);
+            last = now;
+        }
     }
 
     #[test]

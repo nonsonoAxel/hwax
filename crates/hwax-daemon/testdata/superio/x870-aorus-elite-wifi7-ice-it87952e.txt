@@ -1,0 +1,37 @@
+# source: https://github.com/Rem0o/FanControl.Releases/issues/3741#issuecomment-3650663180
+# source: https://github.com/user-attachments/files/24149095/LibreHardwareMonitor.Report.txt
+# lhm: 0.9.4.0, LibreHardwareMonitor report dated by its post 2025-12-14
+# note: slot not stated in the report: 1 assumed from the usual wiring of this chip
+# note: chip 2 of 2 in the report
+slot: 1
+chip: 0x8695
+base: 0x0A60
+board_vendor: Gigabyte Technology Co., Ltd.
+board: X870 AORUS ELITE WIFI7 ICE
+[regs]
+0x0000: 19 10 00 00 FF FF 00 00 00 80 44 00 00 AA 99 FF
+0x0010: FF FF FF 77 C7 00 00 02 01 01 FF FF FF FF 19 19
+0x0020: A4 7A A7 09 A4 60 82 9B 94 20 C9 1E 80 00 CC 9B
+0x0030: FF 00 FF 00 FF 00 FF 00 FF 00 FF 00 FF 00 FF 00
+0x0040: 7F 7F 7F 7F 7F 7F 5F 40 AD 6A D4 00 00 00 FF FF
+0x0050: FF 38 7F 7F 7F 40 00 00 90 00 36 12 65 00 00 00
+0x0060: 00 14 41 FF 1C 03 00 FF 00 14 41 FF 1C 03 00 FF
+0x0070: 00 14 41 FF 1C 03 00 FF FF FF FF 80 FF FF 0F FF
+0x0080: 00 00 00 00 FF FF FF FF 00 00 00 00 00 34 02 03
+0x0090: FF 00 00 00 FF 00 00 00 00 97 00 00 40 80 02 04
+0x00A0: ED 0D 00 00 FF FF FF FF FF FF FF FF FF FF FF FF
+[expect]
+Voltage Vcore = 1.793
+Voltage DIMM I/O = 1.331
+Voltage Chipset +0.82V = 1.837
+Voltage Voltage #4 = 0.099
+Voltage CPU System Agent = 1.804
+Voltage Chipset +1.8V = 1.056
+Voltage Voltage #7 = 1.43
+Voltage +3V Standby = 3.388
+Voltage CMOS Battery = 3.256
+Temperature PCIe x4 = 32
+Temperature System #2 = 30
+Fan System Fan #5 / Pump = 1588.24
+Fan System Fan #6 / Pump = 1650.37
+Fan System Fan #4 = 0

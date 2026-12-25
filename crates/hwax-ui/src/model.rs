@@ -102,6 +102,43 @@ pub fn search_key(d: &SensorDescriptor, labels: &[&str]) -> String {
 
 pub const MAX_LABEL_CHARS: usize = 64;
 
+/// File in `%APPDATA%\HWAX`; none in tests, which must not read or change the settings of this PC's user.
+fn user_file(name: &str) -> Option<PathBuf> {
+    std::env::var_os("APPDATA").filter(|_| !cfg!(test)).map(|d| PathBuf::from(d).join("HWAX").join(name))
+}
+
+/// Temp file + rename: a crash or a full disk leaves the old file.
+fn write_atomic(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
+    let tmp = path.with_extension("json.tmp");
+    path.parent().map_or(Ok(()), std::fs::create_dir_all)?;
+    std::fs::write(&tmp, data)?;
+    std::fs::rename(&tmp, path)
+}
+
+/// What one of the UI's JSON files held (`None` = missing or unreadable), whether it was there, and where to save it.
+/// A file that cannot be read or parsed is set aside as `<name>.json.bad`, so the next save does not erase it.
+fn load_or_set_aside<T>(path: Option<PathBuf>, parse: impl FnOnce(&[u8]) -> Option<T>) -> (Option<T>, bool, Option<PathBuf>) {
+    let Some(p) = &path else { return (None, false, None) };
+    let value = match std::fs::read(p) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (None, false, path),
+        read => read.ok().and_then(|b| parse(&b)),
+    };
+    if value.is_some() {
+        return (value, true, path);
+    }
+    match std::fs::rename(p, p.with_extension("json.bad")) {
+        Ok(()) => {
+            crate::diag::write("WARN", &format!("unreadable {} kept as .bad", p.file_name().unwrap_or_default().to_string_lossy()));
+            (None, true, path)
+        }
+        // Still in place: never write over it.
+        Err(e) => {
+            crate::diag::write("WARN", &format!("unreadable settings file, not saving over it: {e}"));
+            (None, true, None)
+        }
+    }
+}
+
 /// User renames, keyed `device:<group key>` / `sensor:<id>`, stored in `%APPDATA%\HWAX\labels.json`.
 #[derive(Default)]
 pub struct Labels {
@@ -111,13 +148,12 @@ pub struct Labels {
 
 impl Labels {
     pub fn load() -> Self {
-        let path = std::env::var_os("APPDATA").map(|d| PathBuf::from(d).join("HWAX").join("labels.json"));
-        let map = path
-            .as_ref()
-            .and_then(|p| std::fs::read(p).ok())
-            .and_then(|b| serde_json::from_slice::<BTreeMap<String, String>>(&b).ok())
-            .unwrap_or_default();
-        Labels { map, path }
+        Labels::load_from(user_file("labels.json"))
+    }
+
+    fn load_from(path: Option<PathBuf>) -> Self {
+        let (map, _, path) = load_or_set_aside(path, |b| serde_json::from_slice(b).ok());
+        Labels { map: map.unwrap_or_default(), path }
     }
 
     pub fn get(&self, key: &str) -> Option<&str> {
@@ -134,10 +170,7 @@ impl Labels {
         }
         let Some(path) = &self.path else { return Ok(()) };
         let json = serde_json::to_vec_pretty(&self.map).map_err(|e| e.to_string())?;
-        path.parent()
-            .map_or(Ok(()), std::fs::create_dir_all)
-            .and_then(|()| std::fs::write(path, json))
-            .map_err(|e| (tr().save_labels)(&e.to_string()))
+        write_atomic(path, &json).map_err(|e| (tr().save_labels)(&e.to_string()))
     }
 }
 
@@ -245,12 +278,14 @@ impl Default for Prefs {
 
 impl Prefs {
     pub fn load() -> Self {
-        let path = std::env::var_os("APPDATA").map(|d| PathBuf::from(d).join("HWAX").join("ui.json"));
-        let (prefs, loaded_from_disk) = match path.as_ref().and_then(|p| std::fs::read(p).ok()) {
-            Some(b) => (parse(&b), true),
-            None => (Prefs::default(), false),
-        };
-        Prefs { path, loaded_from_disk, ..prefs }
+        Prefs::load_from(user_file("ui.json"))
+    }
+
+    fn load_from(path: Option<PathBuf>) -> Self {
+        let (prefs, loaded_from_disk, path) = load_or_set_aside(path, |b| {
+            serde_json::from_slice::<serde_json::Map<String, serde_json::Value>>(b).ok().map(|_| parse(b))
+        });
+        Prefs { path, loaded_from_disk, ..prefs.unwrap_or_default() }
     }
 
     #[cfg(test)]
@@ -274,7 +309,6 @@ impl Prefs {
     /// Persists atomically (temp file + rename). Returns the save error, if any.
     pub fn save(&self) -> Result<(), String> {
         let Some(path) = &self.path else { return Ok(()) };
-        let tmp = path.with_extension("json.tmp");
         let mut alerts_obj = serde_json::Map::new();
         for (k, t) in &self.alerts {
             if let Some(s) = t.sanitized() {
@@ -328,11 +362,7 @@ impl Prefs {
             "last_seen_version": self.last_seen_version,
         }))
         .map_err(|e| e.to_string())?;
-        path.parent()
-            .map_or(Ok(()), std::fs::create_dir_all)
-            .and_then(|()| std::fs::write(&tmp, json))
-            .and_then(|()| std::fs::rename(&tmp, path))
-            .map_err(|e| (tr().save_prefs)(&e.to_string()))
+        write_atomic(path, &json).map_err(|e| (tr().save_prefs)(&e.to_string()))
     }
 }
 
@@ -573,6 +603,21 @@ pub fn clamp_widget_pos(pos: [i32; 2], size: [u32; 2], monitors: &[([i32; 2], [u
         }
     }
     best.map_or(pos, |(_, p)| p)
+}
+
+/// Where to put a window back: unchanged while any of it is on a monitor (snapped windows hang a few pixels
+/// outside), else moved onto the nearest one.
+pub fn restore_pos(pos: [i32; 2], size: [u32; 2], monitors: &[([i32; 2], [u32; 2])]) -> [i32; 2] {
+    let span = |p: i32, len: u32| (i64::from(p), i64::from(p) + i64::from(len));
+    let meets = |a: (i64, i64), b: (i64, i64)| a.0 < b.1 && b.0 < a.1;
+    let on_screen = monitors
+        .iter()
+        .any(|&([mx, my], [mw, mh])| meets(span(pos[0], size[0]), span(mx, mw)) && meets(span(pos[1], size[1]), span(my, mh)));
+    if on_screen {
+        pos
+    } else {
+        clamp_widget_pos(pos, size, monitors)
+    }
 }
 
 /// Rejects non-finite or absurd main-window sizes (logical px) read from or written to `ui.json`.
@@ -1019,7 +1064,7 @@ impl Stats {
     }
 
     pub fn avg(&self) -> Option<f64> {
-        (self.n > 0).then(|| self.sum / self.n as f64)
+        (self.n > 0).then_some(self.sum / self.n as f64)
     }
 }
 
@@ -1145,12 +1190,69 @@ impl AutoRecord {
     }
 }
 
+/// Notices a service that is connected but has stopped sending readings.
+#[derive(Default)]
+pub struct TickWatch {
+    since: Option<Instant>,
+    stale: bool,
+}
+
 /// Trailing debounce for bursts of system events (device hot-plug, resume): each `bump` pushes the deadline
 /// to `now + delay`, never past `first + max`, so a steady stream still fires.
 #[derive(Default)]
 pub struct Debounce {
     first: Option<Instant>,
     due: Option<Instant>,
+}
+
+impl TickWatch {
+    const MIN: Duration = Duration::from_secs(15);
+    const TICKS: u32 = 5;
+    /// A check this far past its time means this process was not running (sleep), not that the service was silent.
+    const LATE: Duration = Duration::from_secs(2);
+
+    /// After each subscription: waits for ticks only while something is subscribed.
+    pub fn subscribed(&mut self, now: Instant, any: bool) {
+        if any {
+            self.since.get_or_insert(now);
+        } else {
+            *self = TickWatch::default();
+        }
+    }
+
+    pub fn tick(&mut self, now: Instant) {
+        self.stale = false;
+        if self.since.is_some() {
+            self.since = Some(now);
+        }
+    }
+
+    /// `Instant` runs during sleep: after a resume the wait starts again.
+    pub fn resumed(&mut self, now: Instant) {
+        if !self.stale {
+            self.tick(now);
+        }
+    }
+
+    pub fn stale(&self) -> bool {
+        self.stale
+    }
+
+    /// Marks the readings stale once due; `Some` = call again after that long.
+    pub fn check(&mut self, now: Instant, interval: Duration) -> Option<Duration> {
+        let since = self.since.filter(|_| !self.stale)?;
+        let limit = (interval * Self::TICKS).max(Self::MIN);
+        let quiet = now.saturating_duration_since(since);
+        if quiet < limit {
+            return Some(limit - quiet);
+        }
+        if quiet > limit + Self::LATE {
+            self.since = Some(now);
+            return Some(limit);
+        }
+        self.stale = true;
+        None
+    }
 }
 
 impl Debounce {
@@ -1179,6 +1281,16 @@ impl Debounce {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn restore_pos_brings_a_window_back_from_a_removed_monitor() {
+        let mons = [([0, 0], [1920, 1080])];
+        assert_eq!(restore_pos([-7, 0], [700, 400], &mons), [-7, 0]);
+        assert_eq!(restore_pos([1900, 500], [700, 400], &mons), [1900, 500]);
+        assert_eq!(restore_pos([2500, 100], [700, 400], &mons), [1220, 100]);
+        assert_eq!(restore_pos([100, -900], [700, 400], &mons), [100, 0]);
+        assert_eq!(restore_pos([2500, 100], [700, 400], &[]), [2500, 100]);
+    }
 
     #[test]
     fn debounce_coalesces_bursts_and_caps_the_wait() {
@@ -1852,5 +1964,59 @@ mod tests {
         assert!(!should_show_changelog(true, Some(""), "0.5.1"));
         assert!(should_show_changelog(true, Some("nightly"), "0.5.1"));
         assert!(!should_show_changelog(true, Some("nightly"), "nightly"));
+    }
+}
+
+#[cfg(test)]
+mod set_aside_tests {
+    use super::*;
+
+    #[test]
+    fn unreadable_settings_files_survive_the_next_save() {
+        let dir = std::env::temp_dir().join(format!("hwax-test-bad-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (ui, names) = (dir.join("ui.json"), dir.join("labels.json"));
+
+        let missing = Prefs::load_from(Some(ui.clone()));
+        assert!(!missing.loaded_from_disk && !dir.join("ui.json.bad").exists());
+
+        for broken in ["{\"theme\":", "[]"] {
+            std::fs::write(&ui, broken).unwrap();
+            let p = Prefs::load_from(Some(ui.clone()));
+            p.save().unwrap();
+            assert_eq!(std::fs::read_to_string(dir.join("ui.json.bad")).unwrap(), broken);
+        }
+
+        std::fs::write(&names, "{oops").unwrap();
+        Labels::load_from(Some(names.clone())).set("sensor:a", "A").unwrap();
+        assert_eq!(std::fs::read_to_string(dir.join("labels.json.bad")).unwrap(), "{oops");
+        assert_eq!(Labels::load_from(Some(names)).get("sensor:a"), Some("A"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod tick_watch_tests {
+    use super::*;
+
+    #[test]
+    fn stale_only_when_subscribed_awake_and_quiet_for_long() {
+        let (t0, s) = (Instant::now(), Duration::from_secs);
+        let mut w = TickWatch::default();
+        assert_eq!(w.check(t0, s(1)), None);
+        w.subscribed(t0, true);
+        // A new subscription while waiting does not start over.
+        w.subscribed(t0 + s(10), true);
+        assert_eq!(w.check(t0 + s(10), s(1)), Some(s(5)));
+        assert_eq!((w.check(t0 + s(15), s(1)), w.stale()), (None, true));
+        w.tick(t0 + s(40));
+        assert_eq!((w.check(t0 + s(40), s(10)), w.stale()), (Some(s(50)), false));
+        // Woken long after it was due: the PC slept.
+        assert_eq!((w.check(t0 + s(4000), s(1)), w.stale()), (Some(s(15)), false));
+        w.resumed(t0 + s(4014));
+        assert_eq!(w.check(t0 + s(4015), s(1)), Some(s(14)));
+        w.subscribed(t0 + s(4016), false);
+        assert_eq!((w.check(t0 + s(5000), s(1)), w.stale()), (None, false));
     }
 }

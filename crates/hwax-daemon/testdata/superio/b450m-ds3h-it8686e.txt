@@ -1,0 +1,38 @@
+# source: https://github.com/Rem0o/FanControl.Releases/issues/3990#issuecomment-4256694292
+# source: https://github.com/user-attachments/files/26767391/LibreHardwareMonitor.Report-V265-patch.txt
+# lhm: 0.9.6.0, LibreHardwareMonitor report dated by its post 2026-04-16
+# note: slot not stated in the report: 0 assumed from the usual wiring of this chip
+slot: 0
+chip: 0x8686
+base: 0x0A40
+board_vendor: Gigabyte Technology Co., Ltd.
+board: B450M DS3H-CF
+[regs]
+0x0000: 19 10 00 80 DF FF 08 20 FF 98 48 C0 00 6F A6 00
+0x0010: FF FF FF 37 C7 50 40 00 02 01 00 FF FF FF FF FF
+0x0020: 53 A8 A8 A9 53 4C 74 89 87 2C 2E 37 12 36 33 80
+0x0030: FF 00 FF 00 FF 00 FF 00 FF 00 FF 00 FF 00 FF 00
+0x0040: 7F 7F 7F 7F 7F 7F 5F 40 AD 6A D4 00 00 00 00 00
+0x0050: FF 18 7F 7F 7F 40 00 00 90 00 0E 12 65 00 00 00
+0x0060: 00 14 41 AB 1C 01 00 00 00 14 3C AB 1C 01 00 FF
+0x0070: 00 14 41 46 1C 03 00 3E 00 00 96 00 00 00 0F 98
+0x0080: 00 00 00 00 FF FF FF FF 00 00 00 00 00 17 00 9F
+0x0090: 00 00 00 00 FF 10 30 30 42 99 00 00 01 77 F2 37
+0x00A0: 00 00 96 00 00 0A 0F 98 7F 7F 96 80 00 00 0F 98
+[expect]
+# read at another moment than the registers: Voltage Vcore = 1.38
+Voltage +3.3V = 3.3264
+Voltage +12V = 12.024
+Voltage +5V = 5.07
+Voltage Vcore SoC = 0.996
+Voltage VDDP = 0.912
+Voltage DIMM = 1.38
+Voltage +3V Standby = 3.288
+Voltage CMOS Battery = 3.24
+Temperature System = 44
+Temperature Chipset = 46
+Temperature CPU = 55
+Temperature VRM MOS = 54
+Temperature VSoC MOS = 51
+Fan CPU Fan = 1074.84
+Fan System Fan = 1580.8

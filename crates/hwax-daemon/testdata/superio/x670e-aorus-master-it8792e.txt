@@ -1,0 +1,42 @@
+# source: https://github.com/LibreHardwareMonitor/LibreHardwareMonitor/issues/251#issuecomment-2067870565
+# source: https://github.com/LibreHardwareMonitor/LibreHardwareMonitor/files/15050484/LibreHardwareMonitor.Report.txt
+# lhm: 0.9.3.0, LibreHardwareMonitor report dated by its post 2024-04-21
+# note: slot not stated in the report: 1 assumed from the usual wiring of this chip
+# note: chip 2 of 2 in the report
+slot: 1
+chip: 0x8733
+base: 0x0A60
+board_vendor: Gigabyte Technology Co., Ltd.
+board: X670E AORUS MASTER
+[regs]
+0x0000: 19 10 42 00 FF FF 00 00 00 80 48 00 30 FF 95 FF
+0x0010: FF FF FF 77 C0 00 00 02 FF 04 FF FF FF FF FF FF
+0x0020: A2 FF A6 9A A2 5E FF 99 94 32 18 2E 80 AF F6 F6
+0x0030: FF 00 FF 00 FF 00 FF 00 FF 00 FF 00 FF 00 FF 00
+0x0040: 7F 7F 7F 7F 7F 7F 5F 40 AD 6A D4 00 FF FF FF FF
+0x0050: FF 38 7F 7F 7F 40 00 00 90 00 0A 12 65 00 00 00
+0x0060: 00 14 41 FF 1C 03 00 FF 00 14 41 8A 1C 03 00 FF
+0x0070: 00 14 41 BB 1C 03 00 FF FF FF FF 80 FF FF FF FF
+0x0080: FF FF FF FF FF FF FF FF 00 00 00 00 00 29 00 14
+0x0090: FF 00 00 00 FF 00 00 00 05 97 00 00 40 DF C1 40
+0x00A0: 52 34 E6 BA DD 63 F0 FB B9 7C DE E9 3F 3F 00 00
+[expect]
+Voltage Voltage #1 = 1.793
+Voltage Voltage #2 = 2.805
+Voltage Voltage #3 = 1.826
+Voltage Voltage #4 = 1.694
+Voltage Voltage #5 = 1.782
+Voltage Voltage #6 = 1.034
+Voltage Voltage #7 = 2.805
+Voltage 3VSB = 3.366
+Voltage VBat = 3.256
+Temperature Temperature #1 = 51
+Temperature Temperature #2 = 24
+Temperature Temperature #3 = 46
+Temperature Temperature #4 = 0
+Temperature Temperature #5 = 0
+Fan Fan #1 = 0
+Fan Fan #2 = 571.066
+Fan Fan #3 = 0
+# not in the registers, the chip has three inputs: Fan Fan #4 = 1124
+# not in the registers, the chip has three inputs: Fan Fan #5 = 2320

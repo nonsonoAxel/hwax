@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Sensor Group</title>
+<link rel="stylesheet" href="common.css">
+</head>
+<body>
+<div id="note"><span></span><button id="get" type="button" data-t="get"></button><button id="retry" type="button" data-t="retry"></button></div>
+<div class="r"><label for="sensor0"><span data-t="sensor"></span> 1</label><div class="c"><select id="sensor0"></select></div></div>
+<div class="r s"><label for="label0" data-t="row"></label><div class="c"><input id="label0" type="text" maxlength="16"><input id="warnAbove0" type="number" step="any"><input id="critAbove0" type="number" step="any"></div></div>
+<div class="r"><label for="sensor1"><span data-t="sensor"></span> 2</label><div class="c"><select id="sensor1"></select></div></div>
+<div class="r s"><label for="label1" data-t="row"></label><div class="c"><input id="label1" type="text" maxlength="16"><input id="warnAbove1" type="number" step="any"><input id="critAbove1" type="number" step="any"></div></div>
+<div class="r"><label for="sensor2"><span data-t="sensor"></span> 3</label><div class="c"><select id="sensor2"></select></div></div>
+<div class="r s"><label for="label2" data-t="row"></label><div class="c"><input id="label2" type="text" maxlength="16"><input id="warnAbove2" type="number" step="any"><input id="critAbove2" type="number" step="any"></div></div>
+<div class="r"><label for="sensor3"><span data-t="sensor"></span> 4</label><div class="c"><select id="sensor3"></select></div></div>
+<div class="r s"><label for="label3" data-t="row"></label><div class="c"><input id="label3" type="text" maxlength="16"><input id="warnAbove3" type="number" step="any"><input id="critAbove3" type="number" step="any"></div></div>
+<div class="r"><label for="interval" data-t="interval"></label><div class="c"><select id="interval"><option value="250">250 ms</option><option value="500">500 ms</option><option value="1000">1 s</option><option value="2000">2 s</option><option value="5000">5 s</option></select></div></div>
+<script src="common.js"></script>
+<script src="group.js"></script>
+</body>
+</html>

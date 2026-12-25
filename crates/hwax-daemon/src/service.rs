@@ -2,6 +2,7 @@ use crate::Args;
 use anyhow::Context;
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
+use std::io::Write;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -50,8 +51,49 @@ fn log_dir() -> PathBuf {
         .unwrap_or_else(crate::settings::data_dir)
 }
 
+/// Log file kept at about `max` bytes plus one old copy, also while the service runs for months.
+struct Log {
+    file: File,
+    path: PathBuf,
+    len: u64,
+    max: u64,
+}
+
+impl Log {
+    fn open(path: PathBuf, max: u64) -> std::io::Result<Self> {
+        let file = OpenOptions::new().create(true).append(true).open(&path)?;
+        let len = file.metadata()?.len();
+        Ok(Log { file, path, len, max })
+    }
+
+    /// If the file cannot be moved (open in another program) logging goes on in it; next try after another `max` bytes.
+    fn rotate(&mut self) {
+        self.len = 0;
+        if fs::rename(&self.path, self.path.with_extension("log.old")).is_ok() {
+            if let Ok(f) = OpenOptions::new().create(true).append(true).open(&self.path) {
+                self.file = f;
+            }
+        }
+    }
+}
+
+impl Write for Log {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if self.len > self.max {
+            self.rotate();
+        }
+        let n = self.file.write(buf)?;
+        self.len += n as u64;
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.file.flush()
+    }
+}
+
 /// Falls back to the data dir, if that one could be locked down; never logs to an unprotected folder.
-fn open_log(data_ok: bool) -> (Option<File>, Option<std::io::Error>) {
+fn open_log(data_ok: bool) -> (Option<Log>, Option<std::io::Error>) {
     let data = crate::settings::data_dir();
     let (dir, err) = match crate::settings::harden_dir(&log_dir()) {
         Ok(()) => {
@@ -65,11 +107,7 @@ fn open_log(data_ok: bool) -> (Option<File>, Option<std::io::Error>) {
         Err(e) if data_ok => (data, Some(e)),
         Err(e) => return (None, Some(e)),
     };
-    let path = dir.join("hwax-daemon.log");
-    if fs::metadata(&path).is_ok_and(|m| m.len() > LOG_MAX) {
-        let _ = fs::rename(&path, path.with_extension("log.old"));
-    }
-    (OpenOptions::new().create(true).append(true).open(path).ok(), err)
+    (Log::open(dir.join("hwax-daemon.log"), LOG_MAX).ok(), err)
 }
 
 fn set_state(h: &ServiceStatusHandle, state: ServiceState, exit: u32) {
@@ -194,4 +232,29 @@ pub fn uninstall() -> anyhow::Result<()> {
     svc.delete().context("delete service")?;
     println!("Service '{NAME}' removed.");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn log_rotates_while_open() {
+        let dir = std::env::temp_dir().join(format!("hwax-log-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("hwax-daemon.log");
+        let mut log = Log::open(path.clone(), 100).unwrap();
+        for i in 0..50 {
+            log.write_all(format!("line {i:03}\n").as_bytes()).unwrap();
+        }
+        let (new, old) = (fs::read_to_string(&path).unwrap(), fs::read_to_string(path.with_extension("log.old")).unwrap());
+        assert!(new.len() <= 109 && old.len() <= 109, "{} {}", new.len(), old.len());
+        assert!(new.ends_with("line 049\n"));
+        let first = new.lines().next().unwrap()[5..].parse::<u32>().unwrap();
+        assert!(old.ends_with(&format!("line {:03}\n", first - 1)), "no line lost between the two files");
+        drop(log);
+        // The size of an existing file counts after a restart.
+        assert_eq!(Log::open(path, 100).unwrap().len, new.len() as u64);
+        fs::remove_dir_all(&dir).unwrap();
+    }
 }

@@ -5,7 +5,7 @@
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::rc::Rc;
-use windows_sys::Win32::Foundation::{FreeLibrary, HMODULE};
+use windows_sys::Win32::Foundation::{FreeLibrary, HMODULE, LUID};
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32};
 
 const CTL_RESULT_SUCCESS: u32 = 0;
@@ -14,6 +14,9 @@ const CTL_MAX_DEVICE_NAME_LEN: usize = 100;
 const CTL_MAX_RESERVED_SIZE: usize = 108;
 const CTL_PSU_COUNT: usize = 5;
 const CTL_FAN_COUNT: usize = 5;
+
+const CTL_UNITS_ANGULAR_SPEED_RPM: u32 = 9;
+const CTL_UNITS_PERCENT: u32 = 11;
 
 const CTL_DATA_TYPE_INT8: u32 = 0;
 const CTL_DATA_TYPE_UINT8: u32 = 1;
@@ -194,6 +197,7 @@ pub struct IntelMetrics {
     pub gpu_clock_mhz: Option<f64>,
     pub vram_temp: Option<f64>,
     pub fan_rpm: Option<f64>,
+    pub fan_pct: Option<f64>,
     pub throttle_thermal: bool,
     pub throttle_power: bool,
 }
@@ -206,6 +210,7 @@ pub struct IgclGpu {
     has_gpu_clock: bool,
     has_vram_temp: bool,
     has_fan_rpm: bool,
+    has_fan_pct: bool,
     use_total_card_energy: bool,
     last_energy: Option<(f64, f64)>,
     rt: Rc<IgclRuntime>,
@@ -258,8 +263,23 @@ fn filter_gpu_clock(v: f64) -> Option<f64> {
     (v.is_finite() && (0.0..=5000.0).contains(&v)).then_some(v)
 }
 
-fn filter_fan_rpm(v: f64) -> Option<f64> {
-    (v.is_finite() && (0.0..=10_000.0).contains(&v)).then_some(v)
+/// (RPM, percent): the item says which of the two it holds.
+fn fan_speed(item: &CtlOcTelemetryItem) -> (Option<f64>, Option<f64>) {
+    let v = decode_item(item);
+    let within = |unit: u32, max: f64| v.filter(|v| item.units == unit && (0.0..=max).contains(v));
+    (within(CTL_UNITS_ANGULAR_SPEED_RPM, 10_000.0), within(CTL_UNITS_PERCENT, 100.0))
+}
+
+/// Request for `ctlGetDeviceProperties`. As in Intel's sample, `pDeviceID` gets room for the adapter LUID.
+fn device_properties(luid: &mut LUID) -> CtlDeviceAdapterProperties {
+    // SAFETY: CtlDeviceAdapterProperties is a plain C struct where all-zero bytes are valid.
+    let mut props: CtlDeviceAdapterProperties = unsafe { std::mem::zeroed() };
+    props.size = size_of::<CtlDeviceAdapterProperties>() as u32;
+    // Version 2 populates adapter_bdf.
+    props.version = 2;
+    props.p_device_id = std::ptr::from_mut(luid).cast();
+    props.device_id_size = size_of::<LUID>() as u32;
+    props
 }
 
 fn get_telemetry(rt: &IgclRuntime, device: *mut c_void) -> Option<CtlPowerTelemetry> {
@@ -342,11 +362,9 @@ impl IgclGpu {
             if device.is_null() {
                 continue;
             }
-            // SAFETY: CtlDeviceAdapterProperties is a plain C struct; Version 2 populates adapter_bdf.
-            let mut props: CtlDeviceAdapterProperties = unsafe { std::mem::zeroed() };
-            props.size = size_of::<CtlDeviceAdapterProperties>() as u32;
-            props.version = 2;
-            // SAFETY: device is non-null from ctlEnumerateDevices and props is sized properly.
+            let mut luid = LUID { LowPart: 0, HighPart: 0 };
+            let mut props = device_properties(&mut luid);
+            // SAFETY: device is non-null from ctlEnumerateDevices, props is sized properly and `luid` outlives the call.
             if unsafe { get_props(device, &mut props) } != CTL_RESULT_SUCCESS {
                 continue;
             }
@@ -363,7 +381,7 @@ impl IgclGpu {
             // A supported clock may legitimately read 0 MHz on an idle iGPU (RC6): `b_supported` is enough.
             let has_gpu_clock = decode_item(&t.gpu_current_clock_frequency).and_then(filter_gpu_clock).is_some();
             let has_vram_temp = decode_item(&t.vram_current_temperature).and_then(filter_vram_temp).is_some();
-            let has_fan_rpm = decode_item(&t.fan_speed[0]).and_then(filter_fan_rpm).is_some();
+            let (fan_rpm, fan_pct) = fan_speed(&t.fan_speed[0]);
 
             out.push(IgclGpu {
                 bus: u32::from(props.adapter_bdf.bus),
@@ -372,7 +390,8 @@ impl IgclGpu {
                 has_gpu_temp,
                 has_gpu_clock,
                 has_vram_temp,
-                has_fan_rpm,
+                has_fan_rpm: fan_rpm.is_some(),
+                has_fan_pct: fan_pct.is_some(),
                 use_total_card_energy,
                 last_energy,
                 rt: Rc::clone(&rt),
@@ -401,6 +420,10 @@ impl IgclGpu {
         self.has_fan_rpm
     }
 
+    pub fn has_fan_pct(&self) -> bool {
+        self.has_fan_pct
+    }
+
     pub fn has_throttle(&self) -> bool {
         true
     }
@@ -418,13 +441,14 @@ impl IgclGpu {
             _ => None,
         };
         let vram_temp = decode_item(&t.vram_current_temperature).and_then(filter_vram_temp);
-        let fan_rpm = decode_item(&t.fan_speed[0]).and_then(filter_fan_rpm);
+        let (fan_rpm, fan_pct) = fan_speed(&t.fan_speed[0]);
         Some(IntelMetrics {
             power_w,
             gpu_temp: decode_item(&t.gpu_current_temperature).and_then(filter_gpu_temp),
             gpu_clock_mhz: decode_item(&t.gpu_current_clock_frequency).and_then(filter_gpu_clock),
             vram_temp,
             fan_rpm,
+            fan_pct,
             throttle_thermal: t.gpu_temperature_limited != 0,
             throttle_power: t.gpu_power_limited != 0,
         })
@@ -520,6 +544,23 @@ mod tests {
         assert_eq!(filter_gpu_clock(0.0), Some(0.0));
         assert_eq!(filter_gpu_clock(-1.0), None);
         assert_eq!(filter_gpu_clock(1e9), None);
+    }
+
+    #[test]
+    fn fan_units_tell_rpm_from_percent() {
+        let fan = |units, v: f64| CtlOcTelemetryItem { units, ..item_with(CTL_DATA_TYPE_DOUBLE, v.to_ne_bytes()) };
+        assert_eq!(fan_speed(&fan(CTL_UNITS_ANGULAR_SPEED_RPM, 1450.0)), (Some(1450.0), None));
+        assert_eq!(fan_speed(&fan(CTL_UNITS_PERCENT, 40.0)), (None, Some(40.0)));
+        assert_eq!(fan_speed(&fan(CTL_UNITS_PERCENT, 140.0)), (None, None));
+        assert_eq!(fan_speed(&fan(0, 40.0)), (None, None));
+    }
+
+    #[test]
+    fn device_properties_ask_for_the_luid() {
+        let mut luid = LUID { LowPart: 0, HighPart: 0 };
+        let p = device_properties(&mut luid);
+        assert_eq!((p.p_device_id, p.device_id_size), (std::ptr::from_mut(&mut luid).cast(), 8));
+        assert_eq!((p.size, p.version), (320, 2));
     }
 
     #[test]

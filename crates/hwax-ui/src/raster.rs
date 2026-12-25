@@ -246,4 +246,117 @@ mod tests {
             assert!(lit.iter().all(|&p| p == lit[0]), "{rect:?}: uneven coverage");
         }
     }
+
+    struct Rng(u64);
+    impl Rng {
+        fn n(&mut self, n: u64) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0 % n
+        }
+    }
+
+    /// Reference: every pixel of the clip tested on its own, in f64.
+    fn reference(buf: &mut [u32], w: usize, clip: [i64; 4], v: [Vertex; 3], ppp: f32) {
+        let mut v = v;
+        let pt = |v: &Vertex| (f64::from(v.pos.x * ppp), f64::from(v.pos.y * ppp));
+        let e = |a: (f64, f64), b: (f64, f64), p: (f64, f64)| (b.0 - a.0) * (p.1 - a.1) - (b.1 - a.1) * (p.0 - a.0);
+        let mut area = e(pt(&v[0]), pt(&v[1]), pt(&v[2]));
+        if area == 0.0 {
+            return;
+        }
+        if area < 0.0 {
+            v.swap(1, 2);
+            area = -area;
+        }
+        let p = [pt(&v[0]), pt(&v[1]), pt(&v[2])];
+        for y in clip[1]..clip[3] {
+            for x in clip[0]..clip[2] {
+                let c = (x as f64 + 0.5, y as f64 + 0.5);
+                let w3 = [e(p[1], p[2], c), e(p[2], p[0], c), e(p[0], p[1], c)];
+                let edges = [(p[1], p[2]), (p[2], p[0]), (p[0], p[1])];
+                let inside = (0..3).all(|i| {
+                    let (a, b) = edges[i];
+                    w3[i] > 0.0 || (w3[i] == 0.0 && (b.1 > a.1 || (b.1 == a.1 && b.0 > a.0)))
+                });
+                if !inside {
+                    continue;
+                }
+                let s: [u32; 4] = std::array::from_fn(|k| {
+                    (0..3).map(|i| w3[i] / area * f64::from(v[i].color.to_array()[k])).sum::<f64>().round().clamp(0.0, 255.0) as u32
+                });
+                let d = &mut buf[y as usize * w + x as usize];
+                *d = [16, 8, 0].iter().enumerate().fold(0, |acc, (k, &sh)| {
+                    let under = (f64::from((*d >> sh) & 0xff) * f64::from(255 - s[3]) / 255.0).round() as u32;
+                    acc | (s[k] + under).min(255) << sh
+                });
+            }
+        }
+    }
+
+    fn prim(clip_rect: Rect, v: [Vertex; 3]) -> ClippedPrimitive {
+        let mesh = Mesh { indices: vec![0, 1, 2], vertices: v.to_vec(), ..Mesh::default() };
+        ClippedPrimitive { clip_rect, primitive: Primitive::Mesh(mesh) }
+    }
+
+    #[test]
+    fn random_triangles_match_a_reference_rasterizer() {
+        let (w, h) = (37usize, 29usize);
+        let r = Raster::default();
+        let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+        for case in 0..3000 {
+            let ppp = [1.0f32, 1.25, 1.5, 1.75, 2.0][rng.n(5) as usize];
+            // Quarter-point grid reaching past every edge: exact in f32 at every scale, so both agree on which side a centre is.
+            let coord = |rng: &mut Rng| (rng.n(320) as f32 - 120.0) / 4.0;
+            let flat = rng.n(2) == 0;
+            let color = |rng: &mut Rng| {
+                let a = if rng.n(2) == 0 { 255 } else { rng.n(256) as u8 };
+                let mut c = || (rng.n(u64::from(a) + 1)) as u8;
+                Color32::from_rgba_premultiplied(c(), c(), c(), a)
+            };
+            let first = color(&mut rng);
+            let v: [Vertex; 3] = std::array::from_fn(|_| {
+                let c = if flat { first } else { color(&mut rng) };
+                Vertex { pos: pos2(coord(&mut rng), coord(&mut rng)), uv: pos2(0.0, 0.0), color: c }
+            });
+            let (a, b) = (pos2(coord(&mut rng), coord(&mut rng)), pos2(coord(&mut rng), coord(&mut rng)));
+            let clip_rect = Rect::from_two_pos(a, b);
+            let px = |v: f32, max: usize| (v * ppp).round().clamp(0.0, max as f32) as i64;
+            let clip = [px(clip_rect.min.x, w), px(clip_rect.min.y, h), px(clip_rect.max.x, w), px(clip_rect.max.y, h)];
+            let mut want = vec![0x00204060u32; w * h];
+            let mut got = want.clone();
+            reference(&mut want, w, clip, v, ppp);
+            r.render(&mut got, w, h, &[prim(clip_rect, v)], ppp, Color32::from_rgb(0x20, 0x40, 0x60));
+            for (i, (&g, &e)) in got.iter().zip(&want).enumerate() {
+                let near = [16, 8, 0].iter().all(|sh| ((g >> sh) & 0xff).abs_diff((e >> sh) & 0xff) <= 1);
+                assert!(near, "case {case} ppp {ppp} pixel {},{}: {g:06x} != {e:06x} {v:?} {clip_rect:?}", i % w, i / w);
+            }
+        }
+    }
+
+    #[test]
+    fn hostile_geometry_stays_inside_the_buffer() {
+        let (w, h) = (19usize, 11usize);
+        let mut r = Raster::default();
+        let tex = egui::ColorImage::new([4, 4], vec![Color32::from_white_alpha(200); 16]);
+        let mut set = TexturesDelta::default();
+        set.push(TextureId::default(), egui::epaint::ImageDelta::full(tex, Default::default()));
+        r.set_textures(&set);
+        set.clear();
+        let odd = [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, f32::MAX, f32::MIN, 1e9, -1e9, 0.0, -0.0, 5.5, 18.5, 11.0];
+        let mut rng = Rng(42);
+        for _ in 0..20_000 {
+            let mut f = || odd[rng.n(odd.len() as u64) as usize];
+            let v: [Vertex; 3] = std::array::from_fn(|i| Vertex {
+                pos: pos2(f(), f()),
+                uv: pos2(f().max(0.0), f().max(0.0)),
+                color: Color32::from_white_alpha(if i == 0 { 255 } else { 90 }),
+            });
+            let clip = Rect::from_min_max(pos2(f(), f()), pos2(f(), f()));
+            let ppp = [1.0, 1.25, 1.75, f32::NAN][rng.n(4) as usize];
+            let mut buf = vec![0u32; w * h];
+            r.render(&mut buf, w, h, &[prim(clip, v)], ppp, Color32::BLACK);
+        }
+    }
 }

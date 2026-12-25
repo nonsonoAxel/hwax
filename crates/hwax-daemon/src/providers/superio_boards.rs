@@ -468,7 +468,7 @@ pub static BOARDS: &[Board] = &[
             vd(14, "1.8V PLL", 17.0, 36.0),
         ],
         // 21 (BIOS 1804+) and 22 (older BIOS) are never valid together.
-        temps: &[(26, "CPU Package"), (1, "CPU Socket"), (2, "Motherboard"), (28, "DIMM Thermistor"), (21, "CPU"), (22, "CPU")],
+        temps: &[(26, "CPU Package"), (1, "CPU Socket"), (2, "Motherboard"), (28, "DIMM Thermistor"), (22, "CPU")],
         fans: Some(&[(0, "Chassis Fan #1"), (1, "CPU Fan"), (2, "Chassis Fan #2"), (3, "Extra Flow Fan"), (5, "Water Pump"), (6, "AIO Pump")]),
     }),
     nb(Vendor::Asus, &["ROG CROSSHAIR X870E HERO"], Labels {

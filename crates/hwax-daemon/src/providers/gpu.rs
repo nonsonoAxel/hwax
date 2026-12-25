@@ -6,11 +6,13 @@ use super::adlx::AdlxGpu;
 use super::igcl::IgclGpu;
 use super::nvapi::NvGpu;
 use super::report::{self, Section};
+use super::slots::{DeviceKey, Slots};
 use super::{desc, from_wide, MIB};
 use crate::provider::{HardwareProvider, Readings};
 use anyhow::Result;
 use hwax_protocol::{SensorCategory::Gpu as Cat, SensorDescriptor, SensorId, SensorUnit as U};
 use std::mem::{size_of, zeroed};
+use std::sync::{Mutex, PoisonError};
 use std::time::Instant;
 use windows_sys::Wdk::Graphics::Direct3D::*;
 use windows_sys::Win32::Foundation::LUID;
@@ -19,8 +21,12 @@ const RENDER: u32 = 1 << 0;
 const SOFTWARE: u32 = 1 << 2;
 const INDIRECT_DISPLAY: u32 = 1 << 6;
 const NO_PCI_BUS: u32 = u32::MAX;
+const VENDOR_AMD: u32 = 0x1002;
+
+static SLOTS: Mutex<Slots> = Mutex::new(Slots::new());
 
 struct Gpu {
+    index: usize,
     h: u32,
     luid: LUID,
     nodes: u32,
@@ -60,6 +66,11 @@ fn query<T>(h: u32, ty: KMTQUERYADAPTERINFOTYPE, v: &mut T) -> bool {
     unsafe { D3DKMTQueryAdapterInfo(&mut q) == 0 }
 }
 
+fn device_ids(h: u32) -> Option<D3DKMT_DEVICE_IDS> {
+    let mut q: D3DKMT_QUERY_DEVICE_IDS = unsafe { zeroed() };
+    query(h, KMTQAITYPE_PHYSICALADAPTERDEVICEIDS, &mut q).then_some(q.DeviceIds)
+}
+
 /// `id` is a node or segment id depending on `ty`.
 fn stats(luid: LUID, ty: D3DKMT_QUERYSTATISTICS_TYPE, id: u32) -> Option<D3DKMT_QUERYSTATISTICS_RESULT> {
     let mut s: D3DKMT_QUERYSTATISTICS = unsafe { zeroed() };
@@ -83,23 +94,33 @@ fn node_perf(h: u32, node: u32) -> Option<D3DKMT_NODE_PERFDATA> {
     query(h, KMTQAITYPE_NODEPERFDATA, &mut p).then_some(p)
 }
 
-fn busy_times(g: &Gpu) -> Vec<i64> {
-    (0..g.nodes)
-        .map(|n| {
-            stats(g.luid, D3DKMT_QUERYSTATISTICS_NODE, n)
-                .map_or(0, |r| unsafe { r.NodeInformation.GlobalInformation.RunningTime })
-        })
-        .collect()
+/// Core temperature from the kernel reading (tenths of °C) or else from the vendor API. 0 means no reading: some drivers
+/// report a maximum but leave the temperature empty.
+fn core_temp(kmt: Option<u32>, vendor: impl FnOnce() -> Option<f64>) -> Option<f64> {
+    kmt.filter(|&t| t > 0).map(|t| t as f64 / 10.0).or_else(vendor)
 }
 
-fn vram(g: &Gpu) -> (f64, f64) {
-    g.vram_segs.iter().fold((0.0, 0.0), |(used, total), &s| match stats(g.luid, D3DKMT_QUERYSTATISTICS_SEGMENT, s) {
-        Some(r) => {
+/// Running time per node; `None` when no node answers (adapter gone or reset).
+fn busy_times(g: &Gpu) -> Option<Vec<i64>> {
+    let times: Vec<Option<i64>> = (0..g.nodes)
+        .map(|n| {
+            stats(g.luid, D3DKMT_QUERYSTATISTICS_NODE, n)
+                .map(|r| unsafe { r.NodeInformation.GlobalInformation.RunningTime })
+        })
+        .collect();
+    times.iter().any(Option::is_some).then(|| times.into_iter().map(Option::unwrap_or_default).collect())
+}
+
+/// (used, total) MB; `None` when no segment answers (adapter gone or reset).
+fn vram(g: &Gpu) -> Option<(f64, f64)> {
+    g.vram_segs
+        .iter()
+        .filter_map(|&s| stats(g.luid, D3DKMT_QUERYSTATISTICS_SEGMENT, s))
+        .map(|r| {
             let si = unsafe { r.SegmentInformation };
-            (used + si.BytesResident as f64 / MIB, total + si.CommitLimit as f64 / MIB)
-        }
-        None => (used, total),
-    })
+            (si.BytesResident as f64 / MIB, si.CommitLimit as f64 / MIB)
+        })
+        .reduce(|(used, total), (u, t)| (used + u, total + t))
 }
 
 impl HardwareProvider for GpuKmt {
@@ -122,8 +143,12 @@ impl HardwareProvider for GpuKmt {
         let mut out = Vec::new();
         let mut seen_bus = Vec::new();
         let mut nv_gpus = NvGpu::probe();
-        let mut amd_gpus = AdlxGpu::probe();
+        // Probed on the first AMD adapter only: every ADLXInitialize/Terminate cycle leaks memory, handles and
+        // threads inside amdadlx64.dll, which can be installed with no AMD GPU enabled.
+        let mut amd_gpus: Option<Vec<AdlxGpu>> = None;
         let mut intel_gpus = IgclGpu::probe();
+        let mut found = Vec::new();
+        let mut keys = Vec::new();
         for a in list {
             let mut ty = 0u32;
             let mut addr: D3DKMT_ADAPTERADDRESS = unsafe { zeroed() };
@@ -138,6 +163,16 @@ impl HardwareProvider for GpuKmt {
                 continue;
             };
             seen_bus.push(bus);
+            // Not the LUID: it changes when the driver restarts.
+            let ids = device_ids(a.hAdapter);
+            let model = ids.map_or_else(String::new, |d| {
+                format!("{:x}:{:x}:{:x}:{:x}:{:x}", d.VendorID, d.DeviceID, d.SubVendorID, d.SubSystemID, d.RevisionID)
+            });
+            keys.push(DeviceKey { id: format!("{bus:?} {model}"), model });
+            found.push((a, addr, pd, ids.map(|d| d.VendorID)));
+        }
+        let numbers = SLOTS.lock().unwrap_or_else(PoisonError::into_inner).assign(keys);
+        for ((a, addr, pd, vendor), i) in found.into_iter().zip(numbers) {
             let mut reg: D3DKMT_ADAPTERREGISTRYINFO = unsafe { zeroed() };
             query(a.hAdapter, KMTQAITYPE_ADAPTERREGISTRYINFO, &mut reg);
             let mut caps: D3DKMT_ADAPTER_PERFDATACAPS = unsafe { zeroed() };
@@ -146,6 +181,7 @@ impl HardwareProvider for GpuKmt {
                 .map(|r| unsafe { r.AdapterInformation })
                 .map_or((0, 0), |ai| (ai.NodeCount, ai.NbSegments));
             let mut g = Gpu {
+                index: i,
                 h: a.hAdapter,
                 luid: a.AdapterLuid,
                 nodes: info.0,
@@ -159,7 +195,10 @@ impl HardwareProvider for GpuKmt {
                 intel: None,
             };
             g.nv = nv_gpus.iter().position(|b| b.bus == addr.BusNumber).map(|k| nv_gpus.swap_remove(k));
-            g.amd = amd_gpus.iter().position(|b| b.bus == addr.BusNumber).map(|k| amd_gpus.swap_remove(k));
+            if vendor.is_none_or(|v| v == VENDOR_AMD) {
+                let amd_gpus = amd_gpus.get_or_insert_with(AdlxGpu::probe);
+                g.amd = amd_gpus.iter().position(|b| b.bus == addr.BusNumber).map(|k| amd_gpus.swap_remove(k));
+            }
             g.intel = intel_gpus.iter().position(|b| b.bus == addr.BusNumber).map(|k| intel_gpus.swap_remove(k));
             g.vram_segs = (0..info.1)
                 .filter(|&s| {
@@ -171,7 +210,6 @@ impl HardwareProvider for GpuKmt {
                 (0..g.nodes).filter_map(|n| node_perf(g.h, n).map(|p| (n, p.MaxFrequency))).max_by_key(|&(_, f)| f);
             g.core_node = core.filter(|&(_, f)| f > 0).map(|(n, _)| n);
 
-            let i = self.gpus.len();
             let dev = [from_wide(&reg.AdapterString), from_wide(&reg.ChipType)]
                 .into_iter()
                 .find(|s| !s.is_empty())
@@ -201,7 +239,7 @@ impl HardwareProvider for GpuKmt {
                 add("load.core", "GPU Core Load", U::Percent, 0.0, 100.0);
             }
             if !g.vram_segs.is_empty() {
-                let total = vram(&g).1;
+                let total = vram(&g).map_or(0.0, |v| v.1);
                 add("vram.used_mb", "VRAM Used", U::Megabyte, 0.0, total);
                 add("vram.total_mb", "VRAM Total", U::Megabyte, 0.0, total);
             }
@@ -230,7 +268,7 @@ impl HardwareProvider for GpuKmt {
             } else if g.amd.as_ref().is_some_and(AdlxGpu::has_fan_rpm) || g.intel.as_ref().is_some_and(IgclGpu::has_fan_rpm) {
                 add("fan.0.rpm", "GPU Fan Speed", U::Rpm, 0.0, 4000.0);
             }
-            if g.amd.as_ref().is_some_and(AdlxGpu::has_fan_pct) {
+            if g.amd.as_ref().is_some_and(AdlxGpu::has_fan_pct) || g.intel.as_ref().is_some_and(IgclGpu::has_fan_pct) {
                 add("fan.0.percent", "GPU Fan #0", U::Percent, 0.0, 100.0);
             }
             if g.nv.as_ref().is_some_and(NvGpu::has_throttle) || g.intel.as_ref().is_some_and(IgclGpu::has_throttle) {
@@ -244,8 +282,8 @@ impl HardwareProvider for GpuKmt {
 
     fn poll(&mut self, requested: &[SensorId]) -> Readings {
         let mut out = Readings::new();
-        for (i, g) in self.gpus.iter_mut().enumerate() {
-            let prefix = format!("gpu.{i}.");
+        for g in &mut self.gpus {
+            let prefix = format!("gpu.{}.", g.index);
             let metrics: Vec<&str> = requested.iter().filter_map(|id| id.strip_prefix(&prefix)).collect();
             if metrics.is_empty() {
                 g.last_busy = None;
@@ -259,6 +297,8 @@ impl HardwareProvider for GpuKmt {
             if !metrics.contains(&"load.core") {
                 g.last_busy = None;
             }
+            let kmt_temp = pd.filter(|_| g.temp_from_kmt).map(|p| p.Temperature);
+            let kmt_has_temp = core_temp(kmt_temp, || None).is_some();
             let mut mem = None;
             let mut nv_thermals = None;
             let mut nv_throttle = None;
@@ -268,31 +308,37 @@ impl HardwareProvider for GpuKmt {
                 && metrics.iter().any(|m| {
                     matches!(*m, "power" | "temp.hotspot" | "temp.memory" | "fan.0.percent")
                         || (*m == "fan.0.rpm" && !g.fan_from_kmt)
-                        || (*m == "temp.core" && !g.temp_from_kmt)
+                        || (*m == "temp.core" && !kmt_has_temp)
                 });
             let need_intel = g.intel.is_some()
                 && metrics.iter().any(|m| {
-                    matches!(*m, "power" | "temp.memory" | "throttle.thermal" | "throttle.power")
+                    matches!(*m, "power" | "temp.memory" | "fan.0.percent" | "throttle.thermal" | "throttle.power")
                         || (*m == "fan.0.rpm" && !g.fan_from_kmt)
-                        || (*m == "temp.core" && !g.temp_from_kmt)
+                        || (*m == "temp.core" && !kmt_has_temp)
                         || (*m == "clock.core" && g.core_node.is_none())
                 });
             for m in metrics {
                 let v = match m {
-                    "temp.core" if g.temp_from_kmt => pd.map(|p| p.Temperature as f64 / 10.0),
-                    "temp.core" => amd_metrics
-                        .get_or_insert_with(|| need_amd.then(|| g.amd.as_mut().and_then(AdlxGpu::read_metrics)).flatten())
-                        .and_then(|a| a.temp_c)
-                        .or_else(|| {
-                            intel_metrics
-                                .get_or_insert_with(|| {
-                                    need_intel.then(|| g.intel.as_mut().and_then(IgclGpu::read_metrics)).flatten()
-                                })
-                                .and_then(|x| x.gpu_temp)
-                        }),
+                    "temp.core" => core_temp(kmt_temp, || {
+                        amd_metrics
+                            .get_or_insert_with(|| need_amd.then(|| g.amd.as_mut().and_then(AdlxGpu::read_metrics)).flatten())
+                            .and_then(|a| a.temp_c)
+                            .or_else(|| {
+                                intel_metrics
+                                    .get_or_insert_with(|| {
+                                        need_intel.then(|| g.intel.as_mut().and_then(IgclGpu::read_metrics)).flatten()
+                                    })
+                                    .and_then(|x| x.gpu_temp)
+                            })
+                    }),
                     "fan.0.percent" => amd_metrics
                         .get_or_insert_with(|| need_amd.then(|| g.amd.as_mut().and_then(AdlxGpu::read_metrics)).flatten())
-                        .and_then(|a| a.fan_pct),
+                        .and_then(|a| a.fan_pct)
+                        .or_else(|| {
+                            intel_metrics
+                                .get_or_insert_with(|| need_intel.then(|| g.intel.as_mut().and_then(IgclGpu::read_metrics)).flatten())
+                                .and_then(|x| x.fan_pct)
+                        }),
                     "temp.hotspot" => nv_thermals
                         .get_or_insert_with(|| g.nv.as_mut().and_then(NvGpu::read_thermals))
                         .and_then(|t| t.hotspot)
@@ -356,24 +402,23 @@ impl HardwareProvider for GpuKmt {
                         .get_or_insert_with(|| need_intel.then(|| g.intel.as_mut().and_then(IgclGpu::read_metrics)).flatten())
                         .and_then(|x| x.gpu_clock_mhz),
                     "vram.used_mb" | "vram.total_mb" => {
-                        let (used, total) = *mem.get_or_insert_with(|| vram(g));
-                        Some(if m == "vram.used_mb" { used } else { total })
+                        let v = *mem.get_or_insert_with(|| vram(g));
+                        v.map(|(used, total)| if m == "vram.used_mb" { used } else { total })
                     }
                     "load.core" => {
                         // Task Manager semantics: busiest engine over the elapsed wall time (100 ns units).
-                        let now = (Instant::now(), busy_times(g));
-                        let load = g.last_busy.as_ref().and_then(|(t0, b0)| {
-                            let wall = now.0.duration_since(*t0).as_nanos() as f64 / 100.0;
+                        let now = busy_times(g).map(|b| (Instant::now(), b));
+                        let load = now.as_ref().zip(g.last_busy.as_ref()).and_then(|((t1, b1), (t0, b0))| {
+                            let wall = t1.duration_since(*t0).as_nanos() as f64 / 100.0;
                             (wall > 0.0).then(|| {
-                                now.1
-                                    .iter()
+                                b1.iter()
                                     .zip(b0)
                                     .map(|(b, a)| (b - a).max(0) as f64 / wall * 100.0)
                                     .fold(0.0, f64::max)
                                     .min(100.0)
                             })
                         });
-                        g.last_busy = Some(now);
+                        g.last_busy = now;
                         load
                     }
                     _ => None,
@@ -384,5 +429,65 @@ impl HardwareProvider for GpuKmt {
             }
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessHandleCount};
+
+    fn handles() -> u32 {
+        let mut n = 0;
+        unsafe { GetProcessHandleCount(GetCurrentProcess(), &mut n) };
+        n
+    }
+
+    #[test]
+    #[ignore = "counts process handles: run alone, on a PC with the AMD driver installed"]
+    fn reprobe_does_not_grow_handles() {
+        let probe = || GpuKmt::default().probe().map(|d| d.len());
+        for _ in 0..3 {
+            let _ = probe();
+        }
+        let before = handles();
+        for _ in 0..30 {
+            let _ = probe();
+        }
+        let after = handles();
+        println!("handles {before} -> {after}");
+        assert!(after < before + 20, "handles {before} -> {after}");
+    }
+
+    #[test]
+    fn zero_temperature_falls_back_to_the_vendor_reading() {
+        assert_eq!(core_temp(Some(0), || Some(48.0)), Some(48.0));
+        assert_eq!(core_temp(Some(0), || None), None);
+        assert_eq!(core_temp(Some(615), || Some(48.0)), Some(61.5));
+        assert_eq!(core_temp(None, || Some(48.0)), Some(48.0));
+    }
+
+    /// An adapter that stopped answering (driver update, TDR, disabled): no reading, not a zero.
+    #[test]
+    fn dead_adapter_reports_no_vram_or_load() {
+        let g = Gpu {
+            index: 0,
+            h: 0,
+            luid: LUID { LowPart: u32::MAX, HighPart: -1 },
+            nodes: 2,
+            core_node: None,
+            vram_segs: vec![0],
+            last_busy: None,
+            fan_from_kmt: false,
+            temp_from_kmt: false,
+            nv: None,
+            amd: None,
+            intel: None,
+        };
+        let mut p = GpuKmt { gpus: vec![g] };
+        let ids: Vec<SensorId> = ["load.core", "vram.used_mb", "vram.total_mb"].map(|m| format!("gpu.0.{m}")).into();
+        p.poll(&ids);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert_eq!(p.poll(&ids), Readings::new());
     }
 }

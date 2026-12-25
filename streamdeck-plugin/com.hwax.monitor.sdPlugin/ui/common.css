@@ -1,0 +1,12 @@
+html,body{margin:0;background:#2d2d2d;color:#d8d8d8;font:11px/1.2 "Segoe UI",Arial,sans-serif}
+.r{display:flex;align-items:center;min-height:30px;padding:0 8px}
+.r>label{flex:0 0 76px;color:#969696}
+.r>.c{flex:1;min-width:0;display:flex;gap:4px}
+select,input[type=text],input[type=number],button{flex:1;min-width:0;box-sizing:border-box;height:24px;background:#3d3d3d;color:#d8d8d8;border:0;border-radius:3px;padding:0 6px;font:inherit}
+input[type=color]{width:44px;height:24px;padding:0;background:#3d3d3d;border:0;border-radius:3px}
+button{flex:0 0 auto;cursor:pointer}
+button:hover,select:hover,input:hover{background:#4a4a4a}
+:focus-visible{outline:1px solid #4fa3ff}
+#note{display:none;margin:4px 8px;padding:6px 8px;background:#3a2f2f;border-radius:3px;color:#f0b4b4;align-items:center;gap:6px;justify-content:space-between}
+.u{flex:0 0 30px;align-self:center;color:#969696}
+.s{min-height:0;padding-bottom:8px}

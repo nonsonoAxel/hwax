@@ -1,5 +1,6 @@
 use hwax_protocol::DaemonSettings;
 use std::fs;
+use std::io::Write;
 use crate::providers::wide;
 use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -28,7 +29,24 @@ fn path() -> PathBuf {
 }
 
 pub fn load() -> DaemonSettings {
-    fs::read_to_string(path()).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
+    let p = path();
+    let Ok(text) = fs::read_to_string(&p) else { return DaemonSettings::default() };
+    parse(&text).unwrap_or_else(|e| {
+        warn!(error = %e, path = %p.display(), "settings file not readable: using defaults (external access and PawnIO on)");
+        DaemonSettings::default()
+    })
+}
+
+/// Notepad and PowerShell may save the file with a byte-order mark.
+fn parse(text: &str) -> serde_json::Result<DaemonSettings> {
+    serde_json::from_str(text.trim_start_matches('\u{feff}'))
+}
+
+/// On disk before the rename: after a power cut the settings are the old ones or the new ones, never an empty file.
+fn write_synced(p: &Path, data: &[u8]) -> std::io::Result<()> {
+    let mut f = fs::File::create(p)?;
+    f.write_all(data)?;
+    f.sync_all()
 }
 
 static SAVE_DISABLED: AtomicBool = AtomicBool::new(false);
@@ -47,7 +65,7 @@ pub fn save(s: &DaemonSettings) {
     let p = path();
     let tmp = p.with_extension("json.tmp");
     let res = fs::create_dir_all(data_dir())
-        .and_then(|()| fs::write(&tmp, serde_json::to_vec_pretty(s).unwrap_or_default()))
+        .and_then(|()| write_synced(&tmp, &serde_json::to_vec_pretty(s).unwrap_or_default()))
         .and_then(|()| fs::rename(&tmp, &p));
     if let Err(e) = res {
         warn!(error = %e, path = %p.display(), "settings not saved (kept in memory)");
@@ -195,6 +213,14 @@ mod tests {
     fn junction(link: &Path, target: &Path) {
         let out = std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(link).arg(target).output().unwrap();
         assert!(out.status.success(), "{out:?}");
+    }
+
+    #[test]
+    fn byte_order_mark_does_not_reset_settings() {
+        let s = DaemonSettings { external_access: false, pawnio_enabled: false };
+        let json = serde_json::to_string(&s).unwrap();
+        assert_eq!(parse(&format!("\u{feff}{json}")).unwrap(), s);
+        assert!(parse("").is_err());
     }
 
     #[test]

@@ -28,6 +28,11 @@ pub fn spawn(wake: crate::shell::Waker) -> (Sender<ClientMessage>, Sender<()>, R
     let (cmd_tx, cmd_rx) = channel();
     let (kick_tx, kick_rx) = channel();
     let (ev_tx, ev_rx) = channel();
+    if cfg!(test) {
+        // Tests must not reach the service installed on this PC: leave the channels open and silent.
+        std::mem::forget((cmd_rx, kick_rx, ev_tx));
+        return (cmd_tx, kick_tx, ev_rx);
+    }
     thread::Builder::new()
         .name("ws-client".into())
         .spawn(move || run(&wake, &cmd_rx, &kick_rx, &ev_tx))

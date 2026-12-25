@@ -97,7 +97,7 @@ enum Kind {
 }
 
 #[derive(Clone, Copy, PartialEq)]
-enum Controller {
+pub(super) enum Controller {
     Piix4,
     I801,
 }
@@ -116,7 +116,7 @@ impl Controller {
 }
 
 /// Both modules share the `ioctl_smbus_xfer` ABI: in [addr, read(1)/write(0), command, protocol], out [byte].
-struct Smbus(Module, Controller);
+pub(super) struct Smbus(pub(super) Module, pub(super) Controller);
 
 impl Smbus {
     fn open(c: Controller) -> Result<Self> {
@@ -179,23 +179,8 @@ pub struct Dimm {
     hubs: Vec<(SensorId, u8, Kind)>,
 }
 
-impl HardwareProvider for Dimm {
-    fn name(&self) -> &'static str {
-        NAME
-    }
-
-    fn probe(&mut self) -> Result<Vec<SensorDescriptor>> {
-        report::reset(Section::Smbus);
-        let lock = IsaLock::new(SMBUS_MUTEX).ok_or_else(|| anyhow::anyhow!("SMBus mutex unavailable"))?;
-        let controller = Controller::for_cpu();
-        let (module, path) = match controller {
-            Controller::Piix4 => ("SmbusPIIX4", "PIIX4 (AMD FCH)"),
-            Controller::I801 => ("SmbusI801", "I801 (Intel PCH)"),
-        };
-        report::add(Section::Smbus, format!("SMBus controller: {path}"));
-        let bus = Smbus::open(controller).inspect_err(|e| report::module(Section::Smbus, module, Some(e)))?;
-        report::module(Section::Smbus, module, None);
-        let dev = super::memory::status_device();
+impl Dimm {
+    pub(super) fn probe_with(&mut self, bus: Smbus, lock: IsaLock, dev: &str) -> Result<Vec<SensorDescriptor>> {
         let mut out = Vec::new();
         {
             let _g = lock.hold().ok_or_else(|| anyhow::anyhow!("SMBus busy"))?;
@@ -210,7 +195,7 @@ impl HardwareProvider for Dimm {
                 if ts_on && bus.temp(addr, Kind::Ddr5).is_some() {
                     let id = format!("ram.dimm.{}.temp", addr - 0x50);
                     let name = format!("DIMM {} Temperature", addr - 0x50 + 1);
-                    out.push(desc(id.clone(), &dev, &name, Cat, U::Celsius, 20.0, 95.0));
+                    out.push(desc(id.clone(), dev, &name, Cat, U::Celsius, 20.0, 95.0));
                     self.hubs.push((id, addr, Kind::Ddr5));
                     report::add(Section::Smbus, format!("SMBus {addr:#04x}: DDR5 SPD5118 hub, temperature read"));
                 } else if spd5118 {
@@ -231,7 +216,7 @@ impl HardwareProvider for Dimm {
                         report::add(Section::Smbus, format!("SMBus {addr:#04x}: DDR4 temperature sensor, temperature read"));
                         let id = format!("ram.dimm.{}.temp", addr - 0x18);
                         let name = format!("DIMM {} Temperature", addr - 0x18 + 1);
-                        out.push(desc(id.clone(), &dev, &name, Cat, U::Celsius, 20.0, 95.0));
+                        out.push(desc(id.clone(), dev, &name, Cat, U::Celsius, 20.0, 95.0));
                         self.hubs.push((id, addr, Kind::Ddr4));
                     }
                 }
@@ -242,6 +227,26 @@ impl HardwareProvider for Dimm {
         }
         self.io = Some((bus, lock));
         Ok(out)
+    }
+}
+
+impl HardwareProvider for Dimm {
+    fn name(&self) -> &'static str {
+        NAME
+    }
+
+    fn probe(&mut self) -> Result<Vec<SensorDescriptor>> {
+        report::reset(Section::Smbus);
+        let lock = IsaLock::new(SMBUS_MUTEX).ok_or_else(|| anyhow::anyhow!("SMBus mutex unavailable"))?;
+        let controller = Controller::for_cpu();
+        let (module, path) = match controller {
+            Controller::Piix4 => ("SmbusPIIX4", "PIIX4 (AMD FCH)"),
+            Controller::I801 => ("SmbusI801", "I801 (Intel PCH)"),
+        };
+        report::add(Section::Smbus, format!("SMBus controller: {path}"));
+        let bus = Smbus::open(controller).inspect_err(|e| report::module(Section::Smbus, module, Some(e)))?;
+        report::module(Section::Smbus, module, None);
+        self.probe_with(bus, lock, &super::memory::status_device())
     }
 
     fn poll(&mut self, requested: &[SensorId]) -> Readings {

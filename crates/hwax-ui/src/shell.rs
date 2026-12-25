@@ -180,6 +180,12 @@ fn set_window_alpha(window: &Window, alpha: Option<u8>) {
     }
 }
 
+/// Logic without a ui pass (hidden or minimized window). Returns what it asked the platform to do (clipboard).
+pub(crate) fn logic_only(ctx: &egui::Context, logic: impl FnOnce(&egui::Context)) -> Vec<egui::OutputCommand> {
+    // `run_logic` forgets the repaint requests already served; without it egui never forwards the same delay twice.
+    ctx.run_logic(&egui::RawInput::default(), logic).platform_output.commands
+}
+
 impl<A: App> Shell<A> {
     fn minimized(&self) -> bool {
         self.hidden
@@ -300,10 +306,14 @@ impl<A: App> Shell<A> {
                 g.window.set_resizable(true);
                 g.window.set_min_inner_size(Some(LogicalSize::new(self.opts.min_size[0], self.opts.min_size[1])));
                 if let Some(saved) = self.saved_normal.take() {
-                    let _ = g.window.request_inner_size(saved.size);
+                    // Move first: crossing to a monitor with another scale rescales the size (winit, `WM_DPICHANGED`).
                     if let Some(pos) = saved.pos {
-                        g.window.set_outer_position(pos);
+                        // Its monitor may have been unplugged while the widget was up.
+                        let mons = monitor_rects(g.window.available_monitors());
+                        let [x, y] = crate::model::restore_pos([pos.x, pos.y], [saved.size.width, saved.size.height], &mons);
+                        g.window.set_outer_position(PhysicalPosition::new(x, y));
                     }
+                    let _ = g.window.request_inner_size(saved.size);
                     if saved.maximized {
                         g.window.set_maximized(true);
                     }
@@ -318,7 +328,18 @@ impl<A: App> Shell<A> {
 
     fn frame(&mut self) {
         let minimized = self.minimized();
-        self.app.logic(&self.ctx, minimized);
+        if minimized {
+            let app = &mut self.app;
+            let commands = logic_only(&self.ctx, |ctx| app.logic(ctx, true));
+            // The clipboard needs no visible window; waiting for a ui pass would delay it until the window is opened.
+            for c in commands {
+                if let (egui::OutputCommand::CopyText(text), Some(g)) = (c, self.gfx.as_mut()) {
+                    g.state.set_clipboard_text(text);
+                }
+            }
+        } else {
+            self.app.logic(&self.ctx, false);
+        }
         let st = self.app.tray();
         if let Some(t) = &mut self.tray {
             t.update(st);
@@ -470,7 +491,8 @@ impl<A: App> ApplicationHandler<Ev> for Shell<A> {
             Ev::Show => self.show(),
             Ev::ToggleWidget => {
                 self.app.on_toggle_widget();
-                if self.hidden {
+                // Also when minimized: resizing a minimized window does not stick, restoring brings the old frame back.
+                if self.minimized() {
                     self.show();
                 }
                 self.sync_window();
@@ -523,6 +545,31 @@ impl<A: App> ApplicationHandler<Ev> for Shell<A> {
             }
             Some(at) => el.set_control_flow(ControlFlow::WaitUntil(at)),
             None => el.set_control_flow(ControlFlow::Wait),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// A timer asked for by `logic` must reach the event loop every time, not only the first.
+    #[test]
+    fn hidden_logic_can_ask_for_the_same_timer_again() {
+        let ctx = egui::Context::default();
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let seen = wakes.clone();
+        ctx.set_request_repaint_callback(move |info| {
+            if !info.delay.is_zero() {
+                seen.fetch_add(1, Ordering::Relaxed);
+            }
+        });
+        // A new context owes one immediate repaint: let it pass.
+        logic_only(&ctx, |_| {});
+        for n in 1..=3 {
+            logic_only(&ctx, |ctx| ctx.request_repaint_after(std::time::Duration::from_secs(1)));
+            assert_eq!(wakes.load(Ordering::Relaxed), n);
         }
     }
 }

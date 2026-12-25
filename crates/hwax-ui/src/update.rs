@@ -7,6 +7,7 @@ use core::ptr::{null, null_mut};
 use std::fs::File;
 use std::io::{Read, Write};
 use std::os::windows::fs::OpenOptionsExt;
+use std::path::Path;
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::time::Duration;
 use windows_sys::Win32::Networking::WinHttp::{
@@ -27,6 +28,8 @@ const API_PATH: &str = "/repos/nonsonoAxel/hwax/releases/latest";
 const URL_PREFIX: &str = "https://github.com/nonsonoAxel/hwax/";
 const ASSET_PREFIX: &str = "https://github.com/nonsonoAxel/hwax/releases/download/";
 const EVERY: Duration = Duration::from_secs(24 * 3600);
+/// Delays after failed checks (the network is often not up at logon); the last one repeats.
+const RETRY: [Duration; 3] = [Duration::from_secs(300), Duration::from_secs(900), Duration::from_secs(3600)];
 const TIMEOUT_MS: i32 = 10_000;
 const MAX_BODY: usize = 1 << 20;
 const MAX_DOWNLOAD: u64 = 256 << 20;
@@ -69,24 +72,30 @@ pub struct Updater {
 }
 
 impl Updater {
-    /// Checks now if `on`, then every 24 h while enabled; sleeps in `recv_timeout`, so no polling. Ends when dropped.
+    /// Checks now if `on`, then every 24 h while enabled (sooner after a failure, see `RETRY`); sleeps in `recv_timeout`, so no polling. Ends when dropped.
     pub fn spawn(on: bool, wake: Waker, quit: Waker) -> Updater {
         let (kick, kick_rx) = channel::<bool>();
         let (tx, rx) = channel();
         let (thread_tx, thread_wake) = (tx.clone(), wake.clone());
         let _ = std::thread::Builder::new().name("update-check".into()).spawn(move || {
-            let mut on = on;
+            let (mut on, mut failures) = (on, 0usize);
             loop {
                 if on {
-                    if let Some(r) = check() {
-                        if thread_tx.send(Msg::Release(r)).is_err() {
-                            return;
+                    match check() {
+                        Ok(found) => {
+                            failures = 0;
+                            if let Some(r) = found {
+                                if thread_tx.send(Msg::Release(r)).is_err() {
+                                    return;
+                                }
+                                thread_wake();
+                            }
                         }
-                        thread_wake();
+                        Err(()) => failures = failures.saturating_add(1),
                     }
                 }
-                match kick_rx.recv_timeout(EVERY) {
-                    Ok(v) => on = v,
+                match kick_rx.recv_timeout(next_check(failures)) {
+                    Ok(v) => (on, failures) = (v, 0),
                     Err(RecvTimeoutError::Timeout) => {}
                     Err(RecvTimeoutError::Disconnected) => return,
                 }
@@ -187,17 +196,33 @@ fn release(tag: &str, url: &str, v: &serde_json::Value) -> Option<Release> {
     (url.starts_with(URL_PREFIX) && is_newer(version, env!("CARGO_PKG_VERSION"))).then(|| Release { version: version.into(), url: url.into(), asset: asset(v, version) })
 }
 
-fn check() -> Option<Release> {
-    let v: serde_json::Value = serde_json::from_slice(&get("api.github.com", API_PATH)?).ok()?;
-    release(v.get("tag_name")?.as_str()?, v.get("html_url")?.as_str()?, &v)
+fn next_check(failures: usize) -> Duration {
+    failures.checked_sub(1).map_or(EVERY, |i| RETRY[i.min(RETRY.len() - 1)])
+}
+
+/// `Err` = no usable answer (retry soon); `Ok(None)` = answered, nothing newer.
+fn latest(body: Option<Vec<u8>>) -> Result<Option<Release>, ()> {
+    let v: serde_json::Value = serde_json::from_slice(&body.ok_or(())?).map_err(|_| ())?;
+    let field = |k| v.get(k).and_then(serde_json::Value::as_str).ok_or(());
+    Ok(release(field("tag_name")?, field("html_url")?, &v))
+}
+
+fn check() -> Result<Option<Release>, ()> {
+    latest(get("api.github.com", API_PATH))
+}
+
+/// Hands `then` a file created here and removes it if `then` fails; a file that could not be created is not touched.
+fn with_new_file(path: &Path, then: impl FnOnce(File) -> Result<(), String>) -> Result<(), String> {
+    let f = File::options().write(true).create_new(true).open(path).map_err(|e| (tr().temp_file)(&e.to_string()))?;
+    then(f).inspect_err(|_| {
+        let _ = std::fs::remove_file(path);
+    })
 }
 
 fn download_and_launch(asset: &Asset, version: &str, progress: impl Fn(u8)) -> Result<(), String> {
     let path = std::env::temp_dir().join(format!("HWAX-Setup-{version}.exe"));
     let _ = std::fs::remove_file(&path);
-    let io = |e: std::io::Error| (tr().temp_file)(&e.to_string());
-    {
-        let mut f = File::options().write(true).create_new(true).open(&path).map_err(io)?;
+    with_new_file(&path, |mut f| {
         let (mut got, mut last) = (0u64, 255u8);
         let path_part = &asset.url["https://github.com".len()..];
         fetch("github.com", path_part, "Accept: application/octet-stream", |chunk, total| {
@@ -209,19 +234,18 @@ fn download_and_launch(asset: &Asset, version: &str, progress: impl Fn(u8)) -> R
             got <= MAX_DOWNLOAD && f.write_all(chunk).is_ok()
         })
         .map_err(|e| (tr().download_failed)(e))?;
-    }
-    // Reopened with writers denied, hashed through this very handle and kept open until the installer has started: the verified bytes are the executed bytes.
-    let mut f = File::options().read(true).share_mode(FILE_SHARE_READ).open(&path).map_err(io)?;
-    if sha256_hex(&mut f).as_deref() != Some(asset.sha256.as_str()) {
         drop(f);
-        let _ = std::fs::remove_file(&path);
-        return Err(tr().hash_failed.into());
-    }
-    if exec(&path.to_string_lossy(), Some(INSTALL_ARGS)) {
-        Ok(())
-    } else {
-        Err(tr().not_launched.into())
-    }
+        // Reopened with writers denied, hashed through this very handle and kept open until the installer has started: the verified bytes are the executed bytes.
+        let mut f = File::options().read(true).share_mode(FILE_SHARE_READ).open(&path).map_err(|e| (tr().temp_file)(&e.to_string()))?;
+        if sha256_hex(&mut f).as_deref() != Some(asset.sha256.as_str()) {
+            return Err(tr().hash_failed.into());
+        }
+        if exec(&path.to_string_lossy(), Some(INSTALL_ARGS)) {
+            Ok(())
+        } else {
+            Err(tr().not_launched.into())
+        }
+    })
 }
 
 pub(crate) fn sha256_hex(r: &mut impl Read) -> Option<String> {
@@ -346,6 +370,35 @@ mod tests {
             assert!(asset(&rel(name, url, &digest), "99.0.0").is_none(), "{name} {url} {digest}");
         }
         assert!(asset(&rel("HWAX-Setup-..\\x.exe", ok, &format!("sha256:{hex}")), "..\\x").is_none());
+    }
+
+    #[test]
+    fn failed_checks_retry_sooner_with_growing_delay() {
+        let secs: Vec<u64> = (0..6).map(|n| next_check(n).as_secs()).collect();
+        assert_eq!(secs, [86400, 300, 900, 3600, 3600, 3600]);
+        assert!(latest(None).is_err());
+        assert!(latest(Some(b"<html>".to_vec())).is_err());
+        assert!(latest(Some(br#"{"message":"rate limit"}"#.to_vec())).is_err());
+        let current = br#"{"tag_name":"v0.0.1","html_url":"https://github.com/nonsonoAxel/hwax/releases/tag/v0.0.1"}"#;
+        assert!(matches!(latest(Some(current.to_vec())), Ok(None)));
+    }
+
+    #[test]
+    fn failed_download_leaves_no_file_and_touches_no_other() {
+        let path = std::env::temp_dir().join(format!("hwax-test-dl-{}.bin", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let partial = |mut f: File| {
+            f.write_all(b"half").unwrap();
+            Err("cut".to_string())
+        };
+        assert!(with_new_file(&path, partial).is_err());
+        assert!(!path.exists());
+        std::fs::write(&path, b"mine").unwrap();
+        assert!(with_new_file(&path, |_| Ok(())).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"mine");
+        std::fs::remove_file(&path).unwrap();
+        assert!(with_new_file(&path, |_| Ok(())).is_ok() && path.exists());
+        std::fs::remove_file(&path).unwrap();
     }
 
     #[test]

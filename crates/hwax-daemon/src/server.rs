@@ -1,4 +1,5 @@
 use crate::subscription::{ClientId, Hub, Registration};
+use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
 use hwax_protocol::{ClientMessage, ErrorCode, ServerMessage, CLOSE_ACCESS_DISABLED, DIAGNOSTICS_QUERY, UI_CLIENT_QUERY, WS_PATH};
 use std::net::SocketAddr;
@@ -11,6 +12,7 @@ use tokio_tungstenite::tungstenite::http::StatusCode;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::protocol::{CloseFrame, WebSocketConfig};
 use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::WebSocketStream;
 use tracing::{debug, info, warn};
 
 const MAX_CLIENTS: usize = 64;
@@ -109,6 +111,24 @@ fn handle_text(hub: &Hub, id: ClientId, ui: bool, text: &str) -> Option<ServerMe
     }
 }
 
+/// Tells a client that external access is disabled and closes. Reads until the client closes too: dropping a socket
+/// with unread data resets the connection on Windows, and the client would lose the close code.
+async fn dismiss(
+    sink: &mut SplitSink<WebSocketStream<TcpStream>, Message>,
+    source: &mut SplitStream<WebSocketStream<TcpStream>>,
+    hub: &Hub,
+) -> anyhow::Result<()> {
+    let bye = async {
+        sink.send(Message::text(serde_json::to_string(&hub.access_disabled_message())?)).await?;
+        let frame = CloseFrame { code: CloseCode::from(CLOSE_ACCESS_DISABLED), reason: "external access disabled".into() };
+        sink.send(Message::Close(Some(frame))).await?;
+        while let Some(Ok(_)) = source.next().await {}
+        anyhow::Ok(())
+    };
+    // A stalled client does not get to hold the connection open.
+    tokio::time::timeout(Duration::from_secs(1), bye).await.unwrap_or(Ok(()))
+}
+
 async fn handle(stream: TcpStream, peer: SocketAddr, hub: &Hub) -> anyhow::Result<()> {
     stream.set_nodelay(true)?;
     let cfg = WebSocketConfig::default().max_message_size(Some(MAX_MESSAGE)).max_frame_size(Some(MAX_MESSAGE));
@@ -123,16 +143,11 @@ async fn handle(stream: TcpStream, peer: SocketAddr, hub: &Hub) -> anyhow::Resul
     let ws = tokio::time::timeout(HANDSHAKE_TIMEOUT, tokio_tungstenite::accept_hdr_async_with_config(stream, callback, Some(cfg)))
         .await??;
     let (mut sink, mut source) = ws.split();
-    let close_disabled = || {
-        Message::Close(Some(CloseFrame { code: CloseCode::from(CLOSE_ACCESS_DISABLED), reason: "external access disabled".into() }))
-    };
     if !ui && !hub.settings().external_access {
         debug!(%peer, "external client refused: access disabled");
-        sink.send(Message::text(serde_json::to_string(&hub.access_disabled_message())?)).await?;
-        sink.send(close_disabled()).await?;
-        return Ok(());
+        return dismiss(&mut sink, &mut source, hub).await;
     }
-    let Registration { id, tx, mut rx, kicked } = hub.register(ui, diagnostics);
+    let Registration { id, tx, mut rx, kicked, catalog_changed } = hub.register(ui, diagnostics);
     info!(client = id, %peer, ui, "client connected");
     tx.send(hub.status_message()).await?;
     if diagnostics {
@@ -140,8 +155,19 @@ async fn handle(stream: TcpStream, peer: SocketAddr, hub: &Hub) -> anyhow::Resul
     }
 
     let writer = async {
-        while let Some(m) = rx.recv().await {
-            sink.send(Message::text(serde_json::to_string(&m)?)).await?;
+        loop {
+            // Queue first: a list still waiting there is older than the one a change sends.
+            let batch = tokio::select! {
+                biased;
+                m = rx.recv() => match m {
+                    Some(m) => vec![m],
+                    None => break,
+                },
+                () = catalog_changed.notified() => hub.catalog_update(id),
+            };
+            for m in batch {
+                sink.send(Message::text(serde_json::to_string(&m)?)).await?;
+            }
         }
         anyhow::Ok(())
     };
@@ -184,13 +210,7 @@ async fn handle(stream: TcpStream, peer: SocketAddr, hub: &Hub) -> anyhow::Resul
     };
     hub.unregister(id);
     if kick {
-        let bye = async {
-            sink.send(Message::text(serde_json::to_string(&hub.access_disabled_message())?)).await?;
-            sink.send(close_disabled()).await?;
-            anyhow::Ok(())
-        };
-        // A stalled client does not get to hold the connection open.
-        let _ = tokio::time::timeout(Duration::from_secs(1), bye).await;
+        let _ = dismiss(&mut sink, &mut source, hub).await;
     }
     let _ = tokio::time::timeout(Duration::from_secs(1), sink.close()).await;
     info!(client = id, "client disconnected");
@@ -200,7 +220,8 @@ async fn handle(stream: TcpStream, peer: SocketAddr, hub: &Hub) -> anyhow::Resul
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hwax_protocol::{DaemonSettings, KernelStatus};
+    use hwax_protocol::{DaemonSettings, KernelStatus, SensorCategory, SensorDescriptor, SensorUnit};
+    use std::time::Instant;
 
     /// Switching external access off must cut off a connected client even if it never drains its queue.
     #[tokio::test]
@@ -246,6 +267,71 @@ mod tests {
         assert!(!ui_conn.is_finished());
     }
 
+    /// A client whose queue is full when the hardware changes must still get the new list once it drains.
+    #[tokio::test]
+    async fn a_stalled_client_gets_the_new_sensor_list_once_it_drains() {
+        let hub = Arc::new(Hub::new(Vec::new(), KernelStatus::Active { driver: "pawnio".into() }, DaemonSettings::default()));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (client, server) = tokio::join!(TcpStream::connect(addr), listener.accept());
+        let (stream, peer) = server.unwrap();
+        let served = hub.clone();
+        tokio::spawn(async move { handle(stream, peer, &served).await });
+        let mut client = tokio_tungstenite::client_async(format!("ws://{addr}{WS_PATH}"), client.unwrap()).await.unwrap().0;
+        client.next().await.unwrap().unwrap();
+
+        // Single-threaded runtime: the connection task cannot drain anything between these two calls.
+        while hub.fill_queues() {}
+        let added = SensorDescriptor {
+            id: "new.0.x".into(),
+            device: "d".into(),
+            name: "x".into(),
+            category: SensorCategory::Cpu,
+            unit: SensorUnit::Percent,
+            min_expected: 0.0,
+            max_expected: 100.0,
+        };
+        hub.set_catalog(vec![added], KernelStatus::Active { driver: "pawnio".into() }, Vec::new());
+
+        let until_list = async {
+            while !client.next().await.unwrap().unwrap().to_text().unwrap().contains("new.0.x") {}
+        };
+        tokio::time::timeout(Duration::from_secs(3), until_list).await.expect("new sensor list lost");
+    }
+
+    /// A client that sends its requests on open (the plugin does) must still learn why it is being disconnected:
+    /// dropping the socket with that request unread resets the connection, which discards the close frame.
+    #[tokio::test]
+    async fn refused_client_that_already_sent_a_request_still_gets_the_close_code() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let settings = DaemonSettings { external_access: false, ..Default::default() };
+        let hub = Arc::new(Hub::new(Vec::new(), KernelStatus::Active { driver: "pawnio".into() }, settings));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (client, server) = tokio::join!(TcpStream::connect(addr), listener.accept());
+        let (mut client, (stream, peer)) = (client.unwrap(), server.unwrap());
+        let conn = tokio::spawn(async move { handle(stream, peer, &hub).await });
+        // Raw socket: nothing is read into user space before the request goes out.
+        let upgrade = format!(
+            "GET {WS_PATH} HTTP/1.1\r\nHost: {addr}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\
+             Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+        );
+        client.write_all(upgrade.as_bytes()).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        // Masked (zero key) text frame.
+        let request = br#"{"op":"sensors.list"}"#;
+        let mut frame = vec![0x81, 0x80 | request.len() as u8, 0, 0, 0, 0];
+        frame.extend_from_slice(request);
+        client.write_all(&frame).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        let mut received = Vec::new();
+        client.read_to_end(&mut received).await.expect("connection reset");
+        assert!(received.windows(2).any(|w| w == CLOSE_ACCESS_DISABLED.to_be_bytes()), "no close code");
+        drop(client);
+        tokio::time::timeout(Duration::from_secs(3), conn).await.unwrap().unwrap().unwrap();
+    }
+
     #[test]
     fn origin_policy() {
         for ok in ["http://localhost", "http://localhost:5173", "https://127.0.0.1:8443", "http://[::1]:3000"] {
@@ -261,6 +347,89 @@ mod tests {
             "http://localhost:",
         ] {
             assert!(!origin_allowed(bad), "{bad}");
+        }
+    }
+
+    /// Seeded, deterministic: mangled and hostile messages from several clients, with disconnects and time passing.
+    #[test]
+    fn fuzz_messages_and_client_state() {
+        crate::settings::disable_save();
+        let ids = ["a.0.x", "a.0.y", "b.0.z"];
+        let descriptors = ids
+            .iter()
+            .map(|id| SensorDescriptor {
+                id: id.to_string(),
+                device: "d".into(),
+                name: id.to_string(),
+                category: SensorCategory::Cpu,
+                unit: SensorUnit::Percent,
+                min_expected: 0.0,
+                max_expected: 100.0,
+            })
+            .collect();
+        let hub = Hub::new(descriptors, KernelStatus::Active { driver: "pawnio".into() }, DaemonSettings::default());
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut rnd = move |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        const TEMPLATES: [&str; 6] = [
+            r#"{"op":"sensors.list"}"#,
+            r#"{"op":"sensors.refresh"}"#,
+            r#"{"op":"subscribe","interval_ms":N,"sensors":S}"#,
+            r#"{"op":"subscribe","sensors":S,"extra":{"future":[1,2]}}"#,
+            r#"{"op":"settings.get"}"#,
+            r#"{"op":"settings.set","external_access":true,"pawnio_enabled":false}"#,
+        ];
+        const NUMBERS: [&str; 9] = ["0", "1", "250", "1000", "18446744073709551615", "18446744073709551616", "-1", "1e400", "null"];
+        const BYTES: &[u8] = b"{}[]\",:0123456789.eE+-\\ aop";
+        let mut now = Instant::now();
+        let mut clients = Vec::new();
+        for round in 0..40_000 {
+            if clients.len() < 2 || (clients.len() < 8 && rnd(20) == 0) {
+                clients.push((hub.register(rnd(3) == 0, false), rnd(3) == 0));
+            } else if rnd(30) == 0 {
+                let (c, _) = clients.swap_remove(rnd(clients.len()));
+                hub.unregister(c.id);
+            }
+            let list: Vec<String> = (0..rnd(6))
+                .map(|_| if rnd(4) == 0 { format!("\"nope.{}\"", rnd(100)) } else { format!("\"{}\"", ids[rnd(ids.len())]) })
+                .collect();
+            let mut text = TEMPLATES[rnd(TEMPLATES.len())]
+                .replace('N', NUMBERS[rnd(NUMBERS.len())])
+                .replace('S', &format!("[{}]", list.join(",")))
+                .into_bytes();
+            if rnd(2) == 0 {
+                for _ in 0..rnd(5) + 1 {
+                    let at = rnd(text.len() + 1);
+                    match rnd(3) {
+                        0 => text.insert(at, BYTES[rnd(BYTES.len())]),
+                        1 => text.truncate(at),
+                        _ => {
+                            if let Some(b) = text.get_mut(at) {
+                                *b = BYTES[rnd(BYTES.len())];
+                            }
+                        }
+                    }
+                }
+            }
+            let text = match round % 1000 {
+                7 => "[".repeat(MAX_MESSAGE),
+                8 => format!(r#"{{"op":"subscribe","sensors":{}"#, r#"{"a":"#.repeat(10_000)),
+                9 => format!(r#"{{"op":"subscribe","sensors":[{}"a.0.x"]}}"#, r#""a.0.x","#.repeat(8_000)),
+                10 => format!(r#"{{"op":"subscribe","sensors":[{}"a.0.x"]}}"#, (0..5_000).map(|i| format!("\"{i}\",")).collect::<String>()),
+                _ => String::from_utf8_lossy(&text).into_owned(),
+            };
+            let at = rnd(clients.len());
+            let (client, ui) = &mut clients[at];
+            if let Some(reply) = handle_text(&hub, client.id, *ui, &text) {
+                serde_json::to_string(&reply).unwrap();
+            }
+            while client.rx.try_recv().is_ok() {}
+            now += Duration::from_millis(rnd(400) as u64);
+            hub.step_and_check(now);
         }
     }
 

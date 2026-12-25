@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { alertColor, escapeXml, formatValue, fraction, renderKey, renderStrip, renderSvg, sparkline, truncate } from "../src/lib/render.ts";
+import { alertColor, rawLimit, escapeXml, formatValue, fraction, renderGroupSvg, renderKey, renderStrip, renderSvg, sparkline, truncate } from "../src/lib/render.ts";
 
 const base = { label: "CPU", value: 42, unit: "Percent" as const, min: 0, max: 100, accent: "#4FA3FF" };
 
@@ -62,7 +62,8 @@ test("sparkline with <2 points / range expansion", () => {
 });
 
 test("states", () => {
-  assert.ok(renderSvg({ state: "no-sensor" }).includes("Seleziona"));
+  assert.ok(renderSvg({ state: "no-sensor" }).includes("Select"));
+  assert.ok(renderSvg({ state: "no-sensor", italian: true }).includes("Seleziona"));
   const off = renderSvg({ ...base, state: "offline" });
   assert.ok(off.includes("HWAX offline") && off.includes('opacity="0.5"'));
   assert.ok(renderSvg({ ...base, state: "waiting" }).includes("—"));
@@ -75,7 +76,8 @@ test("data uri", () => {
 });
 
 test("disabled state", () => {
-  const s = renderSvg({ label: "CPU", state: "disabled" });
+  assert.match(renderSvg({ label: "CPU", state: "disabled" }), /turned off/);
+  const s = renderSvg({ label: "CPU", state: "disabled", italian: true });
   assert.match(s, /Accesso/);
   assert.match(s, /disattivato/);
 });
@@ -87,6 +89,23 @@ test("alert thresholds", () => {
   assert.equal(alertColor(95, undefined, 90), "#FF4D4F");
   assert.equal(alertColor(95), undefined);
   assert.equal(alertColor(undefined, 0, 0), undefined);
+});
+
+test("thresholds are in the unit shown on the key", () => {
+  assert.equal(alertColor(7.2 * 1024, 12, 16, "Megabyte"), undefined);
+  assert.equal(alertColor(12.5 * 1024, 12, 16, "Megabyte"), "#FFB020");
+  assert.equal(alertColor(16 * 1024, 12, 16, "Megabyte"), "#FF4D4F");
+  assert.equal(alertColor(7.2 * 1024, 12288, 16384, "Megabyte"), undefined); // saved in MB by an earlier version
+  assert.equal(alertColor(13000, 12288, 16384, "Megabyte"), "#FFB020");
+  assert.deepEqual([rawLimit(5.2, "Mhz"), rawLimit(5200, "Mhz")], [5200, 5200]);
+  assert.deepEqual([rawLimit(50, "Kbps"), rawLimit(51200, "Kbps")], [51200, 51200]);
+  assert.deepEqual([rawLimit(80, "Celsius"), rawLimit(12, "Gigabyte"), rawLimit(undefined, "Mhz")], [80, 12, undefined]);
+  const vram = { ...base, value: 7.2 * 1024, unit: "Megabyte" as const, mode: "bar" as const, warn: 12, crit: 16 };
+  assert.ok(!/#FF4D4F|#FFB020/.test(renderSvg(vram)));
+  assert.ok(!/#FF4D4F|#FFB020/.test(renderGroupSvg([vram], "ok")));
+});
+
+test("threshold colours on the key", () => {
   assert.ok(renderSvg({ ...base, mode: "bar", warn: 40 }).includes('fill="#FFB020"'));
   assert.ok(renderSvg({ ...base, crit: 40, warn: 10 }).includes('fill="#FF4D4F"'));
   assert.ok(!renderSvg({ ...base, warn: 40, state: "waiting" }).includes("#FFB020"));
