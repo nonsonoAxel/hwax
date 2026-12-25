@@ -13,7 +13,7 @@ egui = { version = "0.38.0", default-features = false, features = ["default_font
 egui-winit = { version = "0.38.0", default-features = false, features = ["clipboard"] }
 egui_extras = { version = "0.38.0", default-features = false }
 egui_plot = "0.39.0"
-hwax-protocol = { version = "0.7.3", path = "../hwax-protocol" }
+hwax-protocol = { version = "0.8.0", path = "../hwax-protocol" }
 serde_json = "1.0.157"
 softbuffer = { version = "0.4.8", default-features = false }
 tungstenite = { version = "0.30.0", default-features = false, features = ["handshake"] }
