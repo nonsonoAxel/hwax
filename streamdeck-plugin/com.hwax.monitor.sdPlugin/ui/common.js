@@ -6,7 +6,10 @@ const ask = () => send({ event: "sendToPlugin", context: uuid, payload: { event:
 const save = () => send({ event: "setSettings", context: uuid, payload: st });
 let lt;
 const saveSoon = () => { clearTimeout(lt); lt = setTimeout(save, 300); };
-const UNITS = { Celsius: "°C", Percent: "%", Mhz: "MHz", Watt: "W", Volt: "V", Rpm: "RPM", Megabyte: "MB", Gigabyte: "GB", Kbps: "KB/s", Mbps: "MB/s", Hour: "h", Count: "" };
+const UNITS = { Celsius: "°C", Percent: "%", Mhz: "GHz", Watt: "W", Volt: "V", Rpm: "RPM", Megabyte: "GB", Gigabyte: "GB", Kbps: "MB/s", Mbps: "MB/s", Hour: "h", Count: "" };
+const RAW = { Mhz: [100, "MHz"], Megabyte: [256, "MB"], Kbps: [1024, "KB/s"] };
+// Unit a threshold is read in: the one on the key, or the raw one for large numbers (see rawLimit in render.ts).
+const limitUnit = (s, v) => { const r = s && RAW[s.unit]; return r && Number(v) >= r[0] ? r[1] : (s && UNITS[s.unit]) || ""; };
 
 const EN = {
   sensor: "Sensor", interval: "Refresh", retry: "Retry", get: "Get HWAX", pick: "— Select a sensor —", gone: "not available",

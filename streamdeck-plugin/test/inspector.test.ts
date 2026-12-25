@@ -76,3 +76,16 @@ test("group panel: edits one row and leaves the others alone", () => {
   assert.deepEqual(saved().rows[0], { sensorId: GPU.id });
   assert.equal(p.ids.get("warnAbove0")!.value, "");
 });
+
+test("panels name the unit thresholds are read in", () => {
+  const VRAM = { id: "gpu.0.vram.used_mb", category: "Gpu", unit: "Megabyte", device: "GeForce", name: "VRAM Used", tag: "VRAM", color: "#7BD88F" };
+  const p = open("en-GB", "sensor", { sensorId: VRAM.id, warnAbove: 12, critAbove: 16384 });
+  p.push({ connected: true, sensors: [VRAM] });
+  assert.deepEqual([p.ids.get("warnAboveUnit")!.textContent, p.ids.get("critAboveUnit")!.textContent], ["GB", "MB"]);
+  p.ids.get("critAbove")!.oninput!({ target: { value: "16" } });
+  assert.equal(p.ids.get("critAboveUnit")!.textContent, "GB");
+  const g = open("en-GB", "group", { rows: [{ sensorId: VRAM.id, warnAbove: 12 }] });
+  g.push({ connected: true, sensors: [VRAM] });
+  assert.equal(g.ids.get("critAbove0")!.placeholder, "critical GB");
+  assert.equal((g.ids.get("warnAbove0") as { title?: string }).title, "Warn above (GB)");
+});

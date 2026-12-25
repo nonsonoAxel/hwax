@@ -22,6 +22,6 @@ Le etichette personalizzate e la lingua (campo `lang`) sono lette (sola lettura)
 
 ## Stream Deck+ e soglie
 
-La stessa azione "Sensor Display" funziona anche su manopola/touch strip (Stream Deck+): la rotazione passa al sensore precedente/successivo (stesso ordine del menu del Property Inspector, i sensori sono salvati nelle impostazioni), pressione della manopola o tocco sulla strip cambiano modalità (testo → barra → grafico). Etichetta, soglie e colore restano invariati ruotando.
+La stessa azione "Sensor Display" funziona anche su manopola/touch strip (Stream Deck+): la rotazione passa al sensore precedente/successivo (stesso ordine del menu del Property Inspector, i sensori sono salvati nelle impostazioni), pressione della manopola o tocco sulla strip cambiano modalità (testo → barra → grafico). Ruotando, etichetta e soglie si azzerano (il nuovo sensore può avere un'altra unità); il colore resta.
 
-Soglie opzionali "Avviso sopra" / "Critico sopra" (vuoto = spento), nell'unità grezza del sensore (%, °C, MHz, MB…, non quella formattata): valore ≥ avviso → ambra `#FFB020`, ≥ critico → rosso `#FF4D4F` (colore di testo/barra/grafico).
+Soglie opzionali "Avviso sopra" / "Critico sopra" (vuoto = spento), nell'unità mostrata sul tasto e accanto al campo (%, °C, GHz, GB, MB/s…; i numeri grandi, da 100 MHz, 256 MB e 1024 KB/s in su, valgono come MHz, MB e KB/s): valore ≥ avviso → ambra `#FFB020`, ≥ critico → rosso `#FF4D4F` (colore di testo/barra/grafico).

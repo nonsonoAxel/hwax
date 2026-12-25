@@ -12,10 +12,11 @@ Object.assign(IT, {
 function fill() {
   fillSelect($("sensor"), st.sensorId);
   $("label").placeholder = cur() ? cur().name : t.name;
-  const u = cur() ? UNITS[cur().unit] : "";
-  for (const k of LIMITS) $(k).placeholder = u ? `${u} (${t.empty})` : t.empty;
+  for (const k of LIMITS) { $(k).placeholder = t.empty; fillUnit(k); }
   if (!st.accent) $("accent").value = cur() ? cur().color : "#4fa3ff";
 }
+
+const fillUnit = (k) => { $(k + "Unit").textContent = limitUnit(cur(), st[k]); };
 
 function load() {
   $("label").value = st.label || "";
@@ -39,6 +40,7 @@ $("label").oninput = (e) => {
 for (const k of LIMITS) $(k).oninput = (e) => {
   const v = e.target.value.trim();
   if (v !== "" && Number.isFinite(Number(v))) st[k] = Number(v); else delete st[k];
+  fillUnit(k);
   saveSoon();
 };
 $("mode").onchange = (e) => set("mode", e.target.value);

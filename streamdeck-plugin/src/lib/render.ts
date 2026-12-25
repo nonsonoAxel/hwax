@@ -86,8 +86,18 @@ const value = (v: number | undefined, unit: Unit | undefined, y: number, base: n
 
 export const WARN_COLOR = "#FFB020";
 export const CRIT_COLOR = "#FF4D4F";
-export const alertColor = (v: number | undefined, warn?: number, crit?: number): string | undefined =>
-  v === undefined || !Number.isFinite(v) ? undefined : crit !== undefined && v >= crit ? CRIT_COLOR : warn !== undefined && v >= warn ? WARN_COLOR : undefined;
+/** Units shown scaled: [factor, first threshold still read in the raw unit]. Keep in step with `limitUnit` in ui/common.js. */
+const SCALED: Partial<Record<Unit, [number, number]>> = { Mhz: [1000, 100], Megabyte: [1024, 256], Kbps: [1024, 1024] };
+/** Thresholds are typed as the key shows them (12 = 12 GB); large numbers are raw ones (12288 MB), as saved up to 0.7.3. */
+export const rawLimit = (t: number | undefined, unit: Unit | undefined): number | undefined => {
+  const s = unit && SCALED[unit];
+  return t !== undefined && s && t < s[1] ? t * s[0] : t;
+};
+export const alertColor = (v: number | undefined, warn?: number, crit?: number, unit?: Unit): string | undefined => {
+  if (v === undefined || !Number.isFinite(v)) return undefined;
+  const [w, c] = [rawLimit(warn, unit), rawLimit(crit, unit)];
+  return c !== undefined && v >= c ? CRIT_COLOR : w !== undefined && v >= w ? WARN_COLOR : undefined;
+};
 
 export const sparkline = (history: number[], min: number, max: number, x0: number, y0: number, w: number, h: number, auto = false): { line: string; area: string } | null => {
   const pts = history.filter(Number.isFinite);
@@ -108,7 +118,7 @@ export const renderSvg = (i: RenderInput): string => {
   const h = k(W, 100);
   const cx = w / 2;
   const vw = w - 12;
-  const accent = (state === "ok" && alertColor(i.value, i.warn, i.crit)) || safeAccent(i.accent);
+  const accent = (state === "ok" && alertColor(i.value, i.warn, i.crit, i.unit)) || safeAccent(i.accent);
   const [lmax, lmin] = k([20, 14], [16, 12]);
   const ls = labelSize(i.label ?? "", w - 16, lmax, lmin);
   const label = escapeXml(truncate(i.label ?? "", w - 16, ls));
@@ -162,7 +172,7 @@ export const renderGroupSvg = (rows: GroupRow[], state: State, italian?: boolean
   let body = "";
   rows.forEach((r, i) => {
     const y = i * h;
-    const accent = r.value === undefined ? DIM : (alertColor(r.value, r.warn, r.crit) ?? safeAccent(r.accent));
+    const accent = r.value === undefined ? DIM : (alertColor(r.value, r.warn, r.crit, r.unit) ?? safeAccent(r.accent));
     if (i) body += `<rect x="8" y="${f1(y - 0.5)}" width="${W - 16}" height="1" fill="#2A2A2E"/>`;
     if (rows.length < 3) {
       const [ly, vy, fs] = rows.length === 1 ? [28, 92, 52] : [23, 61, 40];
