@@ -9,9 +9,9 @@
 <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-3da639" alt="MIT license"></a>
 </p>
 
-<p align="center"><b><a href="https://github.com/nonsonoAxel/hwax/releases/latest">Download</a></b> · <a href="https://nonsonoaxel.github.io/hwax/">Website and full video</a> · <a href="docs/settings.md">Features</a> · <a href="docs/hardware.md">Supported hardware</a></p>
+<p align="center"><b><a href="https://github.com/nonsonoAxel/hwax/releases/latest">Download</a></b> · <a href="https://youtu.be/XMtsn8jwRRs">Video on YouTube</a> · <a href="https://nonsonoaxel.github.io/hwax/">Website</a> · <a href="docs/settings.md">Features</a> · <a href="docs/hardware.md">Supported hardware</a></p>
 
-<p align="center"><a href="https://nonsonoaxel.github.io/hwax/"><img src="docs/media/demo.webp" width="800" alt="HWAX in motion: the main window with live sensors and a chart, the mini widget over a game, Stream Deck keys changing colour when a threshold is passed"></a></p>
+<p align="center"><a href="https://youtu.be/XMtsn8jwRRs"><img src="docs/media/demo.webp" width="800" alt="HWAX in motion: the main window with live sensors and a chart, the mini widget over a game, Stream Deck keys changing colour when a threshold is passed"></a></p>
 
 - **Temperatures, load, clocks, power, fans, voltages, drives, network, battery**, with minimum, maximum and average.
 - **Alerts:** pick a warning and a critical threshold for any sensor and get a Windows notification.
