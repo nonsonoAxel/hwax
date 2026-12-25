@@ -2,21 +2,55 @@
 <h1 align="center">HWAX</h1>
 <p align="center">Every sensor of your Windows PC, live: in a window, over your game, on your Stream Deck.</p>
 
-<p align="center"><img src="docs/media/demo.webp" width="800" alt="HWAX in motion: the main window with live sensors and a chart, the mini widget over a game, Stream Deck keys changing colour when a threshold is passed"></p>
+<p align="center">
+<a href="https://github.com/nonsonoAxel/hwax/releases/latest"><img src="https://img.shields.io/github/v/release/nonsonoAxel/hwax?label=release&color=8a12b4" alt="Latest release"></a>
+<a href="https://github.com/nonsonoAxel/hwax/actions/workflows/ci.yml"><img src="https://github.com/nonsonoAxel/hwax/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI status"></a>
+<img src="https://img.shields.io/badge/Windows-10%20%7C%2011-0078d4" alt="Windows 10 and 11">
+<a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-3da639" alt="MIT license"></a>
+</p>
+
+<p align="center"><b><a href="https://github.com/nonsonoAxel/hwax/releases/latest">Download</a></b> · <a href="https://nonsonoaxel.github.io/hwax/">Website and full video</a> · <a href="docs/settings.md">Features</a> · <a href="docs/hardware.md">Supported hardware</a></p>
+
+<p align="center"><a href="https://nonsonoaxel.github.io/hwax/"><img src="docs/media/demo.webp" width="800" alt="HWAX in motion: the main window with live sensors and a chart, the mini widget over a game, Stream Deck keys changing colour when a threshold is passed"></a></p>
 
 - **Temperatures, load, clocks, power, fans, voltages, drives, network, battery**, with minimum, maximum and average.
-- **Mini widget** that stays on top of your game and can let clicks pass through.
-- **Elgato Stream Deck plugin** for keys and Stream Deck+ dials.
 - **Alerts:** pick a warning and a critical threshold for any sensor and get a Windows notification.
 - **Charts and CSV recording**, also started automatically when you play.
-- **Light:** the service takes about 10 MB of memory. A sensor is read only while something is showing it.
+- **Light:** service and app together take about 30 MB of memory and less than 1% of one CPU core. A sensor is read only while something is showing it.
 - **Private:** no account, no cloud, no telemetry. English and Italian.
+
+<sub>Memory and CPU measured with version 0.8.0 on a Ryzen 7 9800X3D PC: window open, 120 sensors, PawnIO on, Stream Deck connected.</sub>
+
+## The window
+
+Every sensor by component, with search, favorites and your own order and names. Put up to four on the live chart.
 
 | Dark | Light |
 |---|---|
 | ![Main window, dark theme](docs/media/main-dark.png) | ![Main window, light theme](docs/media/main-light.png) |
 
-<sub>Video and screenshots show the real interface with simulated values.</sub>
+## Over your game
+
+A mini widget with up to six sensors stays on top. Lay it out in a row or a column, make it transparent, and let clicks pass through to the game.
+
+<p align="center"><img src="docs/media/widget.webp" width="800" alt="Mini widget in a row at the top of a racing game, with CPU and GPU temperature, GPU load and power"></p>
+
+## On your Stream Deck
+
+Keys turn amber or red at the thresholds you choose.
+
+<p align="center"><img src="docs/media/streamdeck-alerts.webp" width="800" alt="Eight Stream Deck keys; as the PC heats up the CPU key turns amber, then red"></p>
+
+- **Sensor Display:** one sensor as text, mini bar or mini graph, with your label, colour and refresh interval.
+- **Sensor Group:** up to four sensors on one key, each with its own name and thresholds.
+- **Stream Deck+ dials:** the sensor shows on the touch strip; rotate to change sensor, press or tap to change style.
+- **Language** (English or Italian) and sensor names are the ones set in HWAX.
+
+<p align="center"><img src="docs/media/streamdeck-group.png" width="800" alt="Three Stream Deck keys with two, three and four sensors each"></p>
+
+The setup can add the plugin. It is also on the Releases page as `HWAX-StreamDeck-<version>.streamDeckPlugin`: double-click it. It needs HWAX installed, with "External access" on in its settings.
+
+<sub>Video and pictures show simulated values.</sub>
 
 ## Install
 
@@ -44,18 +78,6 @@ Some anti-cheat software (such as FACEIT) blocks drivers of this kind. You can s
 | Network, battery | traffic; charge, health, power, time left | |
 
 Boards, chips and what has not been confirmed on a real PC yet: [docs/hardware.md](docs/hardware.md). Is a sensor missing or wrong? Open an [issue](https://github.com/nonsonoAxel/hwax/issues) and paste the text of Settings → Diagnostics → *Copy diagnostics* (no serial numbers, user name, host name or paths in it).
-
-## Stream Deck
-
-![Stream Deck keys showing sensors as text, bar and graph](docs/media/streamdeck.png)
-
-The setup can add the plugin. It is also on the Releases page as `HWAX-StreamDeck-<version>.streamDeckPlugin`: double-click it. It needs HWAX installed, with "External access" on in its settings.
-
-- **Keys:** text, mini bar or mini graph, custom label, colour and refresh interval.
-- **Sensor Group:** up to four sensors on one key, each with its own name and thresholds.
-- **Stream Deck+ dials:** the sensor shows on the touch strip; rotate to change sensor, press or tap to change style.
-- **Thresholds** turn the value amber or red.
-- **Language** (English or Italian) is the one set in HWAX.
 
 ## Privacy and security
 

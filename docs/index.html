@@ -5,6 +5,13 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>HWAX, hardware monitor for Windows</title>
 <meta name="description" content="Every sensor of your Windows PC, live: in a window, over your game, on your Stream Deck. Free and open source.">
+<link rel="canonical" href="https://nonsonoaxel.github.io/hwax/">
+<meta property="og:type" content="website">
+<meta property="og:url" content="https://nonsonoaxel.github.io/hwax/">
+<meta property="og:title" content="HWAX, hardware monitor for Windows">
+<meta property="og:description" content="Every sensor of your Windows PC, live: in a window, over your game, on your Stream Deck.">
+<meta property="og:image" content="https://nonsonoaxel.github.io/hwax/media/poster.jpg">
+<meta name="twitter:card" content="summary_large_image">
 <link rel="icon" href="media/hwax-mark.svg" type="image/svg+xml">
 <style>
 :root{--bg:#0d0e13;--panel:#15161d;--line:#262833;--ink:#eef0f5;--dim:#a3a8b8;--accent:#8a12b4;--accent-hi:#c55bea}
@@ -83,6 +90,7 @@ td:empty{display:none}td::before{content:attr(data-l);display:block;color:var(--
     <h2>On your Stream Deck</h2>
     <p>Show any sensor on a key as text, a bar or a graph, or up to four sensors together. Keys turn amber or red at the thresholds you choose. On Stream Deck +, turn the dial to change sensor.</p>
     <img class="bare" src="media/streamdeck.png" width="1296" height="216" loading="lazy" alt="Six Stream Deck keys: CPU temperature in red, CPU load, CPU power, GPU temperature, download speed, CPU fan" style="margin-top:22px">
+    <img class="shot" src="media/streamdeck-group.png" width="1920" height="960" loading="lazy" alt="Three Stream Deck keys with two, three and four sensors each" style="margin-top:28px">
   </section>
 
   <section id="reads">
@@ -105,6 +113,7 @@ td:empty{display:none}td::before{content:attr(data-l);display:block;color:var(--
     <h2>Before you install</h2>
     <details><summary>Does it send anything about my PC?</summary><p>No. There is no account and no telemetry. Once a day HWAX asks GitHub whether there is a new version, and you can turn that off.</p></details>
     <details><summary>Windows says it protected my PC. Why?</summary><p>The setup is not code-signed yet, so SmartScreen does not know it. Choose “More info”, then “Run anyway”. The file is built by GitHub from the public source, and GitHub shows its SHA-256 next to the download.</p></details>
+    <details><summary>Will it slow my PC down?</summary><p>It should not be noticeable: the service and the app together take about 30 MB of memory and less than 1% of one CPU core, measured on a Ryzen 7 9800X3D PC with 120 sensors and a Stream Deck connected.</p></details>
     <details><summary>Can it change fan speeds, clocks or voltages?</summary><p>No. HWAX only reads.</p></details>
     <details><summary>Will an anti-cheat complain?</summary><p>Some, such as FACEIT, block drivers like PawnIO. Turn PawnIO off in the HWAX settings and restart Windows before playing. Without it you lose CPU temperature and motherboard sensors, the rest keeps working.</p></details>
     <details><summary>A sensor is missing or wrong. What can I do?</summary><p>In Settings, press “Copy diagnostics” and paste the text in a <a href="https://github.com/nonsonoAxel/hwax/issues">GitHub issue</a>. It holds no serial numbers, user name or paths.</p></details>
