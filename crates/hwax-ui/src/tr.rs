@@ -821,6 +821,7 @@ pub static IT: Tr = Tr {
     changelog_title: |v| format!("Novità in HWAX {v}"),
     changelog_close: "Chiudi",
     changelog_items: &[
+        "Stream Deck: i sensori della scheda madre sono argento invece che rossi, così il rosso indica solo gli allarmi.",
         "Stream Deck: nuova azione \"Sensor Group\", fino a quattro sensori su un solo tasto, ognuno con nome e soglie.",
         "Stream Deck: le soglie si scrivono nell'unità mostrata sul tasto (12 = 12 GB). Quelle già impostate in MB, MHz o KB/s restano valide.",
         "Stream Deck: lingua e nomi dei sensori seguono quelli scelti in HWAX.",
@@ -1031,6 +1032,7 @@ pub static EN: Tr = Tr {
     changelog_title: |v| format!("What's new in HWAX {v}"),
     changelog_close: "Close",
     changelog_items: &[
+        "Stream Deck: motherboard sensors are silver instead of red, so red only means an alert.",
         "Stream Deck: new \"Sensor Group\" action, up to four sensors on one key, each with its own name and thresholds.",
         "Stream Deck: thresholds are typed in the unit shown on the key (12 = 12 GB). Those already set in MB, MHz or KB/s stay valid.",
         "Stream Deck: language and sensor names follow the ones chosen in HWAX.",
