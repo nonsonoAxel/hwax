@@ -71,11 +71,11 @@ Some anti-cheat software (such as FACEIT) blocks drivers of this kind. You can s
 | Hardware | Without driver | With PawnIO |
 |---|---|---|
 | CPU | load per thread, clocks | temperatures, power, effective clocks, throttling (AMD Ryzen, Intel Core) |
-| NVIDIA, AMD, Intel GPU | load, clocks, VRAM, temperatures, power, fans, where the driver exposes them | |
+| NVIDIA, AMD, Intel GPU | load, clocks, VRAM, temperatures, power, fans, where the driver exposes them; PCIe port | |
 | Memory | usage, commit | DDR5 and DDR4 module temperatures |
-| Drives | temperature, throughput, activity, SMART / NVMe health | |
+| Drives | temperature, throughput, activity, SMART / NVMe health; port (PCIe, SATA, USB) | |
 | Motherboard | | fans, temperatures, voltages (Nuvoton and ITE chips) |
-| Network, battery | traffic; charge, health, power, time left | |
+| Network, battery | traffic, port; charge, health, power, time left | |
 
 Boards, chips and what has not been confirmed on a real PC yet: [docs/hardware.md](docs/hardware.md). Is a sensor missing or wrong? Open an [issue](https://github.com/nonsonoAxel/hwax/issues) and paste the text of Settings → Diagnostics → *Copy diagnostics* (no serial numbers, user name, host name or paths in it).
 
