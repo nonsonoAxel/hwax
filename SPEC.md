@@ -137,9 +137,20 @@ Tutti i messaggi usano un campo discriminante `"op"`.
       "min_expected": 0.0,
       "max_expected": 16384.0
     }
+  ],
+  "devices": [
+    {
+      "id": "gpu.0",
+      "port": {
+        "bus": "Pcie",
+        "link": { "generation": 4, "width": 16, "max_generation": 4, "max_width": 16 },
+        "root": "Cpu"
+      }
+    }
   ]
 }
 ```
+`devices` (omesso se vuoto) indica dove è collegato il dispositivo; `id` è l'inizio degli id dei suoi sensori. `bus`: `Pcie`, `Sata`, `Usb`. `link` è la velocità PCIe negoziata all'avvio e la massima del dispositivo, `gbps` la velocità SATA, `root` è `Cpu` o `Chipset`; i campi ignoti sono omessi.
 
 ### 4.4 Client → Server: `subscribe`
 Sostituisce interamente la sottoscrizione attiva del client. Inviare `"sensors": []` mette in pausa il polling per quel client.

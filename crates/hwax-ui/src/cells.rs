@@ -46,7 +46,7 @@ pub(crate) fn paint_row_fx(ui: &Ui, rect: Rect, color: Color32, is_drag_src: boo
     }
 }
 
-pub(crate) fn show_row_tooltip(ui: &mut Ui, original: &str, id: Option<&str>, renamed: bool, show_id: bool) {
+pub(crate) fn show_row_tooltip(ui: &mut Ui, original: &str, id: Option<&str>, port: &str, renamed: bool, show_id: bool) {
     let t = tr();
     ui.set_max_width(320.0);
     ui.spacing_mut().item_spacing.y = 3.0;
@@ -62,6 +62,9 @@ pub(crate) fn show_row_tooltip(ui: &mut Ui, original: &str, id: Option<&str>, re
         }
         ui.label(RichText::new(t.hint_sensor).size(11.0).color(pal().text_faint));
     } else {
+        if !port.is_empty() {
+            ui.label(RichText::new((t.port)(port)).size(12.0).color(pal().text_soft));
+        }
         ui.label(RichText::new(t.hint_group).size(11.0).color(pal().text_faint));
     }
 }

@@ -1,4 +1,4 @@
-use hwax_protocol::{SensorDescriptor, SensorId};
+use hwax_protocol::{DeviceInfo, SensorDescriptor, SensorId};
 use std::collections::{HashMap, HashSet};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use tracing::{error, info, warn};
@@ -9,6 +9,10 @@ pub trait HardwareProvider {
     fn name(&self) -> &'static str;
     /// Called once at startup. Empty result or error => provider is dropped.
     fn probe(&mut self) -> anyhow::Result<Vec<SensorDescriptor>>;
+    /// Ports of the devices found by the last probe, where known.
+    fn devices(&self) -> Vec<DeviceInfo> {
+        Vec::new()
+    }
     /// Must read only the requested ids.
     fn poll(&mut self, requested: &[SensorId]) -> Readings;
 }
@@ -84,6 +88,10 @@ impl Registry {
 
     pub fn descriptors(&self) -> &[SensorDescriptor] {
         &self.descriptors
+    }
+
+    pub fn devices(&self) -> Vec<DeviceInfo> {
+        self.providers.iter().flat_map(|p| p.devices()).collect()
     }
 
     pub fn poll(&mut self, requested: &HashSet<SensorId>) -> Readings {

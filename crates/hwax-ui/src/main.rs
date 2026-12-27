@@ -29,7 +29,7 @@ use egui::{vec2, Align, Color32, CornerRadius, FontId, Layout, Margin, Rect, Ric
 use egui_extras::{Column, TableBuilder};
 use egui_plot::{HLine, Line, LineStyle, Plot, PlotPoints};
 use hwax_protocol::{
-    ClientMessage, DaemonSettings, KernelStatus, SensorCategory, SensorDescriptor, SensorId, SensorUnit, ServerMessage,
+    ClientMessage, DaemonSettings, DeviceInfo, KernelStatus, SensorCategory, SensorDescriptor, SensorId, SensorUnit, ServerMessage,
 };
 use model::{
     AlertState, AlertThreshold, AutoRecord, AutoRecordAction, Pill, Prefs, Stats, CHART_HISTORY_LEN, HISTORY_LEN,
@@ -173,6 +173,8 @@ struct Group {
     key: String,
     cat: Option<SensorCategory>,
     device: String,
+    /// Where the device is plugged in; empty if unknown.
+    port: String,
     items: Vec<Item>,
 }
 
@@ -197,6 +199,7 @@ struct App {
     kernel: Option<KernelStatus>,
     /// Daemon hardware probe report, shown only in the copied diagnostics.
     probe_report: Vec<String>,
+    devices: Vec<DeviceInfo>,
     last_error: Option<String>,
     logged_error: Option<String>,
     list_ok: bool,
@@ -275,6 +278,7 @@ impl App {
             version: None,
             kernel: None,
             probe_report: Vec::new(),
+            devices: Vec::new(),
             last_error: None,
             logged_error: None,
             list_ok: false,
@@ -541,7 +545,10 @@ impl App {
                 self.version = Some(version);
                 self.kernel = Some(kernel_status);
             }
-            ServerMessage::SensorsListResult { sensors } => self.set_sensors(sensors),
+            ServerMessage::SensorsListResult { sensors, devices } => {
+                self.devices = devices;
+                self.set_sensors(sensors);
+            }
             ServerMessage::Tick { mut values, .. } => {
                 let now = Instant::now();
                 self.ticks.tick(now);
@@ -670,6 +677,7 @@ impl App {
                 key: "Virtual|Power".into(),
                 cat: None,
                 device: t.power.into(),
+                port: String::new(),
                 items: vec![Item::One(0)],
             });
             self.index.insert(d.id.clone(), 0);
@@ -685,9 +693,24 @@ impl App {
             let i = self.sensors.len();
             let key = format!("{:?}|{}", d.category, d.device);
             if self.groups.last().is_none_or(|g| g.key != key) {
-                self.groups.push(Group { key, cat: Some(d.category), device: d.device.clone(), items: Vec::new() });
+                self.groups.push(Group {
+                    key,
+                    cat: Some(d.category),
+                    device: d.device.clone(),
+                    port: String::new(),
+                    items: Vec::new(),
+                });
             }
             if let Some(g) = self.groups.last_mut() {
+                // Devices of the same model share a group: list each different port once.
+                if let Some(port) = model::device_port(&self.devices, &d.id).map(|p| p.to_string()) {
+                    if !g.port.split(" / ").any(|p| p == port) {
+                        if !g.port.is_empty() {
+                            g.port.push_str(" / ");
+                        }
+                        g.port.push_str(&port);
+                    }
+                }
                 g.items.push(Item::One(i));
             }
             if model::is_total_power_component(&d.id, d.unit) {

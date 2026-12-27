@@ -7,10 +7,10 @@ use super::igcl::IgclGpu;
 use super::nvapi::NvGpu;
 use super::report::{self, Section};
 use super::slots::{DeviceKey, Slots};
-use super::{desc, from_wide, MIB};
+use super::{desc, from_wide, port, MIB};
 use crate::provider::{HardwareProvider, Readings};
 use anyhow::Result;
-use hwax_protocol::{SensorCategory::Gpu as Cat, SensorDescriptor, SensorId, SensorUnit as U};
+use hwax_protocol::{DeviceInfo, SensorCategory::Gpu as Cat, SensorDescriptor, SensorId, SensorUnit as U};
 use std::mem::{size_of, zeroed};
 use std::sync::{Mutex, PoisonError};
 use std::time::Instant;
@@ -43,6 +43,7 @@ struct Gpu {
 #[derive(Default)]
 pub struct GpuKmt {
     gpus: Vec<Gpu>,
+    ports: Vec<DeviceInfo>,
 }
 
 fn close(h: u32) {
@@ -217,6 +218,9 @@ impl HardwareProvider for GpuKmt {
             let apis = [(g.nv.is_some(), "NVAPI"), (g.amd.is_some(), "ADLX"), (g.intel.is_some(), "IGCL")];
             let api = apis.iter().find(|a| a.0).map_or("D3DKMT only (no NVAPI/ADLX/IGCL data for this adapter)", |a| a.1);
             report::add(Section::Gpu, format!("GPU {i}: {dev}, {api}"));
+            if let Some(port) = port::gpu(addr.BusNumber, addr.DeviceNumber, addr.FunctionNumber) {
+                self.ports.push(DeviceInfo { id: format!("gpu.{i}"), port });
+            }
             let mut add = |m: &str, n: &str, u: U, min: f64, max: f64| {
                 out.push(desc(format!("gpu.{i}.{m}"), &dev, n, Cat, u, min, max))
             };
@@ -278,6 +282,10 @@ impl HardwareProvider for GpuKmt {
             self.gpus.push(g);
         }
         Ok(out)
+    }
+
+    fn devices(&self) -> Vec<DeviceInfo> {
+        self.ports.clone()
     }
 
     fn poll(&mut self, requested: &[SensorId]) -> Readings {
@@ -484,7 +492,7 @@ mod tests {
             amd: None,
             intel: None,
         };
-        let mut p = GpuKmt { gpus: vec![g] };
+        let mut p = GpuKmt { gpus: vec![g], ports: Vec::new() };
         let ids: Vec<SensorId> = ["load.core", "vram.used_mb", "vram.total_mb"].map(|m| format!("gpu.0.{m}")).into();
         p.poll(&ids);
         std::thread::sleep(std::time::Duration::from_millis(20));

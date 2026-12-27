@@ -1,15 +1,15 @@
 use super::pdh::{Counter, Query};
-use super::{desc, wide, MIB};
+use super::{desc, port, wide, MIB};
 use crate::provider::{HardwareProvider, Readings};
 use anyhow::Result;
-use hwax_protocol::{SensorCategory::Storage as Cat, SensorDescriptor, SensorId, SensorUnit as U};
+use hwax_protocol::{DeviceInfo, PortBus, SensorCategory::Storage as Cat, SensorDescriptor, SensorId, SensorUnit as U};
 use std::collections::BTreeMap;
 use std::ptr::{null, null_mut};
 use std::time::{Duration, Instant};
 use tracing::warn;
 use windows_sys::Win32::Foundation::{CloseHandle, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Storage::FileSystem::{
-    BusTypeAta, BusTypeSata, CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    BusTypeAta, BusTypeNvme, BusTypeSata, BusTypeUsb, CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
 };
 use windows_sys::Win32::System::Ioctl::*;
 use windows_sys::Win32::System::IO::DeviceIoControl;
@@ -44,7 +44,19 @@ const ATA_SMART_READ_DATA_REGS: IDEREGS = IDEREGS {
     bCommandReg: SMART_CMD as u8,
     bReserved: 0,
 };
+// IDENTIFY DEVICE, read-only.
+const ATA_IDENTIFY_REGS: IDEREGS = IDEREGS {
+    bFeaturesReg: 0,
+    bSectorCountReg: 1,
+    bSectorNumberReg: 1,
+    bCylLowReg: 0,
+    bCylHighReg: 0,
+    bDriveHeadReg: 0xA0,
+    bCommandReg: ID_CMD as u8,
+    bReserved: 0,
+};
 const _: () = {
+    assert!(ATA_IDENTIFY_REGS.bCommandReg == 0xEC);
     assert!(ATA_SMART_READ_DATA_REGS.bCommandReg == 0xB0);
     assert!(ATA_SMART_READ_DATA_REGS.bFeaturesReg == 0xD0);
     assert!(ATA_SMART_READ_DATA_REGS.bCylLowReg == 0x4F);
@@ -83,15 +95,43 @@ struct IoQuery {
 pub struct Storage {
     disks: BTreeMap<u32, Disk>,
     io: Option<IoQuery>,
+    ports: Vec<DeviceInfo>,
 }
 
 fn open_disk(n: u32, access: u32) -> Option<HANDLE> {
-    let path = wide(&format!(r"\\.\PhysicalDrive{n}"));
+    open_path(&format!(r"\\.\PhysicalDrive{n}"), access)
+}
+
+fn open_path(path: &str, access: u32) -> Option<HANDLE> {
+    let path = wide(path);
     // SAFETY: path is a valid NUL-terminated UTF-16 string.
     let h = unsafe {
         CreateFileW(path.as_ptr(), access, FILE_SHARE_READ | FILE_SHARE_WRITE, null(), OPEN_EXISTING, 0, null_mut())
     };
     (h != INVALID_HANDLE_VALUE && !h.is_null()).then_some(h)
+}
+
+/// N of `\\.\PhysicalDriveN` for a disk interface path.
+fn disk_number(interface: &str) -> Option<u32> {
+    let h = open_path(interface, 0)?;
+    let mut n = STORAGE_DEVICE_NUMBER::default();
+    let mut ret = 0u32;
+    // SAFETY: h is valid and closed here; n is a writable buffer of the size passed.
+    let ok = unsafe {
+        let ok = DeviceIoControl(
+            h,
+            IOCTL_STORAGE_GET_DEVICE_NUMBER,
+            null(),
+            0,
+            (&raw mut n).cast(),
+            size_of::<STORAGE_DEVICE_NUMBER>() as u32,
+            &mut ret,
+            null_mut(),
+        );
+        CloseHandle(h);
+        ok
+    };
+    (ok != 0).then_some(n.DeviceNumber)
 }
 
 fn query_property(h: HANDLE, prop: STORAGE_PROPERTY_ID, buf: &mut [u64]) -> usize {
@@ -116,15 +156,20 @@ fn query_property(h: HANDLE, prop: STORAGE_PROPERTY_ID, buf: &mut [u64]) -> usiz
     }
 }
 
-fn read_device_info(h: HANDLE) -> (Option<String>, bool) {
+fn read_device_info(h: HANDLE) -> (Option<String>, Option<PortBus>) {
     let mut buf = [0u64; 128];
     let len = query_property(h, StorageDeviceProperty, &mut buf);
     if len < size_of::<STORAGE_DEVICE_DESCRIPTOR>() {
-        return (None, false);
+        return (None, None);
     }
     // SAFETY: buf is 8-byte aligned and len >= size_of::<STORAGE_DEVICE_DESCRIPTOR>().
     let d = unsafe { &*buf.as_ptr().cast::<STORAGE_DEVICE_DESCRIPTOR>() };
-    let is_ata = d.BusType == BusTypeAta || d.BusType == BusTypeSata;
+    let bus = match d.BusType {
+        t if t == BusTypeNvme => Some(PortBus::Pcie),
+        t if t == BusTypeAta || t == BusTypeSata => Some(PortBus::Sata),
+        t if t == BusTypeUsb => Some(PortBus::Usb),
+        _ => None,
+    };
     // SAFETY: len <= buf.len() * 8, so the byte slice stays within buf.
     let bytes = unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), len) };
     let off = d.ProductIdOffset as usize;
@@ -135,7 +180,7 @@ fn read_device_info(h: HANDLE) -> (Option<String>, bool) {
         let s = &s[..s.iter().position(|&b| b == 0).unwrap_or(s.len())];
         Some(String::from_utf8_lossy(s).trim().to_string()).filter(|s| !s.is_empty())
     };
-    (model, is_ata)
+    (model, bus)
 }
 
 fn read_temp(h: HANDLE) -> Option<f64> {
@@ -205,14 +250,33 @@ fn parse_health(log: &[u8]) -> Option<[f64; 7]> {
 /// LocalSystem service never keeps a writable handle to a physical disk.
 fn read_ata(n: u32) -> Option<AtaSmart> {
     let h = open_disk(n, GENERIC_READ | GENERIC_WRITE)?;
-    let v = read_ata_smart(h, n);
+    let v = ata_command(h, n, ATA_SMART_READ_DATA_REGS).as_ref().and_then(|p| parse_ata_smart(p));
     // SAFETY: h is a valid handle from open_disk, not used afterwards.
     unsafe { CloseHandle(h) };
     v
 }
 
-/// Read ATA SMART data page via SMART_RCV_DRIVE_DATA (requires GENERIC_READ | GENERIC_WRITE).
-fn read_ata_smart(h: HANDLE, drive: u32) -> Option<AtaSmart> {
+/// Negotiated SATA speed in Gb/s, same handle rules as `read_ata`.
+fn read_sata_gbps(n: u32) -> Option<f64> {
+    let h = open_disk(n, GENERIC_READ | GENERIC_WRITE)?;
+    let v = ata_command(h, n, ATA_IDENTIFY_REGS).as_ref().and_then(parse_sata_gbps);
+    // SAFETY: h is a valid handle from open_disk, not used afterwards.
+    unsafe { CloseHandle(h) };
+    v
+}
+
+/// IDENTIFY DEVICE word 77, bits 3:1: current Serial ATA signal speed (0 = not reported).
+fn parse_sata_gbps(page: &[u8; 512]) -> Option<f64> {
+    match page[154] >> 1 & 0x7 {
+        1 => Some(1.5),
+        2 => Some(3.0),
+        3 => Some(6.0),
+        _ => None,
+    }
+}
+
+/// One 512-byte read-only ATA command via SMART_RCV_DRIVE_DATA (requires GENERIC_READ | GENERIC_WRITE).
+fn ata_command(h: HANDLE, drive: u32, regs: IDEREGS) -> Option<[u8; 512]> {
     const IN_LEN: usize = size_of::<SENDCMDINPARAMS>() - 1;
     const OUT_HDR: usize = size_of::<SENDCMDOUTPARAMS>() - 1;
     const PAGE_LEN: usize = READ_ATTRIBUTE_BUFFER_SIZE as usize;
@@ -222,7 +286,7 @@ fn read_ata_smart(h: HANDLE, drive: u32) -> Option<AtaSmart> {
     };
     let in_params = SENDCMDINPARAMS {
         cBufferSize: READ_ATTRIBUTE_BUFFER_SIZE,
-        irDriveRegs: ATA_SMART_READ_DATA_REGS,
+        irDriveRegs: regs,
         bDriveNumber: u8::try_from(drive).ok()?,
         ..Default::default()
     };
@@ -245,7 +309,7 @@ fn read_ata_smart(h: HANDLE, drive: u32) -> Option<AtaSmart> {
     if ok == 0 || (ret as usize) < OUT_HDR + PAGE_LEN || out[4] != 0 {
         return None;
     }
-    parse_ata_smart(&out[OUT_HDR..OUT_HDR + PAGE_LEN])
+    out[OUT_HDR..].try_into().ok()
 }
 
 fn parse_ata_smart(page: &[u8]) -> Option<AtaSmart> {
@@ -312,10 +376,17 @@ impl HardwareProvider for Storage {
 
     fn probe(&mut self) -> Result<Vec<SensorDescriptor>> {
         let mut models = BTreeMap::new();
+        let interfaces: BTreeMap<u32, String> =
+            port::disk_interfaces().into_iter().filter_map(|p| Some((disk_number(&p)?, p))).collect();
         for n in 0..MAX_DISKS {
             // Zero access rights: enough for IOCTL_STORAGE_QUERY_PROPERTY, no admin needed.
             let Some(h) = open_disk(n, 0) else { continue };
-            let (model, is_ata) = read_device_info(h);
+            let (model, bus) = read_device_info(h);
+            let is_ata = bus == Some(PortBus::Sata);
+            let gbps = is_ata.then(|| read_sata_gbps(n)).flatten();
+            if let Some(port) = bus.and_then(|b| port::disk(interfaces.get(&n).map(String::as_str), b, gbps)) {
+                self.ports.push(DeviceInfo { id: format!("storage.{n}"), port });
+            }
             models.insert(n, model.unwrap_or_else(|| format!("Disk {n}")));
             let now = Instant::now();
             let temp = read_temp(h).map(|t| (now, Some(t)));
@@ -372,6 +443,10 @@ impl HardwareProvider for Storage {
             Err(e) => warn!(error = %e, "disk activity counters unavailable"),
         }
         Ok(out)
+    }
+
+    fn devices(&self) -> Vec<DeviceInfo> {
+        self.ports.clone()
     }
 
     fn poll(&mut self, requested: &[SensorId]) -> Readings {
@@ -490,6 +565,16 @@ mod tests {
         let off = 2 + slot * 12;
         page[off] = id;
         page[off + 5..off + 9].copy_from_slice(&raw.to_le_bytes());
+    }
+
+    #[test]
+    fn sata_speed() {
+        let mut page = [0u8; 512];
+        assert_eq!(parse_sata_gbps(&page), None);
+        for (raw, gbps) in [(0x02, 1.5), (0x04, 3.0), (0x86, 6.0)] {
+            page[154] = raw;
+            assert_eq!(parse_sata_gbps(&page), Some(gbps));
+        }
     }
 
     #[test]

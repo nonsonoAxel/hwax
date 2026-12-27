@@ -82,6 +82,16 @@ fn machine() -> Vec<SensorDescriptor> {
     out
 }
 
+fn ports() -> Vec<DeviceInfo> {
+    use hwax_protocol::{DevicePort, PcieLink, PortBus, PortRoot};
+    [("gpu.0", 5, 16, PortRoot::Cpu), ("storage.0", 5, 4, PortRoot::Cpu), ("net.0", 2, 1, PortRoot::Chipset)]
+        .map(|(id, generation, width, root)| {
+            let link = PcieLink { generation, width, max_generation: generation, max_width: width };
+            DeviceInfo { id: id.into(), port: DevicePort { bus: PortBus::Pcie, link: Some(link), gbps: None, root: Some(root) } }
+        })
+        .to_vec()
+}
+
 /// Slow drift plus ripple in -1..=1, repeatable.
 fn wob(t: f64, seed: f64) -> f64 {
     ((t * 0.9 + seed * 1.7).sin() * 0.5 + (t * 2.3 + seed * 3.1).sin() * 0.3 + (t * 5.1 + seed * 0.7).sin() * 0.2).clamp(-1.0, 1.0)
@@ -184,6 +194,7 @@ impl Film {
         app.version = Some(env!("CARGO_PKG_VERSION").into());
         app.daemon = Some(DaemonSettings { external_access: true, pawnio_enabled: true });
         app.pawnio_installed = true;
+        app.devices = ports();
         app.set_sensors(machine());
         Film {
             ctx,

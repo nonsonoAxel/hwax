@@ -709,7 +709,7 @@ fn drag_cancel_restores_original_order_and_settle_flash() {
             ..Default::default()
         };
         ctx.run_ui(input, |ui| {
-            show_row_tooltip(ui, "GPU Core Load", Some("gpu.0.load.core"), false, show_id);
+            show_row_tooltip(ui, "GPU Core Load", Some("gpu.0.load.core"), "", false, show_id);
         })
         .textures_delta
         .clear();
@@ -1006,4 +1006,29 @@ fn silent_service_is_shown_until_the_next_tick() {
 
     app.on_message(tick());
     assert!(!app.ticks.stale() && app.tray_state().icon.is_some());
+}
+
+#[test]
+fn group_header_shows_the_port_and_same_model_disks_list_both() {
+    use hwax_protocol::{DevicePort, PcieLink, PortBus, PortRoot};
+    let mut app = App::new(std::sync::Arc::new(|| {}));
+    (app.prefs, app.labels) = (Prefs::default(), model::Labels::default());
+    let port = |id: &str, generation, root| DeviceInfo {
+        id: id.into(),
+        port: DevicePort {
+            bus: PortBus::Pcie,
+            link: Some(PcieLink { generation, width: 4, max_generation: generation, max_width: 4 }),
+            gbps: None,
+            root: Some(root),
+        },
+    };
+    app.devices = vec![port("storage.1", 5, PortRoot::Cpu), port("storage.10", 4, PortRoot::Chipset)];
+    app.set_sensors(
+        ["storage.1.temp", "storage.1.life", "storage.10.temp", "cpu.0.load.total"]
+            .map(|id| desc(id, if id.starts_with("cpu") { SensorCategory::Cpu } else { SensorCategory::Storage }))
+            .to_vec(),
+    );
+    let of = |cat| app.groups.iter().find(|g| g.cat == Some(cat)).unwrap().port.as_str();
+    assert_eq!(of(SensorCategory::Storage), "PCIe 5.0 x4 · CPU / PCIe 4.0 x4 · chipset");
+    assert_eq!(of(SensorCategory::Cpu), "");
 }

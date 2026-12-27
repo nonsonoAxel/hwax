@@ -1,6 +1,6 @@
 use crate::theme::ThemeChoice;
 use crate::tr::{tr, Lang};
-use hwax_protocol::{SensorCategory, SensorDescriptor, SensorUnit};
+use hwax_protocol::{DeviceInfo, DevicePort, SensorCategory, SensorDescriptor, SensorUnit};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -91,6 +91,11 @@ pub fn category_label(c: SensorCategory) -> &'static str {
 }
 
 /// Lowercased haystack for live search (name, device, id, user labels).
+/// Port of the device a sensor belongs to (`storage.0.temp` => `storage.0`).
+pub fn device_port<'a>(devices: &'a [DeviceInfo], sensor_id: &str) -> Option<&'a DevicePort> {
+    devices.iter().find(|d| sensor_id.strip_prefix(d.id.as_str()).is_some_and(|r| r.starts_with('.'))).map(|d| &d.port)
+}
+
 pub fn search_key(d: &SensorDescriptor, labels: &[&str]) -> String {
     let mut s = format!("{}\n{}\n{}", d.name, d.device, d.id);
     for l in labels {

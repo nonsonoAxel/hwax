@@ -60,6 +60,74 @@ pub struct SensorDescriptor {
     pub max_expected: f64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PortBus {
+    Pcie,
+    Sata,
+    Usb,
+}
+
+/// What the PCIe port is wired to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PortRoot {
+    Cpu,
+    Chipset,
+}
+
+/// Negotiated PCIe link, and the best the device supports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PcieLink {
+    pub generation: u8,
+    pub width: u8,
+    pub max_generation: u8,
+    pub max_width: u8,
+}
+
+/// Where a device is plugged in. Omitted fields are unknown.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct DevicePort {
+    pub bus: PortBus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link: Option<PcieLink>,
+    /// SATA link speed in Gb/s.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gbps: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root: Option<PortRoot>,
+}
+
+/// E.g. `PCIe 3.0 x4 (max 5.0 x4) · chipset`; the maximum only when the link is below it.
+impl std::fmt::Display for DevicePort {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self.bus {
+            PortBus::Pcie => "PCIe",
+            PortBus::Sata => "SATA",
+            PortBus::Usb => "USB",
+        })?;
+        if let Some(l) = self.link {
+            write!(f, " {}.0 x{}", l.generation, l.width)?;
+            if l.generation < l.max_generation || l.width < l.max_width {
+                write!(f, " (max {}.0 x{})", l.max_generation, l.max_width)?;
+            }
+        }
+        if let Some(g) = self.gbps {
+            write!(f, " {g} Gb/s")?;
+        }
+        match self.root {
+            Some(PortRoot::Cpu) => f.write_str(" · CPU"),
+            Some(PortRoot::Chipset) => f.write_str(" · chipset"),
+            None => Ok(()),
+        }
+    }
+}
+
+/// A device's port; `id` is the start of its sensor ids, e.g. `storage.0`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DeviceInfo {
+    pub id: String,
+    pub port: DevicePort,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "mode", rename_all = "snake_case")]
 pub enum KernelStatus {
@@ -129,7 +197,12 @@ pub enum ServerMessage {
     #[serde(rename = "status")]
     Status { version: String, kernel_status: KernelStatus },
     #[serde(rename = "sensors.list.result")]
-    SensorsListResult { sensors: Vec<SensorDescriptor> },
+    SensorsListResult {
+        sensors: Vec<SensorDescriptor>,
+        /// Only devices whose port is known.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        devices: Vec<DeviceInfo>,
+    },
     #[serde(rename = "tick")]
     Tick { ts_ms: u64, values: BTreeMap<SensorId, f64> },
     #[serde(rename = "error")]
@@ -201,6 +274,7 @@ mod tests {
                 min_expected: 20.0,
                 max_expected: 95.0,
             }],
+            devices: Vec::new(),
         };
         let v = to_value(&m);
         assert_eq!(
@@ -208,6 +282,30 @@ mod tests {
             json!({"op":"sensors.list.result","sensors":[{"id":"gpu.0.temp.core","device":"NVIDIA GeForce RTX 4080","name":"GPU Core Temperature","category":"Gpu","unit":"Celsius","min_expected":20.0,"max_expected":95.0}]})
         );
         assert_eq!(serde_json::from_value::<ServerMessage>(v).unwrap(), m);
+    }
+
+    #[test]
+    fn device_ports() {
+        let link = PcieLink { generation: 5, width: 4, max_generation: 5, max_width: 4 };
+        let port = DevicePort { bus: PortBus::Pcie, link: Some(link), gbps: None, root: Some(PortRoot::Cpu) };
+        let m = ServerMessage::SensorsListResult {
+            sensors: vec![],
+            devices: vec![DeviceInfo { id: "storage.0".into(), port }],
+        };
+        let v = to_value(&m);
+        assert_eq!(
+            v,
+            json!({"op":"sensors.list.result","sensors":[],"devices":[{"id":"storage.0","port":{"bus":"Pcie","link":{"generation":5,"width":4,"max_generation":5,"max_width":4},"root":"Cpu"}}]})
+        );
+        assert_eq!(serde_json::from_value::<ServerMessage>(v).unwrap(), m);
+
+        assert_eq!(port.to_string(), "PCIe 5.0 x4 · CPU");
+        let slow = DevicePort { link: Some(PcieLink { generation: 3, ..link }), root: Some(PortRoot::Chipset), ..port };
+        assert_eq!(slow.to_string(), "PCIe 3.0 x4 (max 5.0 x4) · chipset");
+        let sata = DevicePort { bus: PortBus::Sata, link: None, gbps: Some(6.0), root: None };
+        assert_eq!(sata.to_string(), "SATA 6 Gb/s");
+        assert_eq!(DevicePort { gbps: Some(1.5), ..sata }.to_string(), "SATA 1.5 Gb/s");
+        assert_eq!(DevicePort { bus: PortBus::Usb, gbps: None, ..sata }.to_string(), "USB");
     }
 
     #[test]

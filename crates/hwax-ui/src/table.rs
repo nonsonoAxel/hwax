@@ -233,6 +233,16 @@ impl App {
                                             .size(11.5)
                                             .color(pal().text_faint.gamma_multiply(content_dim)),
                                     );
+                                    if !grp.port.is_empty() {
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(&grp.port)
+                                                    .size(11.5)
+                                                    .color(pal().text_dim.gamma_multiply(content_dim)),
+                                            )
+                                            .truncate(),
+                                        );
+                                    }
                                 });
                                 // Cells sense clicks via `TableBuilder::sense`; `Response::interact` here would
                                 // re-register the cell with last frame's (empty on frame 1) rect and kill hit-testing.
@@ -243,7 +253,7 @@ impl App {
                                     }
                                     if k == 0 && active_drag.is_none() {
                                         resp = resp.on_hover_ui(|ui| {
-                                            show_row_tooltip(ui, &grp.device, None, label.is_some(), show_sensor_ids);
+                                            show_row_tooltip(ui, &grp.device, None, &grp.port, label.is_some(), show_sensor_ids);
                                         });
                                     }
                                     resp.context_menu(|ui| {
@@ -536,6 +546,7 @@ impl App {
                                             ui,
                                             &s.d.name,
                                             Some(&s.d.id),
+                                            "",
                                             label.is_some(),
                                             show_sensor_ids,
                                         );

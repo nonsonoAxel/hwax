@@ -291,7 +291,7 @@ mod tests {
             min_expected: 0.0,
             max_expected: 100.0,
         };
-        hub.set_catalog(vec![added], KernelStatus::Active { driver: "pawnio".into() }, Vec::new());
+        hub.set_catalog(vec![added], Vec::new(), KernelStatus::Active { driver: "pawnio".into() }, Vec::new());
 
         let until_list = async {
             while !client.next().await.unwrap().unwrap().to_text().unwrap().contains("new.0.x") {}

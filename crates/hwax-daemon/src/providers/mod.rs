@@ -15,6 +15,7 @@ mod nvidia;
 mod nvapi;
 mod pawnio;
 mod pdh;
+mod port;
 pub mod report;
 #[cfg(test)]
 mod sim;

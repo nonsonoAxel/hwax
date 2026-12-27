@@ -414,7 +414,9 @@ impl App {
         };
         let rows: Vec<_> =
             self.sensors.iter().filter(|s| !model::is_virtual_sensor(&s.d.id)).map(|s| (&s.d, s.stats.cur)).collect();
-        let text = diag::diagnostics_text(&diag::windows_version(), &conn, self.version.as_deref(), self.kernel.as_ref(), &self.probe_report, &rows);
+        let ports = self.devices.iter().map(|d| format!("Port {}: {}", d.id, d.port));
+        let probe: Vec<String> = self.probe_report.iter().cloned().chain(ports).collect();
+        let text = diag::diagnostics_text(&diag::windows_version(), &conn, self.version.as_deref(), self.kernel.as_ref(), &probe, &rows);
         ctx.copy_text(text);
         let shown = Duration::from_secs(4);
         self.diag_copied_until = Some(Instant::now() + shown);

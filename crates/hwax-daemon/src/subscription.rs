@@ -1,7 +1,7 @@
 use crate::provider::Registry;
 use crate::{providers, settings};
 use hwax_protocol::{
-    clamp_interval, DaemonSettings, ErrorCode, KernelStatus, SensorDescriptor, SensorId, ServerMessage, PROTOCOL_VERSION,
+    clamp_interval, DaemonSettings, DeviceInfo, ErrorCode, KernelStatus, SensorDescriptor, SensorId, ServerMessage, PROTOCOL_VERSION,
 };
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -131,6 +131,7 @@ pub struct Registration {
 
 struct Catalog {
     descriptors: Vec<SensorDescriptor>,
+    devices: Vec<DeviceInfo>,
     known: HashSet<SensorId>,
     kernel_status: KernelStatus,
     diagnostics: Vec<String>,
@@ -174,7 +175,7 @@ impl Hub {
             }),
             wake: Condvar::new(),
             next_id: AtomicU64::new(1),
-            catalog: RwLock::new(Catalog { descriptors, known, kernel_status, diagnostics: Vec::new() }),
+            catalog: RwLock::new(Catalog { descriptors, devices: Vec::new(), known, kernel_status, diagnostics: Vec::new() }),
         }
     }
 
@@ -291,12 +292,14 @@ impl Hub {
     }
 
     pub fn sensors_list(&self) -> ServerMessage {
-        ServerMessage::SensorsListResult { sensors: self.catalog().descriptors.clone() }
+        let cat = self.catalog();
+        ServerMessage::SensorsListResult { sensors: cat.descriptors.clone(), devices: cat.devices.clone() }
     }
 
-    /// Probe report of the current sensor set.
-    pub fn set_diagnostics(&self, lines: Vec<String>) {
-        self.catalog.write().unwrap_or_else(|e| e.into_inner()).diagnostics = lines;
+    /// Device ports and probe report of the current sensor set.
+    pub fn set_probe_info(&self, devices: Vec<DeviceInfo>, diagnostics: Vec<String>) {
+        let mut cat = self.catalog.write().unwrap_or_else(|e| e.into_inner());
+        (cat.devices, cat.diagnostics) = (devices, diagnostics);
     }
 
     pub fn diagnostics_message(&self) -> ServerMessage {
@@ -314,9 +317,16 @@ impl Hub {
     }
 
     /// New sensor set after a provider change: replace it and tell every client.
-    pub(crate) fn set_catalog(&self, descriptors: Vec<SensorDescriptor>, kernel_status: KernelStatus, diagnostics: Vec<String>) {
+    pub(crate) fn set_catalog(
+        &self,
+        descriptors: Vec<SensorDescriptor>,
+        devices: Vec<DeviceInfo>,
+        kernel_status: KernelStatus,
+        diagnostics: Vec<String>,
+    ) {
         let known = descriptors.iter().map(|d| d.id.clone()).collect();
-        *self.catalog.write().unwrap_or_else(|e| e.into_inner()) = Catalog { descriptors, known, kernel_status, diagnostics };
+        *self.catalog.write().unwrap_or_else(|e| e.into_inner()) =
+            Catalog { descriptors, devices, known, kernel_status, diagnostics };
         for c in self.lock().sinks.values() {
             c.catalog_changed.notify_one();
         }
@@ -361,7 +371,7 @@ fn apply_pawnio(hub: &Hub, registry: &mut Registry, enable: bool) {
     }
     let kernel = providers::kernel_status();
     info!(?kernel, sensors = registry.descriptors().len(), "PawnIO {}", if enable { "enabled" } else { "disabled" });
-    hub.set_catalog(registry.descriptors().to_vec(), kernel, providers::report::lines(enable));
+    hub.set_catalog(registry.descriptors().to_vec(), registry.devices(), kernel, providers::report::lines(enable));
 }
 
 /// Runs on the poller thread.
@@ -380,7 +390,7 @@ fn refresh_hardware(hub: &Hub, registry: &mut Registry, pawnio_enabled: bool) {
         st.subs.retain_known(&known);
     }
     info!(?kernel, sensors = registry.descriptors().len(), "hardware refreshed");
-    hub.set_catalog(registry.descriptors().to_vec(), kernel, providers::report::lines(pawnio_enabled));
+    hub.set_catalog(registry.descriptors().to_vec(), registry.devices(), kernel, providers::report::lines(pawnio_enabled));
 }
 
 fn now_ms() -> u64 {
@@ -520,7 +530,7 @@ mod tests {
         let plugin = hub.register(false, false).id;
         let old_ui = hub.register(true, false).id;
         let ui = hub.register(true, true).id;
-        hub.set_catalog(Vec::new(), KernelStatus::Active { driver: "pawnio".into() }, vec!["CPU: x".into()]);
+        hub.set_catalog(Vec::new(), Vec::new(), KernelStatus::Active { driver: "pawnio".into() }, vec!["CPU: x".into()]);
         let report = ServerMessage::Diagnostics { lines: vec!["CPU: x".into()] };
         assert_eq!(hub.catalog_update(plugin).len(), 2);
         assert!(!hub.catalog_update(old_ui).contains(&report));

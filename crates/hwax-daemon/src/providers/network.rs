@@ -1,8 +1,8 @@
 use super::slots::{DeviceKey, Slots};
-use super::{desc, from_wide, GIB};
+use super::{desc, from_wide, port, GIB};
 use crate::provider::{HardwareProvider, Readings};
 use anyhow::{ensure, Result};
-use hwax_protocol::{SensorCategory::Network as Cat, SensorDescriptor, SensorId, SensorUnit as U};
+use hwax_protocol::{DeviceInfo, SensorCategory::Network as Cat, SensorDescriptor, SensorId, SensorUnit as U};
 use std::collections::HashMap;
 use std::ptr::null_mut;
 use std::sync::{LazyLock, Mutex, PoisonError};
@@ -81,6 +81,7 @@ fn model_key(description: &str, mac: &[u8]) -> String {
 #[derive(Default)]
 pub struct Network {
     ifaces: Vec<Iface>,
+    ports: Vec<DeviceInfo>,
 }
 
 impl HardwareProvider for Network {
@@ -125,10 +126,17 @@ impl HardwareProvider for Network {
             out.push(desc(format!("net.{i}.tx_gb"), &dev, "Session Uploaded", Cat, U::Gigabyte, 0.0, 1000.0));
             let adapter = adapter_guid(r);
             session_gb(i, adapter, r);
+            if let Some(port) = port::network(adapter) {
+                self.ports.push(DeviceInfo { id: format!("net.{i}"), port });
+            }
             self.ifaces.push(Iface { index: i, adapter, luid: r.InterfaceLuid, last: (now, r.InOctets, r.OutOctets) });
         }
         unsafe { FreeMibTable(table.cast()) };
         Ok(out)
+    }
+
+    fn devices(&self) -> Vec<DeviceInfo> {
+        self.ports.clone()
     }
 
     fn poll(&mut self, requested: &[SensorId]) -> Readings {
